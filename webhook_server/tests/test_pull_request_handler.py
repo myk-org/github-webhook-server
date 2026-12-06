@@ -178,6 +178,7 @@ class TestPullRequestHandler:
         handler.check_run_handler.set_check_in_progress = AsyncMock()
         handler.check_run_handler.set_check_success = AsyncMock()
         handler.check_run_handler.set_check_failure = AsyncMock()
+        handler.check_run_handler.branch_protection_requires_up_to_date = AsyncMock(return_value=True)
 
         handler.runner_handler = Mock()
         handler.runner_handler.run_container_build = AsyncMock()
@@ -1750,8 +1751,31 @@ class TestPullRequestHandler:
             return_value=({}, {"behind_by": 5, "status": "behind"})
         )
 
-        def run_synchronously(func: Any, *args: Any, **kwargs: Any) -> Any:
-            return func(*args, **kwargs)
+        with (
+            patch.object(
+                pull_request_handler.labels_handler,
+                "pull_request_labels_names",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch.object(pull_request_handler.labels_handler, "_add_label", new=AsyncMock()) as mock_add_label,
+            patch.object(pull_request_handler.labels_handler, "_remove_label", new=AsyncMock()) as mock_remove_label,
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await pull_request_handler.label_pull_request_by_merge_state(pull_request=mock_pull_request)
+
+        assert all(args.kwargs["label"] != NEEDS_REBASE_LABEL_STR for args in mock_add_label.await_args_list)
+        assert all(args.kwargs["label"] != NEEDS_REBASE_LABEL_STR for args in mock_remove_label.await_args_list)
+
+    @pytest.mark.asyncio
+    async def test_label_pull_request_by_merge_state_not_strict_skips_compare_api(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """Test the Compare API is not called when branch protection does not require up-to-date."""
+        mock_pull_request.mergeable = True
+        pull_request_handler.check_run_handler.branch_protection_requires_up_to_date = AsyncMock(return_value=False)
+
+        request_json_and_check = Mock(return_value=({}, {"behind_by": 5, "status": "behind"}))
+        pull_request_handler.repository._requester.requestJsonAndCheck = request_json_and_check
 
         with (
             patch.object(
@@ -1761,12 +1785,110 @@ class TestPullRequestHandler:
             ),
             patch.object(pull_request_handler.labels_handler, "_add_label", new=AsyncMock()) as mock_add_label,
             patch.object(pull_request_handler.labels_handler, "_remove_label", new=AsyncMock()) as mock_remove_label,
-            patch("asyncio.to_thread", new=AsyncMock(side_effect=run_synchronously)),
+            patch("asyncio.to_thread", new=_inline_to_thread),
         ):
-            await pull_request_handler.label_pull_request_by_merge_state(pull_request=mock_pull_request)
+            became_needs_rebase = await pull_request_handler.label_pull_request_by_merge_state(
+                pull_request=mock_pull_request
+            )
 
-        assert all(args.kwargs["label"] != NEEDS_REBASE_LABEL_STR for args in mock_add_label.await_args_list)
-        assert all(args.kwargs["label"] != NEEDS_REBASE_LABEL_STR for args in mock_remove_label.await_args_list)
+        assert became_needs_rebase is False
+        request_json_and_check.assert_not_called()
+        pull_request_handler.check_run_handler.branch_protection_requires_up_to_date.assert_awaited_once_with(
+            pull_request=mock_pull_request
+        )
+        mock_add_label.assert_not_awaited()
+        mock_remove_label.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_label_pull_request_by_merge_state_not_strict_removes_stale_needs_rebase(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """Test a stale needs-rebase label is removed when up-to-date is not required."""
+        mock_pull_request.mergeable = True
+        pull_request_handler.check_run_handler.branch_protection_requires_up_to_date = AsyncMock(return_value=False)
+
+        request_json_and_check = Mock(return_value=({}, {"behind_by": 5, "status": "behind"}))
+        pull_request_handler.repository._requester.requestJsonAndCheck = request_json_and_check
+
+        with (
+            patch.object(
+                pull_request_handler.labels_handler,
+                "pull_request_labels_names",
+                new=AsyncMock(return_value=[NEEDS_REBASE_LABEL_STR]),
+            ),
+            patch.object(pull_request_handler.labels_handler, "_add_label", new=AsyncMock()) as mock_add_label,
+            patch.object(pull_request_handler.labels_handler, "_remove_label", new=AsyncMock()) as mock_remove_label,
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            became_needs_rebase = await pull_request_handler.label_pull_request_by_merge_state(
+                pull_request=mock_pull_request
+            )
+
+        assert became_needs_rebase is False
+        request_json_and_check.assert_not_called()
+        mock_add_label.assert_not_awaited()
+        mock_remove_label.assert_awaited_once_with(pull_request=mock_pull_request, label=NEEDS_REBASE_LABEL_STR)
+
+    @pytest.mark.asyncio
+    async def test_label_pull_request_by_merge_state_not_strict_add_only_keeps_needs_rebase(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """Test add_only keeps an existing needs-rebase label when up-to-date is not required."""
+        mock_pull_request.mergeable = True
+        pull_request_handler.check_run_handler.branch_protection_requires_up_to_date = AsyncMock(return_value=False)
+
+        request_json_and_check = Mock(return_value=({}, {"behind_by": 5, "status": "behind"}))
+        pull_request_handler.repository._requester.requestJsonAndCheck = request_json_and_check
+
+        with (
+            patch.object(
+                pull_request_handler.labels_handler,
+                "pull_request_labels_names",
+                new=AsyncMock(return_value=[NEEDS_REBASE_LABEL_STR]),
+            ),
+            patch.object(pull_request_handler.labels_handler, "_add_label", new=AsyncMock()) as mock_add_label,
+            patch.object(pull_request_handler.labels_handler, "_remove_label", new=AsyncMock()) as mock_remove_label,
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            became_needs_rebase = await pull_request_handler.label_pull_request_by_merge_state(
+                pull_request=mock_pull_request, add_only=True
+            )
+
+        assert became_needs_rebase is False
+        request_json_and_check.assert_not_called()
+        mock_add_label.assert_not_awaited()
+        mock_remove_label.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing_labels", [[], [NEEDS_REBASE_LABEL_STR]], ids=["absent", "present"])
+    async def test_label_pull_request_by_merge_state_unknown_strict_leaves_needs_rebase_untouched(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock, existing_labels: list[str]
+    ) -> None:
+        """Test an unreadable up-to-date setting neither adds nor removes the needs-rebase label."""
+        mock_pull_request.mergeable = True
+        pull_request_handler.check_run_handler.branch_protection_requires_up_to_date = AsyncMock(return_value=None)
+
+        request_json_and_check = Mock(return_value=({}, {"behind_by": 5, "status": "behind"}))
+        pull_request_handler.repository._requester.requestJsonAndCheck = request_json_and_check
+
+        with (
+            patch.object(
+                pull_request_handler.labels_handler,
+                "pull_request_labels_names",
+                new=AsyncMock(return_value=existing_labels),
+            ),
+            patch.object(pull_request_handler.labels_handler, "_add_label", new=AsyncMock()) as mock_add_label,
+            patch.object(pull_request_handler.labels_handler, "_remove_label", new=AsyncMock()) as mock_remove_label,
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            became_needs_rebase = await pull_request_handler.label_pull_request_by_merge_state(
+                pull_request=mock_pull_request
+            )
+
+        assert became_needs_rebase is False
+        request_json_and_check.assert_not_called()
+        mock_add_label.assert_not_awaited()
+        mock_remove_label.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_label_pull_request_by_merge_state_has_conflicts(

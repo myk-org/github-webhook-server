@@ -57,12 +57,12 @@ At the same time, the server applies the first round of state labels and queues 
 | --- | --- |
 | `branch-<base>` | Shows the target branch, such as `branch-main`. |
 | `size/<bucket>` | Buckets the PR by total additions plus deletions, such as `size/M`. |
-| `needs-rebase` | The PR is behind or diverged from its base branch. |
+| `needs-rebase` | The PR is behind or diverged from its base branch, and the base branch requires up-to-date branches. |
 | `has-conflicts` | GitHub reports the PR is not mergeable. |
 | `verified` | The PR is currently verified. This matters only when `verified-job` is enabled. |
 | `can-be-merged` | The PR currently meets all merge requirements. |
 
-> **Note:** `needs-rebase` is a badge, not the gate. `can-be-merged` decides merge readiness from GitHub's own state, so a PR can be behind base and still show `can-be-merged` when the base branch does not require up-to-date branches. When the base branch does require them, `can-be-merged` fails and the failure text names how many commits behind the PR is.
+> **Note:** `needs-rebase` is a badge, not the gate. It is applied only when the base branch protection sets required status checks to **Require branches to be up to date before merging** (GitHub's `strict` setting). When that setting is off, the server skips the compare call behind this label, never adds `needs-rebase`, and removes an existing one. When branch protection cannot be read, the label is left alone. `can-be-merged` reads GitHub's own state either way, so a PR can be behind base and still show `can-be-merged` when the base branch does not require up-to-date branches. When the base branch does require them, `can-be-merged` fails and the failure text names how many commits behind the PR is.
 
 Any enabled built-in or custom checks are queued at the same time. Common examples are `tox`, `pre-commit`, `build-container`, `conventional-title`, and security checks.
 
@@ -108,7 +108,7 @@ If the update is only a clean rebase, the server keeps verification aligned with
 
 On merge, the server closes the tracking issue it created for the PR. If cherry-pick labels were already attached, the server starts those follow-up cherry-picks after merge.
 
-It also refreshes merge-state labels on other open PRs so stale `needs-rebase` or conflict states get revisited after the branch moves forward. A PR that just became `needs-rebase` is re-checked for merge readiness immediately, so a `can-be-merged` that was green before the merge does not survive the base branch moving forward.
+It also refreshes merge-state labels on other open PRs so stale `needs-rebase` or conflict states get revisited after the branch moves forward. That post-merge pass only adds labels and never removes them, because GitHub data for the other PRs may still be stale at that point. A PR that just became `needs-rebase` is re-checked for merge readiness immediately, so a `can-be-merged` that was green before the merge does not survive the base branch moving forward.
 
 Adding or removing `needs-rebase` or `has-conflicts` also triggers a merge readiness recalculation. That keeps the labels and the check consistent even when a recheck could not run - for example when GitHub refused to read a commit - and it is what clears a stale green once the PR is rebased.
 

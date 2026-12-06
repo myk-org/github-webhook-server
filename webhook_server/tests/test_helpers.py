@@ -957,12 +957,17 @@ class TestHelpers:
         """A command that exits while a background child keeps stdout open must not hang.
 
         The check runner cannot report its conclusion until this call returns, so an unbounded
-        reader wait left the check stuck in progress forever.
+        reader wait left the check stuck in progress forever. The shell sleeps 0.2s after echoing
+        so it is still alive when run_command starts waiting: the process exit is then observed
+        while a descendant holds the pipe, which is the path that used to hang for the full timeout.
         """
         start = time.monotonic()
-        result = await run_command("bash -c '( sleep 30 ) & echo exited-already'", log_prefix="[TEST]", timeout=20)
+        result = await run_command(
+            "bash -c '( sleep 30 ) & echo exited-already; sleep 0.2'", log_prefix="[TEST]", timeout=20
+        )
         elapsed = time.monotonic() - start
 
+        assert result[0] is True, f"run_command reported failure: {result[2]}"
         assert elapsed < 15, f"run_command blocked for {elapsed:.1f}s after the command exited"
         assert "exited-already" in result[1]
 

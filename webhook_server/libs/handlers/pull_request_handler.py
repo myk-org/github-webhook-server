@@ -1808,12 +1808,15 @@ For more information, please refer to the project documentation or contact the m
             2. If has conflicts → add has-conflicts label, exit
             3. If mergeable unknown → skip has-conflicts update
             4. If no conflicts and not add_only → remove has-conflicts
-            5. Check Compare API for rebase status
-            6. Update needs-rebase label (add only when add_only=True)
+            5. Check branch protection required_status_checks.strict; if not enabled,
+               skip Compare API (and remove stale needs-rebase when strictly False and not add_only)
+            6. Check Compare API for rebase status
+            7. Update needs-rebase label (add only when add_only=True)
 
         Uses both GitHub APIs for accurate labeling:
         - has-conflicts: pull_request.mergeable == False (true merge conflict detection)
-        - needs-rebase: Compare API behind_by > 0 or status == "diverged"
+        - needs-rebase: Compare API behind_by > 0 or status == "diverged" (only checked/applied
+          when required_status_checks.strict is enabled on the base branch)
 
         Both labels can coexist - they both reflect the actual PR state.
 
@@ -1873,6 +1876,20 @@ For more information, please refer to the project documentation or contact the m
             if not self.labels_handler.is_label_enabled(NEEDS_REBASE_LABEL_STR):
                 if self.ctx:
                     self.ctx.complete_step("label_merge_state", has_conflicts=False)
+                return False
+
+            requires_up_to_date = await self.check_run_handler.branch_protection_requires_up_to_date(
+                pull_request=pull_request
+            )
+            if not requires_up_to_date:
+                if requires_up_to_date is False and needs_rebase_label_exists and not add_only:
+                    self.logger.debug(
+                        f"{self.log_prefix} Removing {NEEDS_REBASE_LABEL_STR} label "
+                        "(branch protection does not require up-to-date branch)"
+                    )
+                    await self.labels_handler._remove_label(pull_request=pull_request, label=NEEDS_REBASE_LABEL_STR)
+                if self.ctx:
+                    self.ctx.complete_step("label_merge_state", has_conflicts=False, needs_rebase=False)
                 return False
 
             # Step 3: Check if needs rebase via Compare API
