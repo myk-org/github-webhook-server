@@ -268,6 +268,7 @@ class CheckRunHandler:
         self._branch_required_status_checks: dict[str, list[str]] = {}
         self._all_required_status_checks: dict[str, list[str]] = {}
         self._branch_protection: dict[str, BranchProtection] = {}
+        self._branch_protection_requires_up_to_date: dict[str, bool | None] = {}
         if isinstance(self.owners_file_handler, OwnersFileHandler):
             self.labels_handler = LabelsHandler(
                 github_webhook=self.github_webhook, owners_file_handler=self.owners_file_handler
@@ -991,10 +992,11 @@ class CheckRunHandler:
     async def branch_protection_requires_up_to_date(self, pull_request: PullRequest) -> bool | None:
         """Report whether branch protection requires branches to be up to date before merging.
 
-        This is GitHub's own 'strict' required status checks setting, read from GitHub on every call
-        (cached only for the lifetime of the handler instance, i.e. one webhook event) so a repo admin
-        toggling it is picked up immediately. Deliberately not read from config: stale config would fail
-        the check for pull requests GitHub would happily merge.
+        This is GitHub's own 'strict' required status checks setting, read from GitHub and cached
+        per base branch ref (including None on read failure) for the lifetime of the handler
+        instance (one webhook event), so a repo admin toggling it is picked up on the next event
+        while avoiding repeated failing lookups during multi-PR passes. Deliberately not read from
+        config: stale config would fail the check for pull requests GitHub would happily merge.
 
         Unlike get_branch_required_status_checks, private repositories are not skipped - the 'strict'
         setting gates merging regardless of repository visibility.
@@ -1010,31 +1012,45 @@ class CheckRunHandler:
             True if branches must be up to date before merging, False if they must not, None if the
             setting could not be read. Callers must skip the check on None instead of assuming a value.
         """
+        base_ref = ""
         try:
+            base_ref = await github_api_call(
+                lambda: pull_request.base.ref,
+                logger=self.logger,
+                log_prefix=self.log_prefix,
+            )
+            if base_ref in self._branch_protection_requires_up_to_date:
+                return self._branch_protection_requires_up_to_date[base_ref]
+
             branch_protection = await self._fetch_branch_protection(pull_request=pull_request)
+            required_status_checks = await github_api_call(
+                lambda: branch_protection.required_status_checks,
+                logger=self.logger,
+                log_prefix=self.log_prefix,
+            )
+            if required_status_checks is None:
+                # No required status checks => no check run gates the merge button
+                self.logger.debug(f"{self.log_prefix} Branch protection has no required status checks")
+                strict = False
+            else:
+                strict = await github_api_call(
+                    lambda: bool(required_status_checks.strict),
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+                self.logger.debug(f"{self.log_prefix} Branch protection required status checks strict: {strict}")
+        except asyncio.CancelledError:
+            raise
         except Exception as ex:
             self.logger.info(
                 f"{self.log_prefix} Branch protection up-to-date requirement unknown "
                 f"({type(ex).__name__}), skipping behind check"
             )
+            if base_ref:
+                self._branch_protection_requires_up_to_date[base_ref] = None
             return None
 
-        required_status_checks = await github_api_call(
-            lambda: branch_protection.required_status_checks,
-            logger=self.logger,
-            log_prefix=self.log_prefix,
-        )
-        if required_status_checks is None:
-            # No required status checks => no check run gates the merge button
-            self.logger.debug(f"{self.log_prefix} Branch protection has no required status checks")
-            return False
-
-        strict = await github_api_call(
-            lambda: bool(required_status_checks.strict),
-            logger=self.logger,
-            log_prefix=self.log_prefix,
-        )
-        self.logger.debug(f"{self.log_prefix} Branch protection required status checks strict: {strict}")
+        self._branch_protection_requires_up_to_date[base_ref] = strict
         return strict
 
     async def get_branch_required_status_checks(self, pull_request: PullRequest) -> list[str]:

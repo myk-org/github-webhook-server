@@ -1452,6 +1452,80 @@ class TestCheckRunHandler:
             assert await check_run_handler.branch_protection_requires_up_to_date(mock_pull_request) is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_on", ["required_status_checks", "strict"])
+    async def test_branch_protection_requires_up_to_date_status_check_read_error_is_unknown(
+        self, check_run_handler: CheckRunHandler, fail_on: str
+    ) -> None:
+        """Test that a failure while reading the setting itself is also reported as unknown.
+
+        PyGithub reads protection attributes lazily, so the failure can surface after
+        _fetch_branch_protection already succeeded. Guessing a value there would either fail a
+        mergeable pull request or silently drop the behind check.
+        """
+
+        class _UnreadableChecks:
+            @property
+            def strict(self) -> bool:
+                raise RuntimeError("strict unreadable")
+
+        class _Protection:
+            @property
+            def required_status_checks(self) -> Any:
+                if fail_on == "required_status_checks":
+                    raise RuntimeError("required status checks unreadable")
+                return _UnreadableChecks()
+
+        mock_pull_request = Mock()
+        mock_pull_request.base.ref = "main"
+        mock_branch = Mock()
+        mock_branch.get_protection.return_value = _Protection()
+
+        with (
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch.object(check_run_handler.repository, "get_branch", return_value=mock_branch),
+        ):
+            assert await check_run_handler.branch_protection_requires_up_to_date(mock_pull_request) is None
+
+    @pytest.mark.asyncio
+    async def test_failed_branch_protection_read_is_cached_for_the_up_to_date_gate(
+        self, check_run_handler: CheckRunHandler
+    ) -> None:
+        """Test that an unreadable protection is remembered as unknown for the rest of the event.
+
+        The post-merge pass reuses one handler for every open pull request, so a second pull request
+        on the same base branch must not pay for the same failing read again. The contexts read still
+        fails closed and never caches its failure, because an empty answer would let a pull request
+        merge with GitHub-required checks never evaluated.
+        """
+        first_pull_request = Mock()
+        first_pull_request.base.ref = "main"
+        second_pull_request = Mock()
+        second_pull_request.base.ref = "main"
+        mock_branch = Mock()
+        mock_branch.get_protection.side_effect = GithubException(404, "Branch not protected", None)
+
+        with (
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch.object(check_run_handler.repository, "private", False),
+            patch.object(check_run_handler.repository, "get_branch", return_value=mock_branch) as mock_get_branch,
+        ):
+            assert await check_run_handler.branch_protection_requires_up_to_date(first_pull_request) is None
+            assert check_run_handler._branch_protection_requires_up_to_date["main"] is None
+
+            assert await check_run_handler.branch_protection_requires_up_to_date(second_pull_request) is None
+            # The cached failure answered the second pull request without asking GitHub again
+            mock_get_branch.assert_called_once_with("main")
+            mock_branch.get_protection.assert_called_once()
+
+            with pytest.raises(GithubException):
+                await check_run_handler.get_branch_required_status_checks(second_pull_request)
+
+        # The contexts read went back to GitHub instead of reusing the cached unknown
+        assert mock_get_branch.call_count == 2
+        # ... and nothing was cached for it: an empty list would mean "no required checks"
+        assert "main" not in check_run_handler._branch_required_status_checks
+
+    @pytest.mark.asyncio
     async def test_branch_protection_requires_up_to_date_private_repo_is_not_skipped(
         self, check_run_handler: CheckRunHandler
     ) -> None:

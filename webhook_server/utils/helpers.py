@@ -316,7 +316,13 @@ def _kill_process_tree(sub_process: asyncio.subprocess.Process) -> None:
         sub_process: The process to kill, together with its process group.
     """
     try:
-        os.killpg(os.getpgid(sub_process.pid), signal.SIGKILL)
+        try:
+            pgid = os.getpgid(sub_process.pid)
+        except ProcessLookupError:
+            # Session leader already exited; start_new_session=True sets pgid == pid and POSIX
+            # preserves the process group while any descendant survives.
+            pgid = sub_process.pid
+        os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass  # Already dead, or not a group leader - fall back below
     except Exception:
@@ -327,6 +333,45 @@ def _kill_process_tree(sub_process: asyncio.subprocess.Process) -> None:
         pass  # Already dead
     except Exception:
         pass
+
+
+async def _wait_for_process_exit(sub_process: asyncio.subprocess.Process) -> None:
+    """Wait until the direct child process exits, without waiting for inherited pipes to close.
+
+    CPython's ``BaseSubprocessTransport._wait()`` resolves ``_exit_waiters`` only after every stdio
+    pipe disconnects, so a background descendant keeping stdout/stderr open makes
+    ``sub_process.wait()`` hang until timeout even after ``returncode`` is already set.
+
+    Args:
+        sub_process: The subprocess to wait on.
+    """
+    if sub_process.returncode is not None:
+        return
+    if not isinstance(sub_process, asyncio.subprocess.Process):
+        await sub_process.wait()
+        return
+
+    protocol: Any = getattr(sub_process, "_protocol", None)
+    original_process_exited = getattr(protocol, "process_exited", None)
+    if not callable(original_process_exited):
+        await sub_process.wait()
+        return
+
+    exited = asyncio.Event()
+
+    def _on_process_exited() -> None:
+        try:
+            original_process_exited()
+        finally:
+            exited.set()
+
+    protocol.process_exited = _on_process_exited
+    try:
+        if sub_process.returncode is not None:
+            exited.set()
+        await exited.wait()
+    finally:
+        protocol.process_exited = original_process_exited
 
 
 async def run_command(
@@ -415,7 +460,7 @@ async def run_command(
                     sub_process.stdin.write(stdin_bytes)
                     await sub_process.stdin.drain()
                     sub_process.stdin.close()
-                await asyncio.wait_for(sub_process.wait(), timeout=timeout)
+                await asyncio.wait_for(_wait_for_process_exit(sub_process), timeout=timeout)
             except TimeoutError:
                 logger.error(f"{log_prefix} Command '{logged_command}' timed out after {timeout}s")
                 _kill_process_tree(sub_process)
@@ -424,6 +469,7 @@ async def run_command(
                 await asyncio.wait(readers, timeout=PIPE_DRAIN_GRACE_SECONDS)
                 for reader in readers:
                     reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
                 out_decoded = b"".join(out_chunks).decode(errors="ignore")
                 err_decoded = b"".join(err_chunks).decode(errors="ignore")
                 return False, out_decoded, f"{err_decoded}\nCommand timed out after {timeout}s"
@@ -438,8 +484,10 @@ async def run_command(
                     f"returning {sum(len(chunk) for chunk in out_chunks)} stdout / "
                     f"{sum(len(chunk) for chunk in err_chunks)} stderr bytes already read"
                 )
+                _kill_process_tree(sub_process)
                 for reader in readers:
                     reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
             stdout = b"".join(out_chunks)
             stderr = b"".join(err_chunks)
         else:
