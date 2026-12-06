@@ -969,6 +969,48 @@ class TestPullRequestHandler:
         assert pull_request_handler.github_webhook.last_commit is merged_event_commit
 
     @pytest.mark.asyncio
+    async def test_post_merge_label_failure_does_not_abort_remaining_pull_requests(
+        self, pull_request_handler: PullRequestHandler
+    ) -> None:
+        """Test that a failing label update is logged and later pull requests are still rechecked.
+
+        label_pull_request_by_merge_state is the first GitHub call of the loop, so a failure there used
+        to escape the per-pull-request guard and leave every later pull request with a stale
+        can-be-merged - exactly the state the merge that triggered this pass invalidated.
+        """
+        failing_pr = Mock()
+        failing_pr.number = 7
+        later_pr = Mock()
+        later_pr.number = 8
+        merged_event_commit = Mock(sha="merged-sha")
+
+        async def _label(pull_request: Mock, add_only: bool = False) -> bool:
+            if pull_request is failing_pr:
+                raise GithubException(404, "Not Found", None)
+            return True
+
+        with (
+            patch.object(pull_request_handler.repository, "get_pulls", return_value=[failing_pr, later_pr]),
+            patch.object(
+                pull_request_handler,
+                "label_pull_request_by_merge_state",
+                new=AsyncMock(side_effect=_label),
+            ),
+            patch.object(pull_request_handler, "_check_can_be_merged_on_own_head", new=AsyncMock()) as mock_recheck,
+            patch.object(pull_request_handler.logger, "exception") as mock_exception,
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch("asyncio.sleep", new=AsyncMock()),
+        ):
+            pull_request_handler.github_webhook.last_commit = merged_event_commit
+            await pull_request_handler.label_all_opened_pull_requests_merge_state_after_merged()
+
+        mock_exception.assert_called_once()
+        # The later pull request was still labeled and rechecked
+        mock_recheck.assert_awaited_once_with(pull_request=later_pr)
+        # And the merged event's commit is bound again after the failed label update
+        assert pull_request_handler.github_webhook.last_commit is merged_event_commit
+
+    @pytest.mark.asyncio
     async def test_failed_post_merge_recheck_is_recovered_by_the_needs_rebase_label_event(
         self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
     ) -> None:

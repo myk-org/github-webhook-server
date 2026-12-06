@@ -923,21 +923,26 @@ For more information, please refer to the project documentation or contact the m
         merged_event_commit = self.github_webhook.last_commit
         for pull_request in pulls:
             self.logger.info(f"{self.log_prefix} check label pull request after merge")
-            became_needs_rebase = await self.label_pull_request_by_merge_state(pull_request=pull_request, add_only=True)
-            if not became_needs_rebase:
-                continue
-
             try:
+                became_needs_rebase = await self.label_pull_request_by_merge_state(
+                    pull_request=pull_request, add_only=True
+                )
+                if not became_needs_rebase:
+                    continue
+
                 # Bind the loop variable explicitly so the log message reports this PR's number
                 pr_number = await github_api_call(
                     lambda pr=pull_request: pr.number, logger=self.logger, log_prefix=self.log_prefix
                 )
                 self.logger.info(f"{self.log_prefix} PR {pr_number} became needs-rebase, rechecking merge eligibility")
                 await self._check_can_be_merged_on_own_head(pull_request=pull_request)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 # One pull request failing must not abandon the remaining open pull requests
                 self.logger.exception(
-                    f"{self.log_prefix} Failed to recheck merge eligibility after the base branch moved"
+                    f"{self.log_prefix} Failed to update merge state or recheck merge eligibility "
+                    "after the base branch moved"
                 )
             finally:
                 # The merged event's own commit stays bound between pull requests and after the pass

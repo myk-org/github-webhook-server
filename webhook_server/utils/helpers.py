@@ -469,6 +469,7 @@ async def run_command(
                 await asyncio.wait(readers, timeout=PIPE_DRAIN_GRACE_SECONDS)
                 for reader in readers:
                     reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
                 out_decoded = b"".join(out_chunks).decode(errors="ignore")
                 err_decoded = b"".join(err_chunks).decode(errors="ignore")
                 return False, out_decoded, f"{err_decoded}\nCommand timed out after {timeout}s"
@@ -483,8 +484,10 @@ async def run_command(
                     f"returning {sum(len(chunk) for chunk in out_chunks)} stdout / "
                     f"{sum(len(chunk) for chunk in err_chunks)} stderr bytes already read"
                 )
+                _kill_process_tree(sub_process)
                 for reader in readers:
                     reader.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
             stdout = b"".join(out_chunks)
             stderr = b"".join(err_chunks)
         else:

@@ -953,23 +953,41 @@ class TestHelpers:
         assert not marker.exists(), "the background child outlived the killed process group"
 
     @pytest.mark.asyncio
-    async def test_run_command_returns_when_a_descendant_holds_the_pipe_open(self) -> None:
+    async def test_run_command_returns_when_a_descendant_holds_the_pipe_open(self, tmp_path: Path) -> None:
         """A command that exits while a background child keeps stdout open must not hang.
 
         The check runner cannot report its conclusion until this call returns, so an unbounded
         reader wait left the check stuck in progress forever. The shell sleeps 0.2s after echoing
         so it is still alive when run_command starts waiting: the process exit is then observed
         while a descendant holds the pipe, which is the path that used to hang for the full timeout.
+        That descendant must also be gone: otherwise it keeps writing to the worktree after the
+        command was reported finished. Its PID is checked instead of sleeping, so the assertion is
+        instant.
         """
+        pid_file = tmp_path / "descendant-pid"
         start = time.monotonic()
         result = await run_command(
-            "bash -c '( sleep 30 ) & echo exited-already; sleep 0.2'", log_prefix="[TEST]", timeout=20
+            f"bash -c '( sleep 30 ) & echo $! > {pid_file}; echo exited-already; sleep 0.2'",
+            log_prefix="[TEST]",
+            timeout=20,
         )
         elapsed = time.monotonic() - start
 
         assert result[0] is True, f"run_command reported failure: {result[2]}"
         assert elapsed < 15, f"run_command blocked for {elapsed:.1f}s after the command exited"
         assert "exited-already" in result[1]
+
+        descendant_pid = int(pid_file.read_text().strip())
+        # A killed orphan can stay a zombie until its new parent reaps it, so poll briefly instead
+        # of asserting on the first os.kill: signal 0 raises ProcessLookupError once it is gone.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.kill(descendant_pid, 0)
+            except ProcessLookupError:
+                break
+            assert time.monotonic() < deadline, f"the background descendant (pid {descendant_pid}) survived run_command"
+            await asyncio.sleep(0.05)
 
     @pytest.mark.asyncio
     async def test_run_command_timeout_cleanup(self) -> None:
