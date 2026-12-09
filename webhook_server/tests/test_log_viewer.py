@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from fastapi import HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
 
@@ -271,6 +271,16 @@ class TestLogViewerWorkflowSteps:
         assert result["token_spend"] == 35
         assert {s["step_name"] for s in result["steps"]} == {"step1", "step2", "failed_step"}
 
+        expected_rel_ms = {"step1": 1000, "step2": 3000, "failed_step": 4000}
+        for step in result["steps"]:
+            assert step["message"]
+            assert step["level"] in {"INFO", "ERROR"}
+            assert step["repository"] == "org/test-repo"
+            assert step["event_type"] == "pull_request"
+            assert step["pr_number"] == 456
+            assert step["task_status"] in {"completed", "failed"}
+            assert step["relative_time_ms"] == expected_rel_ms[step["step_name"]]
+
         failed = next(s for s in result["steps"] if s["task_status"] == "failed")
         assert failed["level"] == "ERROR"
         assert failed["error"]["message"] == "Test error occurred"
@@ -447,13 +457,24 @@ class TestLogViewerGetLogEntries:
             encoding="utf-8",
         )
 
-        assert len((await controller.get_log_entries(repository="org/repo1"))["entries"]) == 2
-        assert len((await controller.get_log_entries(event_type="pull_request"))["entries"]) == 2
-        assert len((await controller.get_log_entries(level="ERROR"))["entries"]) == 1
-        assert len((await controller.get_log_entries(pr_number=123))["entries"]) == 1
+        repo_entries = (await controller.get_log_entries(repository="org/repo1"))["entries"]
+        assert {e["hook_id"] for e in repo_entries} == {"hook-1", "hook-3"}
+        assert all(e["repository"] == "org/repo1" for e in repo_entries)
+
+        event_entries = (await controller.get_log_entries(event_type="pull_request"))["entries"]
+        assert {e["hook_id"] for e in event_entries} == {"hook-1", "hook-3"}
+        assert all(e["event_type"] == "pull_request" for e in event_entries)
+
+        error_entries = (await controller.get_log_entries(level="ERROR"))["entries"]
+        assert [e["hook_id"] for e in error_entries] == ["hook-3"]
+        assert error_entries[0]["level"] == "ERROR"
+
+        pr_entries = (await controller.get_log_entries(pr_number=123))["entries"]
+        assert [e["hook_id"] for e in pr_entries] == ["hook-1"]
+        assert pr_entries[0]["pr_number"] == 123
 
         search_res = await controller.get_log_entries(search="special keyword")
-        assert len(search_res["entries"]) == 1
+        assert [e["hook_id"] for e in search_res["entries"]] == ["hook-1"]
         assert "special keyword" in search_res["entries"][0]["message"]
         assert search_res["total_log_count_estimate"] is not None
 
@@ -521,8 +542,17 @@ class TestLogViewerExportLogs:
         )
 
         response = await controller.export_logs(format_type="json", repository="org/repo1", limit=100)
+        assert isinstance(response, StreamingResponse)
+        assert hasattr(response, "body_iterator")
+        assert response.status_code == 200
         assert response.media_type == "application/json"
         assert "webhook_logs_" in response.headers["Content-Disposition"]
+
+        chunks = [
+            chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk) async for chunk in response.body_iterator
+        ]
+        exported = json.loads("".join(chunks))
+        assert [e["hook_id"] for e in exported["log_entries"]] == ["hook-1"]
 
     @pytest.mark.parametrize(
         ("format_type", "limit", "expected_status", "expected_detail"),
@@ -953,7 +983,12 @@ class TestPRFlowAnalysisAndLookup:
         ok_res = controller._analyze_pr_flow(ok_entries, "h1")
         assert ok_res["success"] is True
         assert ok_res["total_duration_ms"] == 2000
-        assert len(ok_res["stages"]) > 0
+        assert [s["name"] for s in ok_res["stages"]] == [
+            "Webhook Received",
+            "Validation Complete",
+            "Reviewers Assigned",
+            "Processing Complete",
+        ]
         assert "error" not in ok_res
 
         err_entries = [

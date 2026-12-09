@@ -20,28 +20,39 @@ async def _collect_with_sync(
     async_gen: AsyncIterator[LogEntry],
     max_entries: int,
     on_append: Any,
+    max_polls: int = 5,
 ) -> list[LogEntry]:
     """Drive a tailing/monitoring generator deterministically without fixed sleeps.
 
     Intercepts ``log_parser.asyncio.sleep`` (which triggers right after seek-to-EOF)
-    to append new log lines on the first poll, then collects ``max_entries`` items.
+    to append new log lines on the first poll, then collects ``max_entries`` items
+    with bounded poll iterations and an ``asyncio.wait_for`` deadline.
     """
     appended = False
+    polls = 0
     real_sleep = asyncio.sleep
 
     async def _trigger_append(_delay: float) -> None:
-        nonlocal appended
+        nonlocal appended, polls
         if not appended:
             appended = True
             on_append()
+        else:
+            polls += 1
+            if polls > max_polls:
+                raise TimeoutError(f"Expected {max_entries} entries, got {len(entries)} after {max_polls} polls")
         await real_sleep(0)
 
     entries: list[LogEntry] = []
-    with patch("webhook_server.libs.log_parser.asyncio.sleep", side_effect=_trigger_append):
+
+    async def _drain() -> None:
         async for entry in async_gen:
             entries.append(entry)
             if len(entries) >= max_entries:
                 break
+
+    with patch("webhook_server.libs.log_parser.asyncio.sleep", side_effect=_trigger_append):
+        await asyncio.wait_for(_drain(), timeout=5.0)
     return entries
 
 
@@ -346,36 +357,36 @@ class TestLogFilter:
         ]
 
     @pytest.mark.parametrize(
-        ("kwargs", "expected_count"),
+        ("kwargs", "expected_hooks"),
         [
-            ({"hook_id": "hook2"}, 1),
-            ({"hook_id": "nonexistent"}, 0),
-            ({"pr_number": 123}, 1),
-            ({"pr_number": 999}, 0),
-            ({"repository": "org/repo1"}, 2),
-            ({"event_type": "pull_request.opened"}, 1),
-            ({"github_user": "user1"}, 2),
-            ({"github_user": "nobody"}, 0),
-            ({"level": "INFO"}, 2),
+            ({"hook_id": "hook2"}, ["hook2"]),
+            ({"hook_id": "nonexistent"}, []),
+            ({"pr_number": 123}, ["hook2"]),
+            ({"pr_number": 999}, []),
+            ({"repository": "org/repo1"}, ["hook1", "hook2"]),
+            ({"event_type": "pull_request.opened"}, ["hook2"]),
+            ({"github_user": "user1"}, ["hook1", "hook3"]),
+            ({"github_user": "nobody"}, []),
+            ({"level": "INFO"}, ["hook1", "hook3"]),
             (
                 {
                     "start_time": datetime.datetime(2025, 7, 31, 10, 0, 30),
                     "end_time": datetime.datetime(2025, 7, 31, 10, 1, 30),
                 },
-                1,
+                ["hook2"],
             ),
-            ({"search_text": "API"}, 1),
-            ({"search_text": "Processing"}, 3),
-            ({"repository": "org/repo1", "event_type": "pull_request.opened"}, 1),
-            ({"repository": "org/repo1", "level": "ERROR"}, 0),
+            ({"search_text": "API"}, [None]),
+            ({"search_text": "Processing"}, ["hook1", "hook2", "hook3"]),
+            ({"repository": "org/repo1", "event_type": "pull_request.opened"}, ["hook2"]),
+            ({"repository": "org/repo1", "level": "ERROR"}, []),
         ],
     )
     def test_filter_entries_criteria(
-        self, sample_entries: list[LogEntry], kwargs: dict[str, Any], expected_count: int
+        self, sample_entries: list[LogEntry], kwargs: dict[str, Any], expected_hooks: list[str | None]
     ) -> None:
         """Filters entries accurately across single and combined criteria."""
         filtered = LogFilter().filter_entries(sample_entries, **kwargs)
-        assert len(filtered) == expected_count
+        assert [entry.hook_id for entry in filtered] == expected_hooks
 
     def test_pagination_and_aggregations(self, sample_entries: list[LogEntry]) -> None:
         """Supports limit/offset pagination, unique values, and field counts."""
@@ -509,7 +520,7 @@ class TestJSONLogParsing:
     """Test cases for JSONL webhook_summary, log_entry, file, and raw parsing."""
 
     @pytest.mark.parametrize(
-        ("payload", "expected_status", "expected_pr", "expected_substrings"),
+        ("payload", "expected_attrs", "expected_substrings"),
         [
             pytest.param(
                 {
@@ -524,8 +535,18 @@ class TestJSONLogParsing:
                     "timing": {"started_at": "2025-07-31T10:30:00.123000Z"},
                     "pr": {"number": 123, "title": "Test PR"},
                 },
-                "success",
-                123,
+                {
+                    "timestamp": datetime.datetime(2025, 7, 31, 10, 30, 0, 123000, tzinfo=datetime.UTC),
+                    "level": "COMPLETED",
+                    "logger_name": "GithubWebhook",
+                    "hook_id": "h1",
+                    "event_type": "pull_request",
+                    "repository": "org/test-repo",
+                    "github_user": "test-user",
+                    "pr_number": 123,
+                    "task_status": "success",
+                    "token_spend": 35,
+                },
                 ["pull_request/opened", "org/test-repo", "PR #123", "completed successfully"],
                 id="pr-success",
             ),
@@ -535,13 +556,23 @@ class TestJSONLogParsing:
                     "event_type": "issue_comment",
                     "action": "created",
                     "repository": "org/repo",
+                    "api_user": "user1",
                     "success": False,
+                    "token_spend": 10,
                     "timing": {"started_at": "2025-07-31T11:00:00+00:00"},
                     "error": {"type": "ValidationError"},
                     "pr": {"number": 456},
                 },
-                "failed",
-                456,
+                {
+                    "timestamp": datetime.datetime(2025, 7, 31, 11, 0, 0, tzinfo=datetime.UTC),
+                    "hook_id": "h2",
+                    "event_type": "issue_comment",
+                    "repository": "org/repo",
+                    "github_user": "user1",
+                    "pr_number": 456,
+                    "task_status": "failed",
+                    "token_spend": 10,
+                },
                 ["failed", "ValidationError"],
                 id="failed-with-error",
             ),
@@ -555,8 +586,14 @@ class TestJSONLogParsing:
                     "timing": {"started_at": "2025-07-31T12:00:00"},
                     "pr": None,
                 },
-                "partial",
-                None,
+                {
+                    "timestamp": datetime.datetime(2025, 7, 31, 12, 0, 0, tzinfo=datetime.UTC),
+                    "hook_id": "h3",
+                    "event_type": "push",
+                    "repository": "org/repo",
+                    "pr_number": None,
+                    "task_status": "partial",
+                },
                 ["push for org/repo", "completed with partial failures"],
                 id="partial-naive-ts-no-pr",
             ),
@@ -570,8 +607,14 @@ class TestJSONLogParsing:
                     "error": {"type": "RuntimeError"},
                     "timing": {"started_at": "2025-07-31T12:00:00Z"},
                 },
-                "failed",
-                None,
+                {
+                    "timestamp": datetime.datetime(2025, 7, 31, 12, 0, 0, tzinfo=datetime.UTC),
+                    "hook_id": "h4",
+                    "event_type": "push",
+                    "repository": "org/repo",
+                    "pr_number": None,
+                    "task_status": "failed",
+                },
                 ["failed", "RuntimeError"],
                 id="explicit-status-failed",
             ),
@@ -582,8 +625,14 @@ class TestJSONLogParsing:
                     "repository": "org/repo",
                     "timing": {"started_at": "2025-07-31T12:00:00Z"},
                 },
-                None,
-                None,
+                {
+                    "timestamp": datetime.datetime(2025, 7, 31, 12, 0, 0, tzinfo=datetime.UTC),
+                    "hook_id": "h5",
+                    "event_type": "push",
+                    "repository": "org/repo",
+                    "pr_number": None,
+                    "task_status": None,
+                },
                 ["push for org/repo"],
                 id="missing-success-and-status",
             ),
@@ -592,17 +641,16 @@ class TestJSONLogParsing:
     def test_parse_json_webhook_summary_variants(
         self,
         payload: dict[str, Any],
-        expected_status: str | None,
-        expected_pr: int | None,
+        expected_attrs: dict[str, Any],
         expected_substrings: list[str],
     ) -> None:
-        """Parses webhook_summary JSON entries across status, timezone, PR, and action combinations."""
+        """Parses webhook_summary JSON entries across status, timezone, metadata, PR, and action combinations."""
         entry = LogParser().parse_json_log_entry(json.dumps(payload))
 
         assert entry is not None
         assert entry.timestamp.tzinfo is not None
-        assert entry.task_status == expected_status
-        assert entry.pr_number == expected_pr
+        for attr, value in expected_attrs.items():
+            assert getattr(entry, attr) == value
         for sub in expected_substrings:
             assert sub in entry.message
 
@@ -647,10 +695,13 @@ class TestJSONLogParsing:
                     "api_user": "bot-user",
                 },
                 {
+                    "timestamp": datetime.datetime(2026, 3, 15, 12, 0, 0, tzinfo=datetime.UTC),
                     "level": "WARNING",
                     "logger_name": "PullRequestHandler",
                     "message": "PR labels updated",
                     "hook_id": "delivery-999",
+                    "event_type": "pull_request",
+                    "repository": "org/my-repo",
                     "pr_number": 77,
                     "github_user": "bot-user",
                     "task_id": None,
