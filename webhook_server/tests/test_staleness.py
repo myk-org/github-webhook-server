@@ -3,344 +3,231 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from webhook_server.utils.staleness import MergeCheckDebouncer, is_stale_for_pr
 
-# ---------------------------------------------------------------------------
-# is_stale_for_pr
-# ---------------------------------------------------------------------------
+
+async def _wait_for_event_or_fail(
+    event: asyncio.Event,
+    watched_tasks: list[asyncio.Task[Any]],
+    *,
+    timeout: float = 5.0,
+) -> None:
+    """Wait until *event* is set, failing immediately if a watched task exits early or times out."""
+    waiter = asyncio.create_task(event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            [waiter, *watched_tasks],
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise TimeoutError("Timed out waiting for debounce sleep event")
+        if not event.is_set():
+            for task in watched_tasks:
+                if task.done():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+                    raise AssertionError("Scheduled debounce task completed before entering sleep")
+            raise AssertionError("Debounce wait exited before event was set")
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
 
 
 class TestIsStaleForPr:
     """Tests for the is_stale_for_pr staleness utility."""
 
-    @pytest.fixture
-    def mock_pull_request(self) -> Mock:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("current_head", "webhook_sha", "expected_stale"),
+        [
+            pytest.param(
+                "abc1234567890abc1234567890abc1234567890ab",  # pragma: allowlist secret
+                "abc1234567890abc1234567890abc1234567890ab",  # pragma: allowlist secret
+                False,
+                id="matching-sha",
+            ),
+            pytest.param(
+                "new_head_sha_0000000000000000000000000000000",
+                "old_sha_000000000000000000000000000000000000",
+                True,
+                id="differing-sha",
+            ),
+        ],
+    )
+    async def test_is_stale_for_pr(self, current_head: str, webhook_sha: str, expected_stale: bool) -> None:
         pr = Mock()
-        pr.head = Mock()
-        pr.head.sha = "abc1234567890abc1234567890abc1234567890ab"  # pragma: allowlist secret
-        return pr
-
-    @pytest.fixture
-    def logger(self) -> Mock:
-        return Mock()
-
-    @pytest.mark.asyncio
-    async def test_not_stale_when_sha_matches(self, mock_pull_request: Mock, logger: Mock) -> None:
-        """Webhook SHA matches PR HEAD — event is current, not stale."""
+        logger = Mock()
         with patch("webhook_server.utils.staleness.github_api_call", new_callable=AsyncMock) as mock_api:
-            mock_api.return_value = "abc1234567890abc1234567890abc1234567890ab"  # pragma: allowlist secret
+            mock_api.return_value = current_head
 
             result = await is_stale_for_pr(
-                pull_request=mock_pull_request,
-                webhook_sha="abc1234567890abc1234567890abc1234567890ab",  # pragma: allowlist secret
+                pull_request=pr,
+                webhook_sha=webhook_sha,
                 logger=logger,
                 log_prefix="[TEST]",
             )
 
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_stale_when_sha_differs(self, mock_pull_request: Mock, logger: Mock) -> None:
-        """Webhook SHA does not match PR HEAD — event is stale."""
-        with patch("webhook_server.utils.staleness.github_api_call", new_callable=AsyncMock) as mock_api:
-            mock_api.return_value = "new_head_sha_0000000000000000000000000000000"
-
-            result = await is_stale_for_pr(
-                pull_request=mock_pull_request,
-                webhook_sha="old_sha_000000000000000000000000000000000000",
-                logger=logger,
-                log_prefix="[TEST]",
-            )
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_stale_logs_info_message(self, mock_pull_request: Mock, logger: Mock) -> None:
-        """When stale, an info log is emitted with both SHAs."""
-        with patch("webhook_server.utils.staleness.github_api_call", new_callable=AsyncMock) as mock_api:
-            mock_api.return_value = "new_sha_000000000000000000000000000000000000"
-
-            await is_stale_for_pr(
-                pull_request=mock_pull_request,
-                webhook_sha="old_sha_000000000000000000000000000000000000",
-                logger=logger,
-                log_prefix="[TEST]",
-            )
-
-        logger.info.assert_called_once()
-        call_args = logger.info.call_args
-        assert "old_sha" in str(call_args)
-        assert "new_sha" in str(call_args)
-
-    @pytest.mark.asyncio
-    async def test_not_stale_does_not_log(self, mock_pull_request: Mock, logger: Mock) -> None:
-        """When not stale, no info log is emitted."""
-        with patch("webhook_server.utils.staleness.github_api_call", new_callable=AsyncMock) as mock_api:
-            mock_api.return_value = "same_sha_0000000000000000000000000000000000000"
-
-            await is_stale_for_pr(
-                pull_request=mock_pull_request,
-                webhook_sha="same_sha_0000000000000000000000000000000000000",
-                logger=logger,
-                log_prefix="[TEST]",
-            )
-
-        logger.info.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_api_call_receives_correct_args(self, mock_pull_request: Mock, logger: Mock) -> None:
-        """github_api_call is called with logger and log_prefix."""
-        with patch("webhook_server.utils.staleness.github_api_call", new_callable=AsyncMock) as mock_api:
-            mock_api.return_value = "sha_0000000000000000000000000000000000000000"
-
-            await is_stale_for_pr(
-                pull_request=mock_pull_request,
-                webhook_sha="sha_0000000000000000000000000000000000000000",
-                logger=logger,
-                log_prefix="[TEST]",
-            )
-
-        mock_api.assert_called_once()
+        assert result is expected_stale
+        mock_api.assert_awaited_once()
         _, kwargs = mock_api.call_args
         assert kwargs["logger"] is logger
         assert kwargs["log_prefix"] == "[TEST]"
-
-
-# ---------------------------------------------------------------------------
-# MergeCheckDebouncer
-# ---------------------------------------------------------------------------
+        if expected_stale:
+            logger.info.assert_called_once()
+            call_str = str(logger.info.call_args)
+            assert webhook_sha[:7] in call_str
+            assert current_head[:7] in call_str
+        else:
+            logger.info.assert_not_called()
 
 
 class TestMergeCheckDebouncer:
     """Tests for the MergeCheckDebouncer coalescing mechanism."""
 
-    @pytest.fixture
-    def logger(self) -> Mock:
-        return Mock()
-
     @pytest.mark.asyncio
-    async def test_single_call_executes_after_window(self, logger: Mock) -> None:
-        """A single scheduled callback fires after the debounce window."""
-        debouncer = MergeCheckDebouncer(window=0.1)
+    async def test_single_call_waits_window_logs_and_clears_pending(self) -> None:
+        """A single scheduled callback waits the configured window, executes, logs info, and clears pending."""
+        debouncer = MergeCheckDebouncer(window=0.3)
+        logger = Mock()
         callback = AsyncMock()
+        sleep_started = asyncio.Event()
+        release_sleep = asyncio.Event()
+        seen_delays: list[float] = []
 
-        task = asyncio.create_task(
-            debouncer.schedule(
-                repo_full_name="org/test-repo",
-                pr_number=42,
-                callback=callback,
-                logger=logger,
-                log_prefix="[TEST]",
+        async def _gated_sleep(delay: float) -> None:
+            seen_delays.append(delay)
+            sleep_started.set()
+            await release_sleep.wait()
+
+        with patch("webhook_server.utils.staleness.asyncio.sleep", side_effect=_gated_sleep):
+            task = asyncio.create_task(
+                debouncer.schedule(
+                    repo_full_name="org/test-repo",
+                    pr_number=42,
+                    callback=callback,
+                    logger=logger,
+                    log_prefix="[TEST]",
+                )
             )
-        )
+            await _wait_for_event_or_fail(sleep_started, [task])
+            callback.assert_not_awaited()
+            assert seen_delays == [0.3]
 
-        # Not called immediately
-        await asyncio.sleep(0.02)
-        callback.assert_not_called()
+            release_sleep.set()
+            await task
 
-        # Wait for schedule to complete
-        await task
         callback.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_rapid_calls_coalesce_to_last(self, logger: Mock) -> None:
-        """Multiple rapid calls for the same PR only execute the last one."""
-        debouncer = MergeCheckDebouncer(window=0.15)
-        callback1 = AsyncMock()
-        callback2 = AsyncMock()
-        callback3 = AsyncMock()
-
-        task1 = asyncio.create_task(
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=42, callback=callback1, logger=logger, log_prefix="[TEST]"
-            )
-        )
-        task2 = asyncio.create_task(
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=42, callback=callback2, logger=logger, log_prefix="[TEST]"
-            )
-        )
-        task3 = asyncio.create_task(
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=42, callback=callback3, logger=logger, log_prefix="[TEST]"
-            )
-        )
-
-        # Wait for all to complete
-        await asyncio.gather(task1, task2, task3)
-
-        # Only the last callback should have been called
-        callback1.assert_not_awaited()
-        callback2.assert_not_awaited()
-        callback3.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_different_prs_are_independent(self, logger: Mock) -> None:
-        """Calls for different PRs are debounced independently."""
-        debouncer = MergeCheckDebouncer(window=0.1)
-        callback_pr1 = AsyncMock()
-        callback_pr2 = AsyncMock()
-
-        await asyncio.gather(
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=1, callback=callback_pr1, logger=logger, log_prefix="[TEST]"
-            ),
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=2, callback=callback_pr2, logger=logger, log_prefix="[TEST]"
-            ),
-        )
-
-        callback_pr1.assert_awaited_once()
-        callback_pr2.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_different_repos_are_independent(self, logger: Mock) -> None:
-        """Same PR number in different repos are debounced independently."""
-        debouncer = MergeCheckDebouncer(window=0.1)
-        callback_repo1 = AsyncMock()
-        callback_repo2 = AsyncMock()
-
-        await asyncio.gather(
-            debouncer.schedule(
-                repo_full_name="org/repo-a",
-                pr_number=42,
-                callback=callback_repo1,
-                logger=logger,
-                log_prefix="[TEST]",
-            ),
-            debouncer.schedule(
-                repo_full_name="org/repo-b",
-                pr_number=42,
-                callback=callback_repo2,
-                logger=logger,
-                log_prefix="[TEST]",
-            ),
-        )
-
-        callback_repo1.assert_awaited_once()
-        callback_repo2.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_superseded_call_logs_debug(self, logger: Mock) -> None:
-        """When a pending call is superseded, a debug log is emitted."""
-        debouncer = MergeCheckDebouncer(window=0.2)
-        callback1 = AsyncMock()
-        callback2 = AsyncMock()
-
-        await asyncio.gather(
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=42, callback=callback1, logger=logger, log_prefix="[TEST]"
-            ),
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=42, callback=callback2, logger=logger, log_prefix="[TEST]"
-            ),
-        )
-
-        # The second schedule should have logged a debug message about cancellation
-        logger.debug.assert_called()
-        debug_calls = [str(c) for c in logger.debug.call_args_list]
-        assert any("cancelled" in call.lower() or "superseded" in call.lower() for call in debug_calls)
-
-    @pytest.mark.asyncio
-    async def test_pending_cleared_after_execution(self, logger: Mock) -> None:
-        """After callback executes, the PR is removed from pending."""
-        debouncer = MergeCheckDebouncer(window=0.05)
-        callback = AsyncMock()
-
-        await debouncer.schedule(
-            repo_full_name="org/test-repo", pr_number=42, callback=callback, logger=logger, log_prefix="[TEST]"
-        )
-
-        # After execution, pending should be empty
         assert ("org/test-repo", 42) not in debouncer._pending
+        formatted_infos = [
+            (c.args[0] % c.args[1:] if len(c.args) > 1 else str(c.args[0])).lower() for c in logger.info.call_args_list
+        ]
+        assert any("pr #42" in msg for msg in formatted_infos)
 
     @pytest.mark.asyncio
-    async def test_execution_logs_info(self, logger: Mock) -> None:
-        """When the debounced callback fires, an info log is emitted."""
-        debouncer = MergeCheckDebouncer(window=0.05)
-        callback = AsyncMock()
+    async def test_rapid_calls_coalesce_to_last_and_log_supersession(self) -> None:
+        """Multiple rapid calls for the same PR only execute the last one and log supersession."""
+        debouncer = MergeCheckDebouncer(window=0.15)
+        logger = Mock()
+        callbacks = [AsyncMock(), AsyncMock(), AsyncMock()]
+        real_sleep = asyncio.sleep
+        last_sleeping = asyncio.Event()
+        release_last = asyncio.Event()
 
-        await debouncer.schedule(
-            repo_full_name="org/test-repo", pr_number=42, callback=callback, logger=logger, log_prefix="[TEST]"
-        )
+        async def _sleep(_delay: float) -> None:
+            last_sleeping.set()
+            await release_last.wait()
 
-        logger.info.assert_called()
-        info_calls = [str(c) for c in logger.info.call_args_list]
-        assert any("merge check" in call.lower() or "pr #42" in call.lower() for call in info_calls)
+        with patch("webhook_server.utils.staleness.asyncio.sleep", side_effect=_sleep):
+            tasks = [
+                asyncio.create_task(
+                    debouncer.schedule(
+                        repo_full_name="org/test-repo",
+                        pr_number=42,
+                        callback=cb,
+                        logger=logger,
+                        log_prefix="[TEST]",
+                    )
+                )
+                for cb in callbacks
+            ]
+            # Let all 3 schedule() calls run and cancel predecessors before releasing the final sleep
+            await real_sleep(0)
+            await _wait_for_event_or_fail(last_sleeping, [tasks[-1]])
+            release_last.set()
+            await asyncio.gather(*tasks)
+
+        callbacks[0].assert_not_awaited()
+        callbacks[1].assert_not_awaited()
+        callbacks[2].assert_awaited_once()
+        debug_calls = [str(c).lower() for c in logger.debug.call_args_list]
+        assert any("cancelled" in call or "superseded" in call for call in debug_calls)
 
     @pytest.mark.asyncio
-    async def test_callback_exception_propagates(self, logger: Mock) -> None:
-        """If the callback raises, the exception propagates to the caller."""
-        debouncer = MergeCheckDebouncer(window=0.05)
-        failing_callback = AsyncMock(side_effect=RuntimeError("merge check failed"))
+    async def test_different_prs_and_repos_are_independent(self) -> None:
+        """Calls for different PRs or different repos execute independently."""
+        debouncer = MergeCheckDebouncer(window=0.1)
+        logger = Mock()
+        cb_repo_a_pr1, cb_repo_a_pr2, cb_repo_b_pr1 = AsyncMock(), AsyncMock(), AsyncMock()
 
-        with pytest.raises(RuntimeError, match="merge check failed"):
-            await debouncer.schedule(
-                repo_full_name="org/test-repo",
-                pr_number=42,
-                callback=failing_callback,
-                logger=logger,
-                log_prefix="[TEST]",
+        with patch("webhook_server.utils.staleness.asyncio.sleep", new_callable=AsyncMock):
+            await asyncio.gather(
+                debouncer.schedule("org/repo-a", 1, cb_repo_a_pr1, logger=logger, log_prefix="[TEST]"),
+                debouncer.schedule("org/repo-a", 2, cb_repo_a_pr2, logger=logger, log_prefix="[TEST]"),
+                debouncer.schedule("org/repo-b", 1, cb_repo_b_pr1, logger=logger, log_prefix="[TEST]"),
             )
 
-        # Debouncer still works for subsequent calls
+        cb_repo_a_pr1.assert_awaited_once()
+        cb_repo_a_pr2.assert_awaited_once()
+        cb_repo_b_pr1.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_callback_exception_propagates_and_debouncer_recovers(self) -> None:
+        """A callback exception propagates and leaves the debouncer usable for subsequent calls."""
+        debouncer = MergeCheckDebouncer(window=0.05)
+        logger = Mock()
+        failing_callback = AsyncMock(side_effect=RuntimeError("merge check failed"))
         good_callback = AsyncMock()
-        await debouncer.schedule(
-            repo_full_name="org/test-repo", pr_number=42, callback=good_callback, logger=logger, log_prefix="[TEST]"
-        )
+
+        with patch("webhook_server.utils.staleness.asyncio.sleep", new_callable=AsyncMock):
+            with pytest.raises(RuntimeError, match="merge check failed"):
+                await debouncer.schedule("org/test-repo", 42, failing_callback, logger=logger, log_prefix="[TEST]")
+
+            await debouncer.schedule("org/test-repo", 42, good_callback, logger=logger, log_prefix="[TEST]")
+
         good_callback.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_custom_window(self, logger: Mock) -> None:
-        """Custom window is respected."""
-        debouncer = MergeCheckDebouncer(window=0.3)
+    async def test_external_cancellation_propagates_without_running_callback(self) -> None:
+        """Directly cancelling the internal task re-raises CancelledError without running the callback."""
+        debouncer = MergeCheckDebouncer(window=5.0)
+        logger = Mock()
         callback = AsyncMock()
+        sleep_started = asyncio.Event()
+        never_set = asyncio.Event()
 
-        task = asyncio.create_task(
-            debouncer.schedule(
-                repo_full_name="org/test-repo", pr_number=42, callback=callback, logger=logger, log_prefix="[TEST]"
+        async def _blocking_sleep(_delay: float) -> None:
+            sleep_started.set()
+            await never_set.wait()
+
+        with patch("webhook_server.utils.staleness.asyncio.sleep", side_effect=_blocking_sleep):
+            schedule_task = asyncio.create_task(
+                debouncer.schedule("org/test-repo", 42, callback, logger=logger, log_prefix="[TEST]")
             )
-        )
+            await _wait_for_event_or_fail(sleep_started, [schedule_task])
 
-        # After 0.15s, not yet called (window is 0.3s)
-        await asyncio.sleep(0.15)
-        callback.assert_not_awaited()
+            internal_task = debouncer._pending.get(("org/test-repo", 42))
+            assert internal_task is not None
+            internal_task.cancel()
 
-        # Wait for schedule to complete
-        await task
-        callback.assert_awaited_once()
+            with pytest.raises(asyncio.CancelledError):
+                await schedule_task
 
-    @pytest.mark.asyncio
-    async def test_delayed_run_cancelled_during_sleep(self, logger: Mock) -> None:
-        """Directly cancelling the internal task re-raises CancelledError."""
-        debouncer = MergeCheckDebouncer(window=5.0)  # Long window so we can cancel mid-sleep
-        callback = AsyncMock()
-
-        # Schedule in a background task so we can cancel mid-sleep
-        schedule_task = asyncio.create_task(
-            debouncer.schedule(
-                repo_full_name="org/test-repo",
-                pr_number=42,
-                callback=callback,
-                logger=logger,
-                log_prefix="[TEST]",
-            )
-        )
-        await asyncio.sleep(0.05)
-
-        # Cancel the pending internal task directly (simulating external shutdown)
-        key = ("org/test-repo", 42)
-        internal_task = debouncer._pending.get(key)
-        assert internal_task is not None
-        internal_task.cancel()
-
-        # External cancellation should propagate through schedule()
-        with pytest.raises(asyncio.CancelledError):
-            await schedule_task
-
-        # Callback should NOT have been called
         callback.assert_not_awaited()
