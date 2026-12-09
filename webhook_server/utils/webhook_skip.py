@@ -28,7 +28,11 @@ cannot drift apart.
 
 from typing import Any, Final
 
-from webhook_server.utils.constants import CAN_BE_MERGED_STR, SUCCESS_STR
+from webhook_server.utils.constants import (
+    CAN_BE_MERGED_STR,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
+    SUCCESS_STR,
+)
 
 # Delivery-local field allowlist. Nothing outside this set may influence a decision here.
 # Enforced by test_payload_skip_reason_ignores_repository_state: a payload stripped to
@@ -42,7 +46,7 @@ DELIVERY_LOCAL_FIELDS: Final[frozenset[str]] = frozenset({
 })
 
 # check_run sub-fields that are delivery-local
-DELIVERY_LOCAL_CHECK_RUN_FIELDS: Final[frozenset[str]] = frozenset({"name", "conclusion"})
+DELIVERY_LOCAL_CHECK_RUN_FIELDS: Final[frozenset[str]] = frozenset({"name", "conclusion", "external_id"})
 
 _NON_ACTIONABLE_REVIEW_THREAD_ACTIONS: Final[frozenset[str]] = frozenset({"resolved", "unresolved"})
 
@@ -57,8 +61,11 @@ def _check_run_skip_reason(hook_data: dict[str, Any]) -> str | None:
     check_run = hook_data.get("check_run") or {}
     # This is the server's own check; its conclusion here is final for this delivery and
     # the merge verdict is recomputed on the next event that can change it.
-    if check_run.get("name") == CAN_BE_MERGED_STR and check_run.get("conclusion", "") != SUCCESS_STR:
-        return f"check_run (can-be-merged, conclusion={check_run.get('conclusion', '')}, skipped)"
+    if check_run.get("name") == CAN_BE_MERGED_STR:
+        if check_run.get("external_id") == MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID:
+            return "check_run (can-be-merged, manual-merge, skipped)"
+        if check_run.get("conclusion", "") != SUCCESS_STR:
+            return f"check_run (can-be-merged, conclusion={check_run.get('conclusion', '')}, skipped)"
 
     return None
 

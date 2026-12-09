@@ -9,7 +9,15 @@ from github.GithubException import BadCredentialsException, GithubException, Unk
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from urllib3.exceptions import MaxRetryError, ResponseError
 
-from webhook_server.utils.github_retry import _is_retryable, github_api_call, github_api_call_sync
+from webhook_server.utils.github_retry import (
+    ThreadInFlightTracker,
+    _is_retryable,
+    _run_tracked,
+    bind_thread_tracker,
+    github_api_call,
+    github_api_call_sync,
+    reset_thread_tracker,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -377,3 +385,40 @@ class TestGithubApiCallSync:
         result = github_api_call_sync(func, "positional", keyword="value", logger=mock_logger, log_prefix=LOG_PREFIX)
         assert result == "ok"
         func.assert_called_once_with("positional", keyword="value")
+
+
+class TestThreadInFlightTracker:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("exc", [RuntimeError("executor shutdown"), asyncio.CancelledError()])
+    async def test_cleanup_runs_when_to_thread_rejected_or_cancelled_before_start(
+        self, mock_logger: Mock, exc: BaseException
+    ) -> None:
+        """If executor submission fails or is cancelled before starting, cleanup still runs immediately."""
+        cleaned = Mock()
+        tracker = ThreadInFlightTracker(cleaned)
+        token = bind_thread_tracker(tracker)
+        func = Mock(return_value="never")
+        try:
+            with patch("asyncio.to_thread", new=AsyncMock(side_effect=exc)):
+                with pytest.raises(type(exc)):
+                    await github_api_call(func, logger=mock_logger, log_prefix=LOG_PREFIX)
+        finally:
+            reset_thread_tracker(token)
+            tracker.mark_caller_done()
+
+        func.assert_not_called()
+        cleaned.assert_called_once()
+
+    def test_run_tracked_aborts_without_calling_func_if_caller_already_done(self) -> None:
+        """A queued call dequeued after caller cancellation aborts instead of executing func."""
+        cleaned = Mock()
+        tracker = ThreadInFlightTracker(cleaned)
+        tracker.mark_caller_done()
+        cleaned.assert_called_once()
+
+        func = Mock(return_value="should-not-run")
+        with pytest.raises(asyncio.CancelledError):
+            _run_tracked(tracker, func)
+
+        func.assert_not_called()
+        cleaned.assert_called_once()

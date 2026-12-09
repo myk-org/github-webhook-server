@@ -106,7 +106,7 @@ class MergeCheckDebouncer:
         self,
         repo_full_name: str,
         pr_number: int,
-        callback: Callable[[], Awaitable[None]],
+        callback: Callable[[], Awaitable[Any]],
         logger: logging.Logger,
         log_prefix: str,
     ) -> None:
@@ -172,7 +172,7 @@ class MergeCheckDebouncer:
     async def _delayed_run(
         self,
         key: tuple[str, int],
-        callback: Callable[[], Awaitable[None]],
+        callback: Callable[[], Awaitable[Any]],
         logger: logging.Logger,
         log_prefix: str,
     ) -> None:

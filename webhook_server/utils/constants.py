@@ -19,6 +19,7 @@ CONTAINER_COMMAND_TIMEOUT_SECONDS: int = 3600
 ADD_STR: str = "add"
 DELETE_STR: str = "delete"
 CAN_BE_MERGED_STR: str = "can-be-merged"
+MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID: str = "manual-merge"
 BUILD_CONTAINER_STR: str = "build-container"
 PYTHON_MODULE_INSTALL_STR: str = "python-module-install"
 CONVENTIONAL_TITLE_STR: str = "conventional-title"

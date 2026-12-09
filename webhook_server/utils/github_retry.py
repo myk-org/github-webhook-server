@@ -27,7 +27,9 @@ Usage::
 """
 
 import asyncio
+import contextvars
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -149,6 +151,76 @@ def github_api_call_sync[T](
     raise last_exception
 
 
+class ThreadInFlightTracker:
+    """Defer a cleanup callback until both the async caller and any in-flight worker thread exit.
+
+    When an asyncio task holding a lock is cancelled while a synchronous PyGithub call is still
+    running inside ``asyncio.to_thread``, releasing the lock from the coroutine's ``finally``
+    block would let another worker acquire it before the HTTP request finishes. Tracking the
+    in-flight executor call ensures cleanup runs the exact instant the last active thread exits
+    (or immediately when the caller finishes with no thread in flight).
+    """
+
+    def __init__(self, cleanup: Callable[[], None]) -> None:
+        self._cleanup = cleanup
+        self._lock = threading.Lock()
+        self._active_threads = 0
+        self._caller_done = False
+        self._cleaned = False
+
+    def try_enter_thread(self) -> bool:
+        """Enter the tracked section unless the caller already finished or cancelled before start."""
+        with self._lock:
+            if self._caller_done:
+                return False
+            self._active_threads += 1
+            return True
+
+    def exit_thread(self) -> None:
+        should_clean = False
+        with self._lock:
+            self._active_threads -= 1
+            if self._caller_done and self._active_threads == 0 and not self._cleaned:
+                self._cleaned = True
+                should_clean = True
+        if should_clean:
+            self._cleanup()
+
+    def mark_caller_done(self) -> None:
+        should_clean = False
+        with self._lock:
+            self._caller_done = True
+            if self._active_threads == 0 and not self._cleaned:
+                self._cleaned = True
+                should_clean = True
+        if should_clean:
+            self._cleanup()
+
+
+_active_thread_tracker: contextvars.ContextVar[ThreadInFlightTracker | None] = contextvars.ContextVar(
+    "_active_thread_tracker", default=None
+)
+
+
+def bind_thread_tracker(tracker: ThreadInFlightTracker) -> contextvars.Token[ThreadInFlightTracker | None]:
+    """Bind *tracker* to the current async context so ``github_api_call`` tracks in-flight threads."""
+    return _active_thread_tracker.set(tracker)
+
+
+def reset_thread_tracker(token: contextvars.Token[ThreadInFlightTracker | None]) -> None:
+    """Restore the previous thread tracker in the current async context."""
+    _active_thread_tracker.reset(token)
+
+
+def _run_tracked[T](tracker: ThreadInFlightTracker, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    if not tracker.try_enter_thread():
+        raise asyncio.CancelledError("Caller finished before executor thread started")
+    try:
+        return func(*args, **kwargs)
+    finally:
+        tracker.exit_thread()
+
+
 async def github_api_call[T](
     func: Callable[..., T],
     *args: Any,
@@ -184,10 +256,13 @@ async def github_api_call[T](
     # if GitHub returned a transient error after partial completion. This is an accepted
     # tradeoff — rare duplicate side effects are preferable to hard failures.
     last_exception: Exception | None = None
+    tracker = _active_thread_tracker.get()
 
     for attempt in range(_MAX_RETRIES + 1):
         try:
-            return await asyncio.to_thread(func, *args, **kwargs)
+            if tracker is None:
+                return await asyncio.to_thread(func, *args, **kwargs)
+            return await asyncio.to_thread(_run_tracked, tracker, func, *args, **kwargs)
         except asyncio.CancelledError:
             raise
         except Exception as ex:

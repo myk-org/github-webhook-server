@@ -46,7 +46,12 @@ from webhook_server.utils.constants import (
     VERIFIED_LABEL_STR,
     WIP_STR,
 )
-from webhook_server.utils.github_retry import github_api_call
+from webhook_server.utils.github_retry import (
+    ThreadInFlightTracker,
+    bind_thread_tracker,
+    github_api_call,
+    reset_thread_tracker,
+)
 
 if TYPE_CHECKING:
     from webhook_server.libs.github_api import GithubWebhook
@@ -601,12 +606,15 @@ class IssueCommentHandler:
         Allowed only when every OWNERS dir matching the changed files explicitly sets
         `root-approvers: false` and the user is an approver of every one of those dirs —
         a PR touching dirs the user cannot approve is not mergeable by them. The merge is
-        evaluated once, at the moment the command is sent: if the `can-be-merged` check run
-        on the current head SHA is green, the PR is squash-merged immediately; otherwise a
-        comment is posted and nothing else happens — no label is added and no future merge
-        is armed. Never allowed on draft PRs. Opt-in: the command works only when
-        `allow-merge-command` is enabled for the repository (repo level or global). The PR is
-        merged with the method configured via `merge-command-method` (default: squash).
+        evaluated once, at the moment the command is sent: if the latest server `can-be-merged`
+        check run on the current head SHA is already green, the PR is merged immediately;
+        otherwise the server re-evaluates `check_if_can_be_merged` live to handle in-progress,
+        queued, stale, or missing runs (e.g. same-comment `/approve` + `/merge`). If the live
+        check still does not pass, a comment is posted and nothing else happens — no label is
+        added and no future merge is armed. Never allowed on draft PRs. Opt-in: the command
+        works only when `allow-merge-command` is enabled for the repository (repo level or
+        global). The PR is merged with the method configured via `merge-command-method`
+        (default: squash).
         """
         if not self.github_webhook.allow_merge_command:
             msg = (
@@ -670,136 +678,231 @@ class IssueCommentHandler:
                 )
                 return
 
-        # Refresh the PR from GitHub and verify the head still matches the commit whose data
-        # the webhook loaded: commits pushed since then invalidate the can-be-merged evaluation,
-        # and the merge must never run against stale head data.
-        await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
-        current_head_sha = await github_api_call(
-            lambda: pull_request.head.sha, logger=self.logger, log_prefix=self.log_prefix
-        )
-        last_commit_sha = await github_api_call(
-            lambda: self.github_webhook.last_commit.sha, logger=self.logger, log_prefix=self.log_prefix
-        )
-        if current_head_sha != last_commit_sha:
-            msg = (
-                "New commits were pushed since the can-be-merged check. "
-                "Re-run `/check-can-merge` and send `/merge` again once green"
-            )
-            self.logger.info(f"{self.log_prefix} {msg}")
-            await github_api_call(
-                pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-            )
-            return
-
-        # Required labels are re-verified at merge time: the green check run is a snapshot,
-        # and removing a required label after it passed must not leave the PR mergeable.
-        required_labels = self.github_webhook.can_be_merged_required_labels
-        if required_labels:
-            current_labels = await github_api_call(
-                lambda: [_label.name for _label in pull_request.labels],
-                logger=self.logger,
-                log_prefix=self.log_prefix,
-            )
-            removed_labels = [_label for _label in required_labels if _label not in current_labels]
-            if removed_labels:
-                msg = (
-                    f"Required label(s) missing since the {CAN_BE_MERGED_STR} check: "
-                    f"{', '.join(removed_labels)}. Add them and re-run `/check-can-merge` before `/merge`"
-                )
-                self.logger.info(f"{self.log_prefix} {msg}")
-                await github_api_call(
-                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-                )
-                return
-
-        latest_conclusion = await github_api_call(
-            self._latest_server_can_be_merged_conclusion, logger=self.logger, log_prefix=self.log_prefix
-        )
-        if latest_conclusion != SUCCESS_STR:
-            msg = f"{CAN_BE_MERGED_STR} check is not green for the current head commit, not merging"
-            self.logger.info(f"{self.log_prefix} {msg}")
-            await github_api_call(
-                pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-            )
-            return
-
+        # Serialize concurrent /merge calls and hold off auto-merge while /merge refreshes
+        # PR state, validates head SHA and required labels, evaluates can-be-merged, and
+        # submits its SHA-pinned merge with the configured merge method.
         try:
-            # Pin the merge to the head SHA whose check runs were validated: GitHub rejects
-            # the merge with 409 if the PR head has moved since, so commits pushed after the
-            # can-be-merged evaluation can never be merged under a stale green run.
-            merge_status = await github_api_call(
-                pull_request.merge,
-                merge_method=self.github_webhook.merge_command_method,
-                sha=last_commit_sha,
-                logger=self.logger,
-                log_prefix=self.log_prefix,
+            manual_lock_fd, waited_for_lock = await self.check_run_handler.acquire_manual_merge_lock(
+                pr_number=pull_request.number
             )
-            # A 200 response can still carry merged=false — treat that as a failure instead of
-            # reporting success just because no exception was raised.
-            merged = bool(merge_status) and bool(
-                await github_api_call(lambda: merge_status.merged, logger=self.logger, log_prefix=self.log_prefix)
+        except OSError:
+            self.logger.exception(
+                f"{self.log_prefix} Failed to acquire manual merge lock for pull request #{pull_request.number}"
             )
-            if not merged:
-                msg = (
-                    "GitHub reported the merge as not completed — check the pull request state and send `/merge` again"
-                )
-                self.logger.warning(f"{self.log_prefix} {msg}")
-                await github_api_call(
-                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-                )
-                return
-            self.logger.info(f"{self.log_prefix} Merged pull request #{pull_request.number} by /merge command")
-        except Exception as ex:
-            # A parallel /merge task (duplicate command lines in one comment) may have already
-            # merged the PR. The shared PullRequest object caches its attributes, so refresh
-            # from GitHub before reading `merged` (best-effort: must not mask the original error).
-            try:
-                await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
-                if await github_api_call(lambda: pull_request.merged, logger=self.logger, log_prefix=self.log_prefix):
-                    self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
-                    return
-            except Exception:
-                self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
-
-            if isinstance(ex, GithubException) and ex.status in (405, 409):
-                # 409: head moved or a merge conflict from a base advance. 405 covers several
-                # distinct causes that need different advice: a parallel /merge that won
-                # before the merged flag propagated to a fresh read; the configured merge
-                # method disabled by repository policy (no retry can succeed there); and
-                # branch protection (missing required reviews or status checks), which
-                # re-sending /merge alone cannot fix.
-                error_message = str(ex.data.get("message", "")) if isinstance(ex.data, dict) else ""
-                _method = self.github_webhook.merge_command_method
-                _error_lower = error_message.lower()
-                if ex.status == 405 and "disabled" in _error_lower and _method in _error_lower:
-                    msg = (
-                        f"Merge rejected — {_method} merges are disabled for this repository by its policy; "
-                        f"`/merge` uses the {_method} method and cannot work here"
-                    )
-                elif ex.status == 405:
-                    msg = (
-                        "Merge rejected — GitHub refused the merge. This is commonly branch protection "
-                        "(missing required reviews or status checks) or a parallel merge that already "
-                        "completed. Check the pull request's merge requirements and send `/merge` again "
-                        "once they are met"
-                    )
-                else:
-                    msg = (
-                        "Merge rejected — the PR head changed or a merge conflict appeared since the "
-                        "can-be-merged check. Re-run `/check-can-merge` and send `/merge` again once green"
-                    )
-                self.logger.info(f"{self.log_prefix} {msg}")
-                await github_api_call(
-                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-                )
-                return
-            self.logger.exception(f"{self.log_prefix} Failed to merge pull request #{pull_request.number}")
             await github_api_call(
                 pull_request.create_issue_comment,
                 body="Failed to merge, check server logs for details",
                 logger=self.logger,
                 log_prefix=self.log_prefix,
             )
+            return
+
+        if manual_lock_fd is None:
+            try:
+                if await github_api_call(pull_request.is_merged, logger=self.logger, log_prefix=self.log_prefix):
+                    self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+            msg = "A merge is already in progress for this pull request; try `/merge` again once it finishes"
+            self.logger.info(f"{self.log_prefix} {msg} (PR #{pull_request.number})")
+            await github_api_call(
+                pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+            )
+            return
+
+        # Track in-flight github_api_call executor threads so cancellation during shutdown
+        # holds manual_lock_fd until the synchronous request finishes and releases it the
+        # instant that thread exits (neither releasing prematurely nor leaking until process exit).
+        lock_tracker = ThreadInFlightTracker(lambda: self.check_run_handler.release_manual_merge_lock(manual_lock_fd))
+        tracker_token = bind_thread_tracker(lock_tracker)
+        try:
+            if waited_for_lock:
+                # A previous /merge finished while we waited; return silently if the PR is now merged.
+                try:
+                    if await github_api_call(pull_request.is_merged, logger=self.logger, log_prefix=self.log_prefix):
+                        self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+
+            # Refresh the PR from GitHub and verify the head still matches the commit whose data
+            # the webhook loaded: commits pushed since then invalidate the can-be-merged evaluation,
+            # and the merge must never run against stale head data.
+            await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
+            current_head_sha = await github_api_call(
+                lambda: pull_request.head.sha, logger=self.logger, log_prefix=self.log_prefix
+            )
+            last_commit_sha = await github_api_call(
+                lambda: self.github_webhook.last_commit.sha, logger=self.logger, log_prefix=self.log_prefix
+            )
+            if current_head_sha != last_commit_sha:
+                msg = (
+                    "New commits were pushed since the can-be-merged check. "
+                    "Re-run `/check-can-merge` and send `/merge` again once green"
+                )
+                self.logger.info(f"{self.log_prefix} {msg}")
+                await github_api_call(
+                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                )
+                return
+
+            # Required labels are re-verified after acquiring the lock: the green check run is a
+            # snapshot, and removing a required label before or during the lock wait must block
+            # the merge even on the fast path.
+            required_labels = self.github_webhook.can_be_merged_required_labels
+            if required_labels:
+                current_labels = await github_api_call(
+                    lambda: [_label.name for _label in pull_request.labels],
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+                removed_labels = [_label for _label in required_labels if _label not in current_labels]
+                if removed_labels:
+                    msg = (
+                        f"Required label(s) missing since the {CAN_BE_MERGED_STR} check: "
+                        f"{', '.join(removed_labels)}. Add them and re-run `/check-can-merge` before `/merge`"
+                    )
+                    self.logger.info(f"{self.log_prefix} {msg}")
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    return
+
+            latest_conclusion = await github_api_call(
+                self._latest_server_can_be_merged_conclusion, logger=self.logger, log_prefix=self.log_prefix
+            )
+            if latest_conclusion != SUCCESS_STR:
+                self.logger.info(
+                    f"{self.log_prefix} Latest server {CAN_BE_MERGED_STR} conclusion is {latest_conclusion!r}, "
+                    f"re-evaluating {CAN_BE_MERGED_STR} live"
+                )
+                try:
+                    can_merge = await self.pull_request_handler.check_if_can_be_merged(
+                        pull_request=pull_request, skip_automerge=True
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.logger.exception(
+                        f"{self.log_prefix} Failed to evaluate {CAN_BE_MERGED_STR} for pull request "
+                        f"#{pull_request.number}"
+                    )
+                    msg = (
+                        f"Failed to evaluate {CAN_BE_MERGED_STR} check for the current head commit, "
+                        "not merging. Check server logs for details"
+                    )
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    return
+
+                if not can_merge:
+                    try:
+                        if await github_api_call(
+                            pull_request.is_merged, logger=self.logger, log_prefix=self.log_prefix
+                        ):
+                            self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                            return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+                    msg = f"{CAN_BE_MERGED_STR} check is not green for the current head commit, not merging"
+                    self.logger.info(f"{self.log_prefix} {msg}")
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    return
+
+            try:
+                # Pin the merge to the head SHA whose check runs were validated: GitHub rejects
+                # the merge with 409 if the PR head has moved since, so commits pushed after the
+                # can-be-merged evaluation can never be merged under a stale green run.
+                merge_status = await github_api_call(
+                    pull_request.merge,
+                    merge_method=self.github_webhook.merge_command_method,
+                    sha=last_commit_sha,
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+
+                # A 200 response can still carry merged=false — treat that as a failure instead of
+                # reporting success just because no exception was raised.
+                merged = bool(merge_status) and bool(
+                    await github_api_call(lambda: merge_status.merged, logger=self.logger, log_prefix=self.log_prefix)
+                )
+                if not merged:
+                    msg = (
+                        "GitHub reported the merge as not completed — "
+                        "check the pull request state and send `/merge` again"
+                    )
+                    self.logger.warning(f"{self.log_prefix} {msg}")
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    return
+                self.logger.info(f"{self.log_prefix} Merged pull request #{pull_request.number} by /merge command")
+            except Exception as ex:
+                # A parallel /merge task (duplicate command lines in one comment) may have already
+                # merged the PR. The shared PullRequest object caches its attributes, so refresh
+                # from GitHub before reading `merged` (best-effort: must not mask the original error).
+                try:
+                    await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
+                    if await github_api_call(
+                        lambda: pull_request.merged, logger=self.logger, log_prefix=self.log_prefix
+                    ):
+                        self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                        return
+                except Exception:
+                    self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+
+                if isinstance(ex, GithubException) and ex.status in (405, 409):
+                    # 409: head moved or a merge conflict from a base advance. 405 covers several
+                    # distinct causes that need different advice: a parallel /merge that won
+                    # before the merged flag propagated to a fresh read; the configured merge
+                    # method disabled by repository policy (no retry can succeed there); and
+                    # branch protection (missing required reviews or status checks), which
+                    # re-sending /merge alone cannot fix.
+                    error_message = str(ex.data.get("message", "")) if isinstance(ex.data, dict) else ""
+                    _method = self.github_webhook.merge_command_method
+                    _error_lower = error_message.lower()
+                    if ex.status == 405 and "disabled" in _error_lower and _method in _error_lower:
+                        msg = (
+                            f"Merge rejected — {_method} merges are disabled for this repository by its policy; "
+                            f"`/merge` uses the {_method} method and cannot work here"
+                        )
+                    elif ex.status == 405:
+                        msg = (
+                            "Merge rejected — GitHub refused the merge. This is commonly branch protection "
+                            "(missing required reviews or status checks) or a parallel merge that already "
+                            "completed. Check the pull request's merge requirements and send `/merge` again "
+                            "once they are met"
+                        )
+                    else:
+                        msg = (
+                            "Merge rejected — the PR head changed or a merge conflict appeared since the "
+                            "can-be-merged check. Re-run `/check-can-merge` and send `/merge` again once green"
+                        )
+                    self.logger.info(f"{self.log_prefix} {msg}")
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    return
+                self.logger.exception(f"{self.log_prefix} Failed to merge pull request #{pull_request.number}")
+                await github_api_call(
+                    pull_request.create_issue_comment,
+                    body="Failed to merge, check server logs for details",
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+        finally:
+            reset_thread_tracker(tracker_token)
+            lock_tracker.mark_caller_done()
 
     @staticmethod
     def _normalized_login(user: str) -> str:
@@ -807,38 +910,12 @@ class IssueCommentHandler:
         return user.lstrip("@").strip().casefold()
 
     def _latest_server_can_be_merged_conclusion(self) -> str | None:
-        """Return the conclusion of the latest server-run can-be-merged check (plain value).
-
-        Must be called through github_api_call, so every PyGithub read below (check-run
-        listing, app identity, name, id, conclusion) is covered by the retry policy.
-        Every status update creates a new check run, so multiple `can-be-merged` runs can
-        exist for one head SHA — pick the latest by id, independent of API ordering. Only
-        runs created by this server's GitHub App count: a PR branch could otherwise add a
-        job named `can-be-merged` and unlock the merge under its own green run.
-        """
-        check_runs = list(self.github_webhook.last_commit.get_check_runs())
-        server_runs = [
-            _check_run
-            for _check_run in check_runs
-            if _check_run.name == CAN_BE_MERGED_STR and self._is_server_check_run(_check_run)
-        ]
-        latest_run = max(server_runs, key=lambda _check_run: _check_run.id, default=None)
-        return latest_run.conclusion if latest_run is not None else None
+        """Return the conclusion of the latest server-run can-be-merged check (plain value)."""
+        return self.check_run_handler.latest_server_can_be_merged_conclusion()
 
     def _is_server_check_run(self, check_run: CheckRun) -> bool:
-        """Return True if the check run was created by this server's GitHub App.
-
-        Must be called inside a github_api_call-wrapped callable (it reads lazy PyGithub
-        attributes). A run whose app cannot be verified as the server's app is never
-        trusted: a PR branch can create its own check run named `can-be-merged`, and only
-        the creating app's identity separates the server's verdict from a self-made one.
-        """
-        try:
-            app = check_run.app
-            github_app_id = self.github_webhook.github_app_id
-            return app is not None and bool(github_app_id) and app.id == int(github_app_id)
-        except (AttributeError, TypeError, ValueError):
-            return False
+        """Return True if the check run was created by this server's GitHub App."""
+        return self.check_run_handler.is_server_check_run(check_run)
 
     def _is_user_in_approvers(self, reviewed_user: str, approvers: Iterable[str]) -> bool:
         """Return True if the user is in the given approvers list (login-normalized)."""

@@ -27,6 +27,7 @@ from webhook_server.utils.constants import (
     HAS_CONFLICTS_LABEL_STR,
     HOLD_LABEL_STR,
     LGTM_BY_LABEL_PREFIX,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
     NEEDS_REBASE_LABEL_STR,
     TOX_STR,
     VERIFIED_LABEL_STR,
@@ -2102,7 +2103,8 @@ class TestPullRequestHandler:
         # Patch is_merged as a method that returns True
         with patch.object(mock_pull_request, "is_merged", new=Mock(return_value=True)):
             with patch.object(pull_request_handler, "_check_if_pr_approved") as mock_check_approved:
-                await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+                result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+                assert result is False
                 mock_check_approved.assert_not_called()
 
     @pytest.mark.asyncio
@@ -2118,8 +2120,35 @@ class TestPullRequestHandler:
                 with patch.object(
                     pull_request_handler.labels_handler, "_remove_label", new_callable=AsyncMock
                 ) as mock_remove_label:
-                    await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+                    result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+                    assert result is False
                     mock_remove_label.assert_called_once_with(pull_request=mock_pull_request, label=CAN_BE_MERGED_STR)
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_returns_false_on_exception(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """Test check_if_can_be_merged returns False and marks check failure on unexpected exception."""
+        with (
+            patch.object(
+                pull_request_handler,
+                "skip_if_pull_request_already_merged",
+                new=AsyncMock(return_value=False),
+            ),
+            patch.object(
+                pull_request_handler.check_run_handler,
+                "set_check_in_progress",
+                new=AsyncMock(side_effect=RuntimeError("boom")),
+            ),
+            patch.object(pull_request_handler.labels_handler, "_remove_label", new=AsyncMock()) as mock_remove_label,
+            patch.object(
+                pull_request_handler.check_run_handler, "set_check_failure", new=AsyncMock()
+            ) as mock_set_failure,
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is False
+            mock_remove_label.assert_awaited_once_with(pull_request=mock_pull_request, label=CAN_BE_MERGED_STR)
+            mock_set_failure.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_check_if_can_be_merged_approved(
@@ -2138,6 +2167,9 @@ class TestPullRequestHandler:
             ),
             patch.object(pull_request_handler.github_webhook, "minimum_lgtm", 0),
             patch.object(pull_request_handler.check_run_handler, "set_check_in_progress", new=AsyncMock()),
+            patch.object(
+                pull_request_handler.check_run_handler, "set_check_success", new=AsyncMock()
+            ) as mock_set_success,
             patch.object(
                 pull_request_handler.check_run_handler,
                 "required_check_in_progress",
@@ -2164,8 +2196,150 @@ class TestPullRequestHandler:
             ),
             patch.object(pull_request_handler, "_compare_branches", new=AsyncMock(return_value={})),
         ):
-            await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is True
             mock_add_label.assert_awaited_once_with(pull_request=mock_pull_request, label=CAN_BE_MERGED_STR)
+            mock_set_success.assert_awaited_once_with(name=CAN_BE_MERGED_STR)
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_returns_false_when_set_check_success_falls_back(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """check_if_can_be_merged returns False without adding or deleting the label if set_check_success falls back."""
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ) as mocks,
+            patch.object(
+                pull_request_handler.check_run_handler,
+                "set_check_success",
+                new=AsyncMock(return_value=False),
+            ) as mock_set_success,
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is False
+            mock_set_success.assert_awaited_once_with(name=CAN_BE_MERGED_STR)
+            mocks["add_label"].assert_not_awaited()
+            mocks["remove_label"].assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_skip_automerge_sets_external_id(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """check_if_can_be_merged(skip_automerge=True) tags the success check run with external_id."""
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ) as mocks,
+            patch.object(
+                pull_request_handler.check_run_handler,
+                "set_check_success",
+                new=AsyncMock(return_value=True),
+            ) as mock_set_success,
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(
+                pull_request=mock_pull_request, skip_automerge=True
+            )
+            assert result is True
+            mock_set_success.assert_awaited_once_with(
+                name=CAN_BE_MERGED_STR, external_id=MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+            )
+            mocks["add_label"].assert_awaited_once_with(pull_request=mock_pull_request, label=CAN_BE_MERGED_STR)
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_fetches_labels_after_mergeable_poll(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """Labels (e.g. hold) added while GitHub computes mergeability are observed because polling runs first."""
+        call_order: list[str] = []
+
+        async def _poll_mergeable(*, pull_request: PullRequest) -> bool:
+            call_order.append("mergeable")
+            return True
+
+        async def _fetch_labels(*, pull_request: PullRequest) -> list[str]:
+            call_order.append("labels")
+            return [HOLD_LABEL_STR]
+
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ) as mocks,
+            patch.object(pull_request_handler, "_get_definitive_mergeable", new=AsyncMock(side_effect=_poll_mergeable)),
+            patch.object(
+                pull_request_handler.labels_handler,
+                "pull_request_labels_names",
+                new=AsyncMock(side_effect=_fetch_labels),
+            ),
+            patch.object(
+                pull_request_handler.labels_handler,
+                "wip_or_hold_labels_exists",
+                return_value="Hold label exists\n",
+            ),
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is False
+            assert call_order == ["mergeable", "labels"]
+            mocks["set_check_failure"].assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_label_error_after_success_does_not_publish_failure(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """A transient _add_label error after set_check_success does not publish a contradicting failure check."""
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ) as mocks,
+            patch.object(
+                pull_request_handler.check_run_handler,
+                "set_check_success",
+                new=AsyncMock(return_value=True),
+            ) as mock_set_success,
+            patch.object(
+                pull_request_handler.labels_handler,
+                "_add_label",
+                new=AsyncMock(side_effect=RuntimeError("label API failed")),
+            ),
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is True
+            mock_set_success.assert_awaited_once_with(name=CAN_BE_MERGED_STR)
+            mocks["set_check_failure"].assert_not_awaited()
+            pull_request_handler.logger.exception.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_refreshes_pending_mergeable_state(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """check_if_can_be_merged polls mergeable when GitHub initially reports None."""
+        mock_pull_request.number = 42
+        pull_request_handler.github_webhook.repository.get_pull.return_value = Mock(mergeable=True)
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ),
+            patch.object(mock_pull_request, "mergeable", new=None),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch.object(
+                pull_request_handler.check_run_handler,
+                "set_check_success",
+                new=AsyncMock(return_value=True),
+            ),
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is True
+            pull_request_handler.github_webhook.repository.get_pull.assert_called_once_with(42)
 
     @staticmethod
     @contextmanager

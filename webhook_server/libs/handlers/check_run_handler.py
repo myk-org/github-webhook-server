@@ -24,6 +24,7 @@ from webhook_server.utils.constants import (
     CONVENTIONAL_TITLE_STR,
     FAILURE_STR,
     IN_PROGRESS_STR,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
     PYTHON_MODULE_INSTALL_STR,
     QUEUED_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
@@ -32,7 +33,12 @@ from webhook_server.utils.constants import (
     TOX_STR,
     VERIFIED_LABEL_STR,
 )
-from webhook_server.utils.github_retry import github_api_call
+from webhook_server.utils.github_retry import (
+    ThreadInFlightTracker,
+    bind_thread_tracker,
+    github_api_call,
+    reset_thread_tracker,
+)
 from webhook_server.utils.helpers import strip_ansi_codes
 
 if TYPE_CHECKING:
@@ -274,14 +280,14 @@ class CheckRunHandler:
                 github_webhook=self.github_webhook, owners_file_handler=self.owners_file_handler
             )
 
-    def _get_automerge_lock_path(self, pr_number: int) -> Path:
-        """Return a per-PR lock file path inside the server data directory."""
+    def _get_pr_lock_path(self, pr_number: int, dirname: str) -> Path:
+        """Return a per-PR lock file path inside ``<data_dir>/logs/<dirname>``."""
         # Place under logs/ because data_dir may be a host-owned/read-only mount while logs/ is guaranteed writable.
-        lock_dir = Path(self.github_webhook.config.data_dir) / "logs" / ".automerge-locks"
+        lock_dir = Path(self.github_webhook.config.data_dir) / "logs" / dirname
         os.makedirs(lock_dir, mode=0o700, exist_ok=True)
         dir_stat = os.lstat(lock_dir)
         if not stat.S_ISDIR(dir_stat.st_mode):
-            raise OSError(f"Auto-merge lock directory is not a regular directory: {lock_dir}")
+            raise OSError(f"Merge lock directory is not a regular directory: {lock_dir}")
         secret_val = self.github_webhook.config.get_value("webhook-secret") or ""
         key = str(secret_val).encode()
         digest = hmac.new(
@@ -290,6 +296,46 @@ class CheckRunHandler:
             hashlib.sha256,
         ).hexdigest()[:32]
         return lock_dir / f"{digest}.lock"
+
+    def _get_automerge_lock_path(self, pr_number: int) -> Path:
+        """Return a per-PR auto-merge lock file path inside the server data directory."""
+        return self._get_pr_lock_path(pr_number=pr_number, dirname=".automerge-locks")
+
+    def _get_manual_merge_lock_path(self, pr_number: int) -> Path:
+        """Return a per-PR manual-merge lock file path inside the server data directory."""
+        return self._get_pr_lock_path(pr_number=pr_number, dirname=".manual-merge-locks")
+
+    async def acquire_manual_merge_lock(
+        self, pr_number: int, *, timeout: float = 30.0, poll_interval: float = 0.2
+    ) -> tuple[int | None, bool]:
+        """Wait up to *timeout* seconds for the per-PR manual-merge lock.
+
+        Used by `/merge` (to serialize concurrent `/merge` calls and hold off auto-merge
+        while `/merge` evaluates and merges) and by auto-merge (to wait for an active
+        `/merge` to finish before checking `pull_request.merged`).
+
+        Returns:
+            Tuple of ``(lock_fd, waited)``. ``lock_fd`` is ``None`` when the lock remained
+            busy until *timeout* expired; ``waited`` is ``True`` if at least one retry
+            sleep occurred.
+        """
+        lock_path = self._get_manual_merge_lock_path(pr_number=pr_number)
+        lock_fd = self._acquire_automerge_lock(lock_path)
+        if lock_fd is not None:
+            return lock_fd, False
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            await asyncio.sleep(poll_interval)
+            lock_fd = self._acquire_automerge_lock(lock_path)
+            if lock_fd is not None:
+                return lock_fd, True
+        return None, True
+
+    def release_manual_merge_lock(self, lock_fd: int) -> None:
+        """Release a manual-merge lock acquired by `acquire_manual_merge_lock`."""
+        self._release_automerge_lock(lock_fd)
 
     @staticmethod
     def _acquire_automerge_lock(lock_path: Path | str) -> int | None:
@@ -316,6 +362,58 @@ class CheckRunHandler:
         with contextlib.suppress(OSError):
             os.close(lock_fd)
 
+    def is_server_check_run(self, check_run: CheckRun) -> bool:
+        """Return True if the check run was created by this server's GitHub App.
+
+        Fails closed whenever the creating app or configured `github_app_id` cannot
+        be verified so a foreign app or workflow job cannot spoof a server-owned check.
+        """
+        try:
+            app = check_run.app
+            github_app_id = self.github_webhook.github_app_id
+            return app is not None and bool(github_app_id) and app.id == int(github_app_id)
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def latest_server_can_be_merged_conclusion(self) -> str | None:
+        """Return the conclusion of the latest server-run can-be-merged check (plain value).
+
+        Must be called through `github_api_call` so every PyGithub read below is covered
+        by the retry policy. Picks the latest server-owned run by id independent of API
+        ordering.
+        """
+        check_runs = list(self.github_webhook.last_commit.get_check_runs())
+        server_runs = [
+            _check_run
+            for _check_run in check_runs
+            if _check_run.name == CAN_BE_MERGED_STR and self.is_server_check_run(_check_run)
+        ]
+        latest_run = max(server_runs, key=lambda _check_run: _check_run.id, default=None)
+        return latest_run.conclusion if latest_run is not None else None
+
+    def server_owned_required_checks(self) -> set[str]:
+        """Return the set of mandatory check names produced by this webhook server."""
+        checks: set[str] = set()
+        if self.github_webhook.tox:
+            checks.add(TOX_STR)
+        if self.github_webhook.verified_job:
+            checks.add(VERIFIED_LABEL_STR)
+        if self.github_webhook.build_and_push_container:
+            checks.add(BUILD_CONTAINER_STR)
+        if self.github_webhook.pypi:
+            checks.add(PYTHON_MODULE_INSTALL_STR)
+        if self.github_webhook.conventional_title:
+            checks.add(CONVENTIONAL_TITLE_STR)
+        for custom_check in self.github_webhook.custom_check_runs:
+            if custom_check.get("mandatory", True):
+                checks.add(custom_check["name"])
+        if self.github_webhook.security_mandatory:
+            if self.github_webhook.security_suspicious_paths:
+                checks.add(SECURITY_SUSPICIOUS_PATHS_STR)
+            if self.github_webhook.security_committer_identity_check:
+                checks.add(SECURITY_COMMITTER_IDENTITY_STR)
+        return checks
+
     async def process_pull_request_check_run_webhook_data(self, pull_request: PullRequest | None = None) -> bool:
         """Return True if check_if_can_be_merged need to run"""
         if self.ctx:
@@ -341,32 +439,73 @@ class CheckRunHandler:
         )
 
         if check_run_name == CAN_BE_MERGED_STR:
+            if _check_run.get("external_id") == MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID:
+                self.logger.debug(
+                    f"{self.log_prefix} Skipping auto-merge for manual /merge {CAN_BE_MERGED_STR} check run"
+                )
+                if self.ctx:
+                    self.ctx.complete_step("check_run_handler")
+                return False
             if getattr(self, "labels_handler", None) and pull_request and check_run_conclusion == SUCCESS_STR:
                 if await self.labels_handler.label_exists_in_pull_request(
                     label=AUTOMERGE_LABEL_STR, pull_request=pull_request
                 ):
+                    # Wait for any in-flight manual /merge BEFORE acquiring the auto-merge lock
+                    # so a newer commit's green check_run webhook is not discarded as a duplicate
+                    # while an older commit's auto-merge is waiting on /merge.
                     try:
-                        lock_path = self._get_automerge_lock_path(pr_number=pull_request.number)
-                        lock_fd = self._acquire_automerge_lock(lock_path)
+                        manual_lock_fd, manual_waited = await self.acquire_manual_merge_lock(
+                            pr_number=pull_request.number
+                        )
                     except OSError:
                         self.logger.exception(
-                            f"{self.log_prefix} Failed to acquire auto-merge lock for pull request "
+                            f"{self.log_prefix} Failed to acquire manual-merge lock for pull request "
                             f"#{pull_request.number}"
                         )
                         if self.ctx:
                             self.ctx.complete_step("check_run_handler")
                         return False
 
-                    if lock_fd is None:
+                    if manual_lock_fd is None:
                         self.logger.info(
-                            f"{self.log_prefix} Auto-merge already in progress for pull request "
-                            f"#{pull_request.number}, skipping"
+                            f"{self.log_prefix} Manual /merge still in progress for pull request "
+                            f"#{pull_request.number}, skipping auto-merge"
                         )
                         if self.ctx:
                             self.ctx.complete_step("check_run_handler")
                         return False
 
+                    lock_fd: int | None = None
+
+                    def _release_automerge_locks() -> None:
+                        if lock_fd is not None:
+                            self._release_automerge_lock(lock_fd)
+                        self.release_manual_merge_lock(manual_lock_fd)
+
+                    lock_tracker = ThreadInFlightTracker(_release_automerge_locks)
+                    tracker_token = bind_thread_tracker(lock_tracker)
                     try:
+                        try:
+                            lock_path = self._get_automerge_lock_path(pr_number=pull_request.number)
+                            lock_fd = self._acquire_automerge_lock(lock_path)
+                        except OSError:
+                            self.logger.exception(
+                                f"{self.log_prefix} Failed to acquire auto-merge lock for pull request "
+                                f"#{pull_request.number}"
+                            )
+                            if self.ctx:
+                                self.ctx.complete_step("check_run_handler")
+                            return False
+
+                        if lock_fd is None:
+                            self.logger.info(
+                                f"{self.log_prefix} Auto-merge already in progress for pull request "
+                                f"#{pull_request.number}, skipping"
+                            )
+                            if self.ctx:
+                                self.ctx.complete_step("check_run_handler")
+                            return False
+
                         try:
                             await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
                             if await github_api_call(
@@ -380,9 +519,59 @@ class CheckRunHandler:
                                     self.ctx.complete_step("check_run_handler")
                                 return False
 
+                            event_head_sha = _check_run.get("head_sha")
+                            if manual_waited:
+                                # State may have changed while waiting for the manual /merge lock:
+                                # revalidate head SHA, automerge label, and latest server verdict.
+                                if event_head_sha:
+                                    current_head_sha = await github_api_call(
+                                        lambda: pull_request.head.sha,
+                                        logger=self.logger,
+                                        log_prefix=self.log_prefix,
+                                    )
+                                    if current_head_sha != event_head_sha:
+                                        self.logger.info(
+                                            f"{self.log_prefix} Pull request #{pull_request.number} head moved "
+                                            "while waiting for manual merge lock, skipping auto-merge"
+                                        )
+                                        if self.ctx:
+                                            self.ctx.complete_step("check_run_handler")
+                                        return False
+
+                                if not await self.labels_handler.label_exists_in_pull_request(
+                                    label=AUTOMERGE_LABEL_STR, pull_request=pull_request
+                                ):
+                                    self.logger.info(
+                                        f"{self.log_prefix} {AUTOMERGE_LABEL_STR} label removed while waiting "
+                                        f"for manual merge lock on PR #{pull_request.number}, skipping auto-merge"
+                                    )
+                                    if self.ctx:
+                                        self.ctx.complete_step("check_run_handler")
+                                    return False
+
+                                latest_conclusion = await github_api_call(
+                                    self.latest_server_can_be_merged_conclusion,
+                                    logger=self.logger,
+                                    log_prefix=self.log_prefix,
+                                )
+                                if latest_conclusion != SUCCESS_STR:
+                                    self.logger.info(
+                                        f"{self.log_prefix} Latest server {CAN_BE_MERGED_STR} conclusion is "
+                                        f"{latest_conclusion!r} after waiting for manual merge lock on PR "
+                                        f"#{pull_request.number}, skipping auto-merge"
+                                    )
+                                    if self.ctx:
+                                        self.ctx.complete_step("check_run_handler")
+                                    return False
+
+                            # Pin to the event's head SHA when present so GitHub rejects with 409
+                            # if a newer unverified commit was pushed before the merge lands.
+                            merge_kwargs: dict[str, Any] = {"merge_method": "squash"}
+                            if event_head_sha:
+                                merge_kwargs["sha"] = event_head_sha
                             merge_status = await github_api_call(
                                 pull_request.merge,
-                                merge_method="squash",
+                                **merge_kwargs,
                                 logger=self.logger,
                                 log_prefix=self.log_prefix,
                             )
@@ -460,7 +649,8 @@ class CheckRunHandler:
                             self.ctx.complete_step("check_run_handler")
                         return False
                     finally:
-                        self._release_automerge_lock(lock_fd)
+                        reset_thread_tracker(tracker_token)
+                        lock_tracker.mark_caller_done()
 
             else:
                 self.logger.debug(f"{self.log_prefix} check run is {CAN_BE_MERGED_STR}, skipping")
@@ -493,7 +683,12 @@ class CheckRunHandler:
         """
         await self.set_check_run_status(check_run=name, status=IN_PROGRESS_STR)
 
-    async def set_check_success(self, name: str, output: CheckRunOutput | None = None) -> None:
+    async def set_check_success(
+        self,
+        name: str,
+        output: CheckRunOutput | None = None,
+        external_id: str | None = None,
+    ) -> bool:
         """Set check run to success.
 
         Generic method for setting any check run (built-in or custom) to success status.
@@ -501,8 +696,17 @@ class CheckRunHandler:
         Args:
             name: The name of the check run (e.g., TOX_STR, PRE_COMMIT_STR, or custom check name)
             output: Optional output dictionary with title, summary, and text fields
+            external_id: Optional GitHub check run external_id tag
+
+        Returns:
+            True if the success check run write succeeded; False if the writer fell back to
+            publishing a failure check run after a rejected success write.
         """
-        await self.set_check_run_status(check_run=name, conclusion=SUCCESS_STR, output=output)
+        if external_id is not None:
+            return await self.set_check_run_status(
+                check_run=name, conclusion=SUCCESS_STR, output=output, external_id=external_id
+            )
+        return await self.set_check_run_status(check_run=name, conclusion=SUCCESS_STR, output=output)
 
     async def set_check_failure(self, name: str, output: CheckRunOutput | None = None) -> None:
         """Set check run to failure.
@@ -521,7 +725,8 @@ class CheckRunHandler:
         status: str = "",
         conclusion: str = "",
         output: CheckRunOutput | None = None,
-    ) -> None:
+        external_id: str | None = None,
+    ) -> bool:
         kwargs: dict[str, Any] = {"name": check_run, "head_sha": self.github_webhook.last_commit.sha}
 
         if status:
@@ -533,6 +738,9 @@ class CheckRunHandler:
 
         if output:
             kwargs["output"] = output
+
+        if external_id is not None:
+            kwargs["external_id"] = external_id
 
         msg: str = f"{self.log_prefix} check run {check_run} status: {status or conclusion}"
 
@@ -548,7 +756,7 @@ class CheckRunHandler:
             )
             if conclusion in (SUCCESS_STR, IN_PROGRESS_STR):
                 self.logger.info(msg)
-            return
+            return True
 
         except asyncio.CancelledError:
             raise  # Always re-raise CancelledError
@@ -579,6 +787,7 @@ class CheckRunHandler:
                 # Both attempts failed: the check will stay in_progress. Raising tells the caller
                 # that reporting failed instead of letting it return as if the status was sent.
                 raise retry_error
+            return False
 
     def _redact_output(self, text: str) -> str:
         """Replace sensitive tokens, passwords, and credentials with *****."""
@@ -797,34 +1006,37 @@ class CheckRunHandler:
     ) -> str:
         failed_check_runs: list[str] = []
 
-        # Find required checks that are missing entirely from check runs list
+        # Find required checks that are missing entirely from trusted check runs / statuses.
+        # For server-owned checks, only check runs created by this server's GitHub App are
+        # trusted — foreign check runs and legacy commit statuses with the same name must
+        # never satisfy or override a server-managed check.
         required_checks = set(await self.all_required_status_checks(pull_request=pull_request))
-        existing_check_names = {cr.name for cr in last_commit_check_runs}
-        missing_required_checks = required_checks - existing_check_names
+        server_owned_checks = self.server_owned_required_checks()
+        trusted_check_runs = [
+            cr for cr in last_commit_check_runs if cr.name not in server_owned_checks or self.is_server_check_run(cr)
+        ]
+        trusted_statuses = [status for status in last_commit_statuses if status.context not in server_owned_checks]
 
-        # Add missing checks to no_status list (these haven't been created yet)
-        no_status_check_runs: list[str] = list(missing_required_checks)
-
-        # Add commit statuses (legacy API) to existing checks
-        status_check_names = {status.context for status in last_commit_statuses}
+        existing_check_names = {cr.name for cr in trusted_check_runs}
+        # Add commit statuses (legacy API) for non-server-owned checks (e.g. pre-commit.ci)
+        status_check_names = {status.context for status in trusted_statuses}
         existing_check_names = existing_check_names | status_check_names
 
-        # Recalculate missing checks after adding statuses
         missing_required_checks = required_checks - existing_check_names
-        no_status_check_runs = list(missing_required_checks)
+        no_status_check_runs: list[str] = list(missing_required_checks)
 
         # Check commit statuses for failures/pending
-        self.logger.debug(f"{self.log_prefix} Status details: {[(s.context, s.state) for s in last_commit_statuses]}")
+        self.logger.debug(f"{self.log_prefix} Status details: {[(s.context, s.state) for s in trusted_statuses]}")
 
         # Filter to latest status per context (highest ID = most recent)
         status_by_context: dict[str, CommitStatus] = {}
-        for status in last_commit_statuses:
+        for status in trusted_statuses:
             if status.context not in status_by_context or status.id > status_by_context[status.context].id:
                 status_by_context[status.context] = status
 
         latest_statuses = list(status_by_context.values())
         self.logger.debug(
-            f"{self.log_prefix} Filtered {len(last_commit_statuses)} statuses to {len(latest_statuses)} latest statuses"
+            f"{self.log_prefix} Filtered {len(trusted_statuses)} statuses to {len(latest_statuses)} latest statuses"
         )
 
         for status in latest_statuses:
@@ -844,15 +1056,8 @@ class CheckRunHandler:
                 if status.context not in failed_check_runs:
                     failed_check_runs.append(status.context)
 
-        for check_run in last_commit_check_runs:
-            # Skip check runs that have a corresponding success status
-            status_contexts = {status.context for status in latest_statuses if status.state == "success"}
-            if check_run.name in status_contexts:
-                continue
-
-            if check_run.name == CAN_BE_MERGED_STR or check_run.name not in await self.all_required_status_checks(
-                pull_request=pull_request
-            ):
+        for check_run in trusted_check_runs:
+            if check_run.name == CAN_BE_MERGED_STR or check_run.name not in required_checks:
                 continue
 
             if check_run.conclusion is None:
@@ -1107,12 +1312,15 @@ class CheckRunHandler:
     ) -> tuple[str, list[str]]:
         self.logger.debug(f"{self.log_prefix} Check if any required check runs in progress.")
 
+        required_checks = set(await self.all_required_status_checks(pull_request=pull_request))
+        server_owned_checks = self.server_owned_required_checks()
         check_runs_in_progress = [
             check_run.name
             for check_run in last_commit_check_runs
             if check_run.status == IN_PROGRESS_STR
             and check_run.name != CAN_BE_MERGED_STR
-            and check_run.name in await self.all_required_status_checks(pull_request=pull_request)
+            and check_run.name in required_checks
+            and (check_run.name not in server_owned_checks or self.is_server_check_run(check_run))
         ]
 
         # Note: Status API doesn't have an "in_progress" state - only pending (queued),

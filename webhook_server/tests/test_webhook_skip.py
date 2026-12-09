@@ -40,6 +40,9 @@ class TestPayloadSkipReasons:
         # A successful can-be-merged is a real decision and must be processed
         payload["check_run"]["conclusion"] = "success"
         assert payload_skip_reason("check_run", payload) is None
+        # A manual-merge tagged can-be-merged success is skipped before cloning
+        payload["check_run"]["external_id"] = "manual-merge"
+        assert payload_skip_reason("check_run", payload) is not None
 
     def test_push_deletion_and_branch_skipped_tag_processed(self) -> None:
         assert payload_skip_reason("push", {"deleted": True}) is not None
@@ -118,9 +121,9 @@ class TestDeliveryLocalOnly:
 
     def test_delivery_local_field_list_covers_what_is_read(self) -> None:
         """Every key the rules touch must be declared, so the stripped-payload test is meaningful."""
-        # action, state, ref, deleted and check_run (+ name/conclusion within it)
+        # action, state, ref, deleted and check_run (+ name/conclusion/external_id within it)
         assert {"action", "state", "ref", "deleted", "check_run"} <= DELIVERY_LOCAL_FIELDS
-        assert DELIVERY_LOCAL_CHECK_RUN_FIELDS == {"name", "conclusion"}
+        assert DELIVERY_LOCAL_CHECK_RUN_FIELDS == {"name", "conclusion", "external_id"}
 
 
 @pytest.mark.parametrize(

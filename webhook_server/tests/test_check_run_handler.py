@@ -1,5 +1,8 @@
+import asyncio
+import contextlib
 import logging
 import os
+import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,7 @@ from webhook_server.utils.constants import (
     CONVENTIONAL_TITLE_STR,
     FAILURE_STR,
     IN_PROGRESS_STR,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
     QUEUED_STR,
@@ -68,6 +72,7 @@ class TestCheckRunHandler:
         mock_webhook.security_suspicious_paths = []
         mock_webhook.security_committer_identity_check = False
         mock_webhook.security_mandatory = False
+        mock_webhook.github_app_id = "12345"
         return mock_webhook
 
     @pytest.fixture
@@ -1689,6 +1694,36 @@ class TestCheckRunHandler:
             assert in_progress_checks == []
 
     @pytest.mark.asyncio
+    async def test_required_check_in_progress_ignores_foreign_server_owned_check(
+        self, check_run_handler: CheckRunHandler
+    ) -> None:
+        """Foreign in-progress runs named like server-owned checks are ignored; server runs are reported."""
+        mock_pull_request = Mock()
+
+        foreign_tox = Mock(spec=CheckRun)
+        foreign_tox.name = TOX_STR
+        foreign_tox.status = IN_PROGRESS_STR
+        foreign_tox.app = Mock(id=99999)
+
+        server_verified = Mock(spec=CheckRun)
+        server_verified.name = VERIFIED_LABEL_STR
+        server_verified.status = IN_PROGRESS_STR
+        server_verified.app = Mock(id=12345)
+
+        with patch.object(check_run_handler, "all_required_status_checks", return_value=[TOX_STR, VERIFIED_LABEL_STR]):
+            msg, in_progress_checks = await check_run_handler.required_check_in_progress(
+                mock_pull_request, [foreign_tox]
+            )
+            assert msg == ""
+            assert in_progress_checks == []
+
+            msg_server, in_progress_server = await check_run_handler.required_check_in_progress(
+                mock_pull_request, [foreign_tox, server_verified]
+            )
+            assert VERIFIED_LABEL_STR in msg_server
+            assert in_progress_server == [VERIFIED_LABEL_STR]
+
+    @pytest.mark.asyncio
     async def test_required_check_failed_or_no_status_missing_required_check(
         self, check_run_handler: CheckRunHandler
     ) -> None:
@@ -1702,6 +1737,7 @@ class TestCheckRunHandler:
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1727,10 +1763,12 @@ class TestCheckRunHandler:
         mock_tox_check.name = TOX_STR
         mock_tox_check.status = QUEUED_STR
         mock_tox_check.conclusion = None
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1762,6 +1800,7 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = conclusion
+        mock_tox_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=[TOX_STR]):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1782,9 +1821,11 @@ class TestCheckRunHandler:
         failed_check = Mock()
         failed_check.name = TOX_STR
         failed_check.conclusion = FAILURE_STR
+        failed_check.app = Mock(id=12345)
         never_started_check = Mock()
         never_started_check.name = VERIFIED_LABEL_STR
         never_started_check.conclusion = None
+        never_started_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=[TOX_STR, VERIFIED_LABEL_STR]):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1807,10 +1848,12 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = FAILURE_STR
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1833,14 +1876,17 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = SUCCESS_STR
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         mock_container_check = Mock()
         mock_container_check.name = BUILD_CONTAINER_STR
         mock_container_check.conclusion = SUCCESS_STR
+        mock_container_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1863,11 +1909,13 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = SUCCESS_STR
+        mock_tox_check.app = Mock(id=12345)
 
         # BUILD_CONTAINER_STR exists but is not required
         mock_container_check = Mock()
         mock_container_check.name = BUILD_CONTAINER_STR
         mock_container_check.conclusion = SUCCESS_STR
+        mock_container_check.app = Mock(id=12345)
 
         # VERIFIED_LABEL_STR is missing but not required
 
@@ -1895,6 +1943,7 @@ class TestCheckRunHandler:
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1920,15 +1969,18 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = FAILURE_STR  # Failed
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = None  # Queued/In progress
         mock_verified_check.status = QUEUED_STR
+        mock_verified_check.app = Mock(id=12345)
 
         mock_container_check = Mock()
         mock_container_check.name = BUILD_CONTAINER_STR
         mock_container_check.conclusion = SUCCESS_STR  # Successful
+        mock_container_check.app = Mock(id=12345)
 
         # PYTHON_MODULE_INSTALL_STR is missing entirely
 
@@ -1965,10 +2017,12 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = FAILURE_STR  # Failed but in progress
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         # TOX_STR is in the in_progress list (being rerun)
         check_runs_in_progress = [TOX_STR]
@@ -1998,10 +2052,12 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = SUCCESS_STR
+        mock_tox_check.app = Mock(id=12345)
 
         mock_merge_check = Mock()
         mock_merge_check.name = CAN_BE_MERGED_STR
         mock_merge_check.conclusion = FAILURE_STR  # Failed, but should be ignored
+        mock_merge_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -2034,14 +2090,17 @@ class TestCheckRunHandler:
         mock_check_run_tox = Mock(spec=CheckRun)
         mock_check_run_tox.name = TOX_STR
         mock_check_run_tox.conclusion = SUCCESS_STR
+        mock_check_run_tox.app = Mock(id=12345)
 
         mock_check_run_verified = Mock(spec=CheckRun)
         mock_check_run_verified.name = VERIFIED_LABEL_STR
         mock_check_run_verified.conclusion = None  # Queued
+        mock_check_run_verified.app = Mock(id=12345)
 
         mock_check_run_container = Mock(spec=CheckRun)
         mock_check_run_container.name = BUILD_CONTAINER_STR
         mock_check_run_container.conclusion = SUCCESS_STR
+        mock_check_run_container.app = Mock(id=12345)
 
         check_runs = [mock_check_run_tox, mock_check_run_verified, mock_check_run_container]
 
@@ -2072,6 +2131,368 @@ class TestCheckRunHandler:
         assert "Some check runs not started" in result
         assert VERIFIED_LABEL_STR in result
         assert "CodeRabbit" not in result  # Not required, should be ignored
+
+    @pytest.mark.asyncio
+    async def test_required_check_failed_or_no_status_rejects_spoofed_server_check_and_status(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Security: foreign check runs and commit statuses must not satisfy or override required checks."""
+        required_checks = [TOX_STR, VERIFIED_LABEL_STR, "external-ci"]
+
+        # Foreign app green check run impersonating server-owned `tox`
+        foreign_tox = Mock(spec=CheckRun)
+        foreign_tox.name = TOX_STR
+        foreign_tox.conclusion = SUCCESS_STR
+        foreign_tox.app = Mock(id=99999)
+
+        # Server-owned `verified` failed, accompanied by a spoofed green commit status
+        failed_verified = Mock(spec=CheckRun)
+        failed_verified.name = VERIFIED_LABEL_STR
+        failed_verified.conclusion = FAILURE_STR
+        failed_verified.app = Mock(id=12345)
+
+        # External check run failed, accompanied by a green commit status of the same name
+        failed_external = Mock(spec=CheckRun)
+        failed_external.name = "external-ci"
+        failed_external.conclusion = FAILURE_STR
+        failed_external.app = Mock(id=88888)
+
+        spoofed_verified_status = Mock(spec=CommitStatus)
+        spoofed_verified_status.context = VERIFIED_LABEL_STR
+        spoofed_verified_status.state = "success"
+        spoofed_verified_status.id = 10
+
+        spoofed_tox_status = Mock(spec=CommitStatus)
+        spoofed_tox_status.context = TOX_STR
+        spoofed_tox_status.state = "success"
+        spoofed_tox_status.id = 11
+
+        conflicting_external_status = Mock(spec=CommitStatus)
+        conflicting_external_status.context = "external-ci"
+        conflicting_external_status.state = "success"
+        conflicting_external_status.id = 12
+
+        with patch.object(check_run_handler, "all_required_status_checks", new=AsyncMock(return_value=required_checks)):
+            result = await check_run_handler.required_check_failed_or_no_status(
+                pull_request=mock_pull_request,
+                last_commit_check_runs=[foreign_tox, failed_verified, failed_external],
+                last_commit_statuses=[spoofed_verified_status, spoofed_tox_status, conflicting_external_status],
+                check_runs_in_progress=[],
+            )
+
+        assert f"Some check runs not started: {TOX_STR}" in result
+        assert VERIFIED_LABEL_STR in result
+        assert "external-ci" in result
+        assert "Some check runs failed:" in result
+
+    @pytest.mark.asyncio
+    async def test_set_check_success_returns_false_on_fallback_failure(
+        self, check_run_handler: CheckRunHandler
+    ) -> None:
+        """set_check_success returns False when initial write fails and falls back to publishing failure."""
+        check_run_handler.github_webhook.repository_by_github_app.create_check_run = Mock(
+            side_effect=[RuntimeError("rejected"), None]
+        )
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            result = await check_run_handler.set_check_success(name=CAN_BE_MERGED_STR)
+
+        assert result is False
+        assert check_run_handler.github_webhook.repository_by_github_app.create_check_run.call_count == 2
+        fallback_kwargs = check_run_handler.github_webhook.repository_by_github_app.create_check_run.call_args_list[
+            1
+        ].kwargs
+        assert fallback_kwargs["conclusion"] == FAILURE_STR
+
+    @pytest.mark.asyncio
+    async def test_set_check_success_passes_external_id_when_provided(self, check_run_handler: CheckRunHandler) -> None:
+        """set_check_success forwards external_id to create_check_run when explicitly set."""
+        check_run_handler.github_webhook.repository_by_github_app.create_check_run = Mock(return_value=None)
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            result = await check_run_handler.set_check_success(
+                name=CAN_BE_MERGED_STR, external_id=MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+            )
+
+        assert result is True
+        kwargs = check_run_handler.github_webhook.repository_by_github_app.create_check_run.call_args.kwargs
+        assert kwargs["external_id"] == MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+        assert kwargs["conclusion"] == SUCCESS_STR
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_skips_automerge_for_manual_merge_check_run(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge skips can-be-merged check runs tagged with MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["external_id"] = MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+
+        with patch("asyncio.to_thread", side_effect=_inline_to_thread):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_pull_request.merge.assert_not_called()
+        mock_pull_request.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_waits_for_manual_merge_lock(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge waits for an active manual /merge lock and sees pull_request.merged=True after release."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        manual_fd, waited = await check_run_handler.acquire_manual_merge_lock(pr_number=42)
+        assert manual_fd is not None
+        assert waited is False
+
+        orig_sleep = asyncio.sleep
+        wait_observed = asyncio.Event()
+        manual_released = False
+
+        async def _fast_sleep(_delay: float) -> None:
+            wait_observed.set()
+            await orig_sleep(0)
+
+        async def _release_after_wait() -> None:
+            nonlocal manual_released
+            await wait_observed.wait()
+            mock_pull_request.merged = True
+            check_run_handler.release_manual_merge_lock(manual_fd)
+            manual_released = True
+
+        release_task = asyncio.create_task(_release_after_wait())
+        try:
+            with (
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+                patch("webhook_server.libs.handlers.check_run_handler.asyncio.sleep", side_effect=_fast_sleep),
+            ):
+                result = await check_run_handler.process_pull_request_check_run_webhook_data(
+                    pull_request=mock_pull_request
+                )
+        finally:
+            if not release_task.done():
+                release_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release_task
+            else:
+                await release_task
+            if not manual_released:
+                check_run_handler.release_manual_merge_lock(manual_fd)
+
+        assert result is False
+        assert wait_observed.is_set()
+        mock_pull_request.merge.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_skips_when_check_failed_during_lock_wait(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge revalidates latest server can-be-merged conclusion after waiting on manual lock."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "head-sha-1"
+        mock_pull_request.head.sha = "head-sha-1"
+        mock_pull_request.merged = False
+
+        failed_run = Mock(spec=CheckRun)
+        failed_run.name = CAN_BE_MERGED_STR
+        failed_run.conclusion = FAILURE_STR
+        failed_run.id = 999
+        failed_run.app = Mock(id=12345)
+        check_run_handler.github_webhook.last_commit.get_check_runs.return_value = [failed_run]
+
+        with (
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            patch.object(
+                check_run_handler,
+                "acquire_manual_merge_lock",
+                new=AsyncMock(return_value=(789, True)),
+            ),
+            patch.object(check_run_handler, "release_manual_merge_lock") as mock_release,
+        ):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_release.assert_called_once_with(789)
+        mock_pull_request.merge.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["head_moved", "automerge_removed"])
+    async def test_process_pull_request_check_run_webhook_data_automerge_skips_on_stale_state_after_wait(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock, reason: str
+    ) -> None:
+        """Auto-merge skips if head SHA moved or automerge label was removed during manual lock wait."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "head-sha-1"
+        mock_pull_request.head.sha = "head-sha-2" if reason == "head_moved" else "head-sha-1"
+        mock_pull_request.merged = False
+        if reason == "automerge_removed":
+            check_run_handler.labels_handler.label_exists_in_pull_request = AsyncMock(side_effect=[True, False])
+
+        with (
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            patch.object(
+                check_run_handler,
+                "acquire_manual_merge_lock",
+                new=AsyncMock(return_value=(790, True)),
+            ),
+            patch.object(check_run_handler, "release_manual_merge_lock") as mock_release,
+        ):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_release.assert_called_once_with(790)
+        mock_pull_request.merge.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_pins_event_head_sha(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge passes sha=head_sha from the check_run payload so a concurrent push cannot slip in."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "verified-head-sha"
+        mock_pull_request.merged = False
+        mock_pull_request.merge.return_value = Mock(merged=True)
+
+        with patch("asyncio.to_thread", side_effect=_inline_to_thread):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_pull_request.merge.assert_called_once_with(merge_method="squash", sha="verified-head-sha")
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_newer_commit_not_dropped_during_manual_wait(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """An older auto-merge waiting on the manual lock does not hold the auto-merge lock and drop a newer commit."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "old-sha"
+
+        newer_webhook = Mock()
+        newer_webhook.config = check_run_handler.github_webhook.config
+        newer_webhook.logger = Mock()
+        newer_webhook.log_prefix = "[TEST-NEW]"
+        newer_webhook.repository = check_run_handler.github_webhook.repository
+        newer_webhook.repository_full_name = check_run_handler.github_webhook.repository_full_name
+        newer_webhook.github_app_id = "12345"
+        newer_webhook.ctx = None
+        newer_run = Mock(spec=CheckRun)
+        newer_run.name = CAN_BE_MERGED_STR
+        newer_run.conclusion = SUCCESS_STR
+        newer_run.id = 200
+        newer_run.app = Mock(id=12345)
+        newer_webhook.last_commit = Mock(sha="new-sha", get_check_runs=Mock(return_value=[newer_run]))
+        newer_webhook.hook_data = {
+            "action": "completed",
+            "check_run": {
+                "name": CAN_BE_MERGED_STR,
+                "status": "completed",
+                "conclusion": SUCCESS_STR,
+                "head_sha": "new-sha",
+            },
+        }
+        newer_handler = CheckRunHandler(newer_webhook)
+        newer_handler.labels_handler = check_run_handler.labels_handler
+
+        mock_pull_request.head.sha = "new-sha"
+        mock_pull_request.merged = False
+        mock_pull_request.merge.return_value = Mock(merged=True)
+
+        manual_fd, _ = await check_run_handler.acquire_manual_merge_lock(pr_number=42)
+        assert manual_fd is not None
+        orig_sleep = asyncio.sleep
+        both_waiting = asyncio.Event()
+        waiters = 0
+        manual_released = False
+
+        async def _fast_sleep(_delay: float) -> None:
+            nonlocal waiters
+            waiters += 1
+            if waiters >= 2:
+                both_waiting.set()
+            await orig_sleep(0)
+
+        async def _release_when_both_waiting() -> None:
+            nonlocal manual_released
+            await both_waiting.wait()
+            check_run_handler.release_manual_merge_lock(manual_fd)
+            manual_released = True
+
+        release_task = asyncio.create_task(_release_when_both_waiting())
+        try:
+            with (
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+                patch("webhook_server.libs.handlers.check_run_handler.asyncio.sleep", side_effect=_fast_sleep),
+            ):
+                await asyncio.gather(
+                    check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request),
+                    newer_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request),
+                )
+        finally:
+            if not release_task.done():
+                release_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release_task
+            else:
+                await release_task
+            if not manual_released:
+                check_run_handler.release_manual_merge_lock(manual_fd)
+
+        mock_pull_request.merge.assert_called_once_with(merge_method="squash", sha="new-sha")
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_holds_locks_on_cancel_until_thread_exits(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Cancellation during auto-merge holds both locks while pull_request.merge runs, then releases both."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        mock_pull_request.merged = False
+        merge_started = threading.Event()
+        allow_merge_finish = threading.Event()
+        locks_released = threading.Event()
+
+        def _blocking_merge(**_kwargs: Any) -> Mock:
+            merge_started.set()
+            allow_merge_finish.wait(timeout=2.0)
+            return Mock(merged=True)
+
+        mock_pull_request.merge.side_effect = _blocking_merge
+        orig_release_manual = check_run_handler.release_manual_merge_lock
+
+        def _track_release_manual(lock_fd: int) -> None:
+            orig_release_manual(lock_fd)
+            locks_released.set()
+
+        try:
+            with patch.object(
+                check_run_handler,
+                "release_manual_merge_lock",
+                side_effect=_track_release_manual,
+            ):
+                task = asyncio.create_task(
+                    check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+                )
+                assert await asyncio.to_thread(merge_started.wait, 2.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                # Both locks MUST still be held while the executor thread is running pull_request.merge()
+                auto_lock_path = check_run_handler._get_automerge_lock_path(pr_number=42)
+                assert CheckRunHandler._acquire_automerge_lock(auto_lock_path) is None
+                contender_manual, _ = await check_run_handler.acquire_manual_merge_lock(pr_number=42, timeout=0.0)
+                assert contender_manual is None
+                assert not locks_released.is_set()
+
+                # Once the executor thread returns, BOTH locks must be released immediately
+                allow_merge_finish.set()
+                assert await asyncio.to_thread(locks_released.wait, 2.0)
+                after_auto = CheckRunHandler._acquire_automerge_lock(auto_lock_path)
+                assert after_auto is not None
+                CheckRunHandler._release_automerge_lock(after_auto)
+                after_manual, _ = await check_run_handler.acquire_manual_merge_lock(pr_number=42, timeout=0.0)
+                assert after_manual is not None
+                orig_release_manual(after_manual)
+        finally:
+            allow_merge_finish.set()
 
 
 class TestCheckRunRepositoryCloning:

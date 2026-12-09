@@ -33,6 +33,7 @@ from webhook_server.utils.constants import (
     HOLD_LABEL_STR,
     LABELS_SEPARATOR,
     LGTM_BY_LABEL_PREFIX,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
     NEEDS_REBASE_LABEL_STR,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
@@ -2025,9 +2026,9 @@ For more information, please refer to the project documentation or contact the m
                     log_prefix=self.log_prefix,
                 )
 
-    async def check_if_can_be_merged(self, pull_request: PullRequest) -> None:
+    async def check_if_can_be_merged(self, pull_request: PullRequest, *, skip_automerge: bool = False) -> bool:
         """
-        Check if PR can be merged and set the job for it
+        Check if PR can be merged and set the job for it.
 
         Check the following:
             None of the required status checks in progress.
@@ -2037,6 +2038,15 @@ For more information, please refer to the project documentation or contact the m
             PR status is not 'dirty'.
             PR has no changed requests from approvers.
             PR is not behind its base branch when branch protection requires up-to-date branches.
+
+        Args:
+            pull_request: Pull request to evaluate.
+            skip_automerge: When True (used by `/merge`), tag the published success check run so
+                the separate auto-merge check_run handler does not race the manual merge.
+
+        Returns:
+            True only when merge eligibility passes and `set_check_success` completes;
+            False otherwise (already merged, failure reasons present, or an error occurred).
         """
         if self.ctx:
             self.ctx.start_step("check_merge_eligibility")
@@ -2045,7 +2055,7 @@ For more information, please refer to the project documentation or contact the m
             self.logger.debug(f"{self.log_prefix} Pull request already merged")
             if self.ctx:
                 self.ctx.complete_step("check_merge_eligibility", can_merge=False, reason="already_merged")
-            return
+            return False
 
         output: CheckRunOutput = {
             "title": "Check if can be merged",
@@ -2057,6 +2067,16 @@ For more information, please refer to the project documentation or contact the m
         try:
             self.logger.info(f"{self.log_prefix} Check if {CAN_BE_MERGED_STR}.")
             await self.check_run_handler.set_check_in_progress(name=CAN_BE_MERGED_STR)
+
+            # Resolve mergeability BEFORE fetching check runs, statuses, review threads, and labels:
+            # _get_definitive_mergeable() may poll up to 30s while GitHub computes conflicts, and
+            # labels (e.g. `hold`) or check failures arriving during that wait must be reflected in
+            # the snapshots below.
+            is_pr_mergable = await self._get_definitive_mergeable(pull_request=pull_request)
+            self.logger.debug(f"{self.log_prefix} PR mergeable is {is_pr_mergable}")
+            if not is_pr_mergable:
+                failure_output += f"PR is not mergeable: {is_pr_mergable}\n"
+
             # Fetch check runs, statuses, and optionally unresolved threads in parallel
             _check_runs_task = github_api_call(
                 lambda: list(self.github_webhook.last_commit.get_check_runs()),
@@ -2086,13 +2106,6 @@ For more information, please refer to the project documentation or contact the m
                 self.logger.debug(f"{self.log_prefix} Commit statuses: {status_names}")
             _labels = await self.labels_handler.pull_request_labels_names(pull_request=pull_request)
             self.logger.debug(f"{self.log_prefix} check if can be merged. PR labels are: {_labels}")
-
-            is_pr_mergable = await github_api_call(
-                lambda: pull_request.mergeable, logger=self.logger, log_prefix=self.log_prefix
-            )
-            self.logger.debug(f"{self.log_prefix} PR mergeable is {is_pr_mergable}")
-            if not is_pr_mergable:
-                failure_output += f"PR is not mergeable: {is_pr_mergable}\n"
 
             behind_failure_output = await self._check_if_base_branch_protection_blocks_behind_pr(
                 pull_request=pull_request
@@ -2151,12 +2164,37 @@ For more information, please refer to the project documentation or contact the m
             self.logger.debug(f"{self.log_prefix} _check_if_pr_approved: {failure_output}")
 
             if not failure_output:
-                await self.labels_handler._add_label(pull_request=pull_request, label=CAN_BE_MERGED_STR)
-                await self.check_run_handler.set_check_success(name=CAN_BE_MERGED_STR)
+                success_written = (
+                    await self.check_run_handler.set_check_success(
+                        name=CAN_BE_MERGED_STR, external_id=MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+                    )
+                    if skip_automerge
+                    else await self.check_run_handler.set_check_success(name=CAN_BE_MERGED_STR)
+                )
+                if not success_written:
+                    self.logger.warning(
+                        f"{self.log_prefix} Failed to publish {CAN_BE_MERGED_STR} success check run; "
+                        "reporting merge ineligible"
+                    )
+                    if self.ctx:
+                        self.ctx.complete_step(
+                            "check_merge_eligibility", can_merge=False, reason="failed_to_set_check_success"
+                        )
+                    return False
+                try:
+                    await self.labels_handler._add_label(pull_request=pull_request, label=CAN_BE_MERGED_STR)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # The authoritative success check run is already published; a transient label
+                    # update error must not fall through to publish a contradicting failure check.
+                    self.logger.exception(
+                        f"{self.log_prefix} Failed to add {CAN_BE_MERGED_STR} label after publishing success check run"
+                    )
                 self.logger.info(f"{self.log_prefix} Pull request can be merged")
                 if self.ctx:
                     self.ctx.complete_step("check_merge_eligibility", can_merge=True)
-                return
+                return True
 
             self.logger.debug(f"{self.log_prefix} cannot be merged: {failure_output}")
             output["text"] = failure_output
@@ -2176,6 +2214,8 @@ For more information, please refer to the project documentation or contact the m
             await self.check_run_handler.set_check_failure(name=CAN_BE_MERGED_STR, output=output)
             if self.ctx:
                 self.ctx.fail_step("check_merge_eligibility", ex, traceback.format_exc())
+
+        return False
 
     async def _check_if_pr_approved(self, labels: list[str]) -> str:
         self.logger.info(f"{self.log_prefix} Check if pull request is approved by pull request labels.")
