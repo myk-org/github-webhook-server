@@ -624,7 +624,25 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
                     github_webhook=github_webhook,
                     owners_file_handler=owners_file_handler,
                 )
-                await runner_handler.run_retests(supported_retests=runnable, pull_request=pull_request)
+                try:
+                    await runner_handler.run_retests(supported_retests=runnable, pull_request=pull_request)
+                except asyncio.CancelledError:
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelling() > 0:
+                        raise
+                    github_webhook.logger.info(
+                        f"{github_webhook.log_prefix} Recovered retest task was superseded while worker is active; "
+                        "concluding remaining recovered checks as cancelled"
+                    )
+                    for check_name in runnable:
+                        await _conclude_single_check_run(
+                            github_webhook=github_webhook,
+                            head_sha=item.head_sha,
+                            check_name=check_name,
+                            conclusion="cancelled",
+                            title=f"{check_name} superseded",
+                            summary=f"Recovered `{check_name}` run was superseded by a newer live request.",
+                        )
 
             if run_can_be_merged:
                 pull_request_handler = PullRequestHandler(

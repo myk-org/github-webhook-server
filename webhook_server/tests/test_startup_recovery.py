@@ -25,6 +25,7 @@ from webhook_server.utils.constants import (
 from webhook_server.utils.github_repository_settings import InterruptedCheckRun, InterruptedPullRequest
 from webhook_server.utils.startup_recovery import (
     _conclude_single_check_run,
+    _recover_pull_request,
     claim_startup_recovery_manifest,
     recover_interrupted_pull_requests,
     write_startup_recovery_manifest,
@@ -248,6 +249,72 @@ class TestRecoverInterruptedPullRequests:
         assert failed_kwargs["conclusion"] == FAILURE_STR
         wh.cleanup.assert_awaited_once()
         assert wh.active_check_runs == {}
+
+    async def test_child_retest_cancel_concludes_runnable_and_still_checks_merge(self, stack: dict[str, Mock]) -> None:
+        """A CancelledError from the child retest (task not cancelling) concludes runnable checks as cancelled
+        in place, yet check_if_can_be_merged still runs and clean cleanup completes."""
+        item = _item([(TOX_STR, 1), (CAN_BE_MERGED_STR, 2)])
+        wh, pull_request, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        stack["runner_cls"].return_value.run_retests = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise CancelledError
+
+        # The leftover runnable check run is concluded in place as cancelled (superseded)
+        completed_edits = [
+            call for call in check_run_mocks[1].edit.call_args_list if call.kwargs.get("status") == "completed"
+        ]
+        assert len(completed_edits) == 1
+        superseded_kwargs = completed_edits[0].kwargs
+        assert superseded_kwargs["conclusion"] == "cancelled"
+        assert "superseded" in superseded_kwargs["output"]["title"]
+        # can-be-merged still runs despite the child retest being cancelled
+        stack["pull_request_cls"].return_value.check_if_can_be_merged.assert_awaited_once_with(
+            pull_request=pull_request
+        )
+        wh.cleanup.assert_awaited_once()
+        assert (item.head_sha, TOX_STR) not in wh.active_check_runs
+
+    async def test_real_task_cancellation_during_retests_propagates(self, stack: dict[str, Mock]) -> None:
+        """Cancelling the worker task while retests run re-raises CancelledError, concludes no check runs
+        in place (only the stamp remains) and still awaits cleanup."""
+        item = _item([(TOX_STR, 1), (CAN_BE_MERGED_STR, 2)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        run_retests_reached = asyncio.Event()
+        run_retests_blocker = asyncio.Event()
+
+        async def _blocked_retests(**_kwargs: Any) -> None:
+            run_retests_reached.set()
+            await run_retests_blocker.wait()
+
+        stack["runner_cls"].return_value.run_retests = AsyncMock(side_effect=_blocked_retests)
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            task = asyncio.get_running_loop().create_task(
+                _recover_pull_request(item=item, semaphore=asyncio.Semaphore(1))
+            )
+            try:
+                await run_retests_reached.wait()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                run_retests_blocker.set()
+
+        for run in check_run_mocks.values():
+            # Only the startup-recovery stamp happened; no terminal conclusion was stamped in place
+            assert len(run.edit.call_args_list) == 1
+            assert run.edit.call_args_list[0].kwargs.get("external_id") == STARTUP_RECOVERED_EXTERNAL_ID
+        assert (item.head_sha, TOX_STR) in wh.active_check_runs
+        assert (item.head_sha, CAN_BE_MERGED_STR) in wh.active_check_runs
+        stack["pull_request_cls"].return_value.check_if_can_be_merged.assert_not_awaited()
+        wh.cleanup.assert_awaited_once()
 
     async def test_webhook_init_failure_fails_unseeded_runs_via_app_api(self, stack: dict[str, Mock]) -> None:
         """GithubWebhook init failure falls back to failing each queued run directly via the GitHub App API."""
