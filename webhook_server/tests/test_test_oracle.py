@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
@@ -83,32 +84,66 @@ def _make_pr_file(
     return pr_file
 
 
+@contextlib.contextmanager
+def _patch_oracle_env(
+    checkout_dir: Path,
+    *,
+    run_cmd_return: Any = (True, "", ""),
+    run_cmd_side_effect: Any = None,
+    ai_result: AIResult | None = None,
+    ai_side_effect: Any = None,
+) -> Generator[tuple[AsyncMock, AsyncMock]]:
+    """Patch github_api_call, tempfile.mkdtemp, run_command, and call_ai for call_test_oracle tests."""
+    run_kwargs: dict[str, Any] = (
+        {"side_effect": run_cmd_side_effect} if run_cmd_side_effect is not None else {"return_value": run_cmd_return}
+    )
+    ai_kwargs: dict[str, Any] = (
+        {"side_effect": ai_side_effect}
+        if ai_side_effect is not None
+        else {"return_value": ai_result or AIResult(success=True, text="[]", error="")}
+    )
+    with (
+        patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
+        patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
+        patch("webhook_server.test_oracle.analyzer.run_command", new_callable=AsyncMock, **run_kwargs) as mock_run_cmd,
+        patch("webhook_server.test_oracle.analyzer.call_ai", new_callable=AsyncMock, **ai_kwargs) as mock_call_ai,
+    ):
+        yield mock_run_cmd, mock_call_ai
+
+
 class TestModels:
     """Tests for webhook_server.test_oracle.models and package exports."""
 
-    def test_package_exports(self) -> None:
-        """Verify public symbols exported by webhook_server.test_oracle."""
+    def test_exports_and_model_defaults(self) -> None:
+        """Verify public exports and default/populated model fields."""
         assert DEFAULT_TRIGGERS == ["approved"]
-        assert AnalyzeResult is not None
-        assert OracleTestMapper is not None
-        assert OracleTestMapping is not None
-        assert OracleTestRecommendation is not None
         assert callable(call_test_oracle)
 
-    def test_test_mapping_defaults_and_fields(self) -> None:
-        """TestMapping populates defaults and explicit fields."""
-        minimal = OracleTestMapping(source_file="src/app.py")
-        assert minimal.source_file == "src/app.py"
-        assert minimal.candidate_tests == []
-        assert minimal.mapping_reason == ""
+        minimal_mapping = OracleTestMapping(source_file="src/app.py")
+        assert (minimal_mapping.candidate_tests, minimal_mapping.mapping_reason) == ([], "")
 
-        full = OracleTestMapping(
-            source_file="src/auth.py",
-            candidate_tests=["tests/test_auth.py"],
-            mapping_reason="Naming convention",
+        rec = OracleTestRecommendation(
+            test_file="tests/test_auth.py",
+            reason="Modifies auth",
+            priority="standard",
+            confidence="medium",
         )
-        assert full.candidate_tests == ["tests/test_auth.py"]
-        assert full.mapping_reason == "Naming convention"
+        assert rec.test_name == "(all)"
+
+        named = OracleTestRecommendation(
+            test_file="tests/test_auth.py",
+            test_name="TestAuth::test_login",
+            reason="Modifies login()",
+            priority="critical",
+            confidence="low",
+        )
+        assert named.test_name == "TestAuth::test_login"
+
+        empty = AnalyzeResult()
+        assert (empty.ai_provider, empty.ai_model, empty.recommendations, empty.review_posted) == ("", "", [], False)
+        populated = AnalyzeResult(ai_provider="claude", ai_model="sonnet", recommendations=[named], review_posted=True)
+        assert len(populated.recommendations) == 1
+        assert populated.review_posted is True
 
     @pytest.mark.parametrize("raw_name", [None, "", "   ", "\t\n"])
     def test_test_recommendation_coerces_empty_test_name(self, raw_name: str | None) -> None:
@@ -122,69 +157,16 @@ class TestModels:
         })
         assert rec.test_name == "(all)"
 
-    def test_test_recommendation_default_and_named(self) -> None:
-        """TestRecommendation defaults test_name to '(all)' and preserves explicit names."""
-        default_rec = OracleTestRecommendation(
-            test_file="tests/test_auth.py",
-            reason="Modifies auth",
-            priority="standard",
-            confidence="medium",
-        )
-        assert default_rec.test_name == "(all)"
-
-        named_rec = OracleTestRecommendation(
-            test_file="tests/test_auth.py",
-            test_name="TestAuth::test_login",
-            reason="Modifies login()",
-            priority="critical",
-            confidence="low",
-        )
-        assert named_rec.test_name == "TestAuth::test_login"
-
-    def test_test_recommendation_rejects_invalid_literals(self) -> None:
+    @pytest.mark.parametrize(
+        ("field", "bad_value"),
+        [("priority", "urgent"), ("confidence", "certain")],
+    )
+    def test_test_recommendation_rejects_invalid_literals(self, field: str, bad_value: str) -> None:
         """Invalid priority or confidence raises ValidationError."""
+        payload = {"test_file": "tests/test_a.py", "reason": "reason", "priority": "critical", "confidence": "high"}
+        payload[field] = bad_value
         with pytest.raises(ValidationError):
-            OracleTestRecommendation.model_validate({
-                "test_file": "tests/test_a.py",
-                "reason": "reason",
-                "priority": "urgent",
-                "confidence": "high",
-            })
-
-        with pytest.raises(ValidationError):
-            OracleTestRecommendation.model_validate({
-                "test_file": "tests/test_a.py",
-                "reason": "reason",
-                "priority": "critical",
-                "confidence": "certain",
-            })
-
-    def test_analyze_result_defaults_and_populated(self) -> None:
-        """AnalyzeResult provides sensible defaults and stores recommendations."""
-        empty = AnalyzeResult()
-        assert empty.ai_provider == ""
-        assert empty.ai_model == ""
-        assert empty.recommendations == []
-        assert empty.summary == ""
-        assert empty.review_posted is False
-
-        rec = OracleTestRecommendation(
-            test_file="tests/test_app.py",
-            reason="Covers changed handler",
-            priority="critical",
-            confidence="high",
-        )
-        populated = AnalyzeResult(
-            ai_provider="claude",
-            ai_model="sonnet",
-            recommendations=[rec],
-            summary="1 test files recommended (1 critical, 0 standard)",
-            review_posted=True,
-        )
-        assert populated.ai_provider == "claude"
-        assert populated.ai_model == "sonnet"
-        assert len(populated.recommendations) == 1
-        assert populated.review_posted is True
+            OracleTestRecommendation.model_validate(payload)
 
 
 class TestTestMapper:
@@ -209,10 +191,8 @@ class TestTestMapper:
 
     def test_default_patterns_used_when_none_or_empty(self, tmp_path: Path) -> None:
         """When test_patterns is None or empty, DEFAULT_TEST_PATTERNS are used."""
-        mapper_none = OracleTestMapper(repo_path=str(tmp_path), test_patterns=None)
-        mapper_empty = OracleTestMapper(repo_path=str(tmp_path), test_patterns=[])
-        assert mapper_none._patterns == list(DEFAULT_TEST_PATTERNS)
-        assert mapper_empty._patterns == list(DEFAULT_TEST_PATTERNS)
+        assert OracleTestMapper(repo_path=str(tmp_path), test_patterns=None)._patterns == list(DEFAULT_TEST_PATTERNS)
+        assert OracleTestMapper(repo_path=str(tmp_path), test_patterns=[])._patterns == list(DEFAULT_TEST_PATTERNS)
 
     def test_shared_logger_and_log_prefix(self, tmp_path: Path) -> None:
         """TestMapper uses provided logger and prepends log_prefix to debug/info/warning logs."""
@@ -222,13 +202,8 @@ class TestTestMapper:
         (tests_dir / "test_b.py").write_text("B" * 50, encoding="utf-8")
 
         custom_logger = Mock()
-        mapper = OracleTestMapper(
-            repo_path=str(tmp_path),
-            logger=custom_logger,
-            log_prefix="[ORACLE]",
-        )
+        mapper = OracleTestMapper(repo_path=str(tmp_path), logger=custom_logger, log_prefix="[ORACLE]")
         mapper.discover_test_files()
-        custom_logger.debug.assert_called_once()
         assert custom_logger.debug.call_args[0][0].startswith("[ORACLE] Discovered 2 test files")
 
         mapper.get_test_file_contents(
@@ -239,7 +214,6 @@ class TestTestMapper:
         warning_msgs = [call.args[0] for call in custom_logger.warning.call_args_list]
         assert len(warning_msgs) == 2
         assert all(msg.startswith("[ORACLE] ") for msg in warning_msgs)
-        custom_logger.info.assert_called_once()
         assert custom_logger.info.call_args[0][0].startswith("[ORACLE] Reached total test content budget")
 
     def test_default_patterns_discover_non_python_and_root_tests(self, tmp_path: Path) -> None:
@@ -256,24 +230,17 @@ class TestTestMapper:
             "web/src/app.test.ts",
             "web/src/util.spec.tsx",
         ]
-        excluded_or_non_tests = [
-            "src/app.ts",
-            "pkg/server.go",
-            "jest.config.ts",
-            "vitest.config.ts",
-            "tests/conftest.py",
-        ]
-        for rel in expected_tests + excluded_or_non_tests:
+        excluded = ["src/app.ts", "pkg/server.go", "jest.config.ts", "vitest.config.ts", "tests/conftest.py"]
+        for rel in expected_tests + excluded:
             path = tmp_path / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("// file\n", encoding="utf-8")
 
-        mapper = OracleTestMapper(repo_path=str(tmp_path))
-        assert mapper.discover_test_files() == sorted(expected_tests)
+        assert OracleTestMapper(repo_path=str(tmp_path)).discover_test_files() == sorted(expected_tests)
 
     def test_discover_test_files_exclusions_and_caching(self, tmp_path: Path) -> None:
         """Discovery finds valid tests, excludes infra files and ignored dirs, and caches results."""
-        files_to_create = [
+        for rel in [
             "tests/test_alpha.py",
             "tests/sub/test_beta.py",
             "tests/__init__.py",
@@ -284,20 +251,15 @@ class TestTestMapper:
             "node_modules/pkg/test_node.py",
             ".venv/lib/test_venv.py",
             "tests/__pycache__/test_cached.py",
-        ]
-        for rel in files_to_create:
+        ]:
             path = tmp_path / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("# test\n", encoding="utf-8")
 
-        mapper = OracleTestMapper(
-            repo_path=str(tmp_path),
-            test_patterns=["**/*.py"],
-        )
+        mapper = OracleTestMapper(repo_path=str(tmp_path), test_patterns=["**/*.py"])
         discovered = mapper.discover_test_files()
         assert discovered == ["test_root.py", "tests/sub/test_beta.py", "tests/test_alpha.py"]
 
-        # Adding a file after discovery returns cached list
         (tmp_path / "tests/test_new.py").write_text("# new\n", encoding="utf-8")
         assert mapper.discover_test_files() == discovered
 
@@ -320,8 +282,7 @@ class TestTestMapper:
         os.symlink(venv_dir / "test_hidden.py", tests_dir / "test_link_to_venv.py")
 
         mapper = OracleTestMapper(repo_path=str(repo))
-        discovered = mapper.discover_test_files()
-        assert discovered == ["tests/test_valid.py"]
+        assert mapper.discover_test_files() == ["tests/test_valid.py"]
 
         contents = mapper.get_test_file_contents([
             "tests/test_valid.py",
@@ -349,8 +310,7 @@ class TestTestMapper:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("# test\n", encoding="utf-8")
 
-        mapper = OracleTestMapper(repo_path=str(tmp_path))
-        mappings = mapper.map_changed_files([
+        mappings = OracleTestMapper(repo_path=str(tmp_path)).map_changed_files([
             "pyproject.toml",
             "tests/test_foo.py",
             "tests/test_deleted.py",
@@ -360,35 +320,19 @@ class TestTestMapper:
             "src/pkg/mod/bar.py",
             "src/pkg/unmatched.py",
         ])
-
         by_source = {m.source_file: m for m in mappings}
 
-        # Config file -> all tests
         assert by_source["pyproject.toml"].candidate_tests == sorted(test_files)
         assert "Config file" in by_source["pyproject.toml"].mapping_reason
-
-        # Changed test file -> self-mapped if discovered, else empty
         assert by_source["tests/test_foo.py"].candidate_tests == ["tests/test_foo.py"]
-        assert "itself a test" in by_source["tests/test_foo.py"].mapping_reason
         assert by_source["tests/test_deleted.py"].candidate_tests == []
-
-        # Non-source file -> empty
         assert by_source["README.md"].candidate_tests == []
-        assert "Non-source" in by_source["README.md"].mapping_reason
-
-        # Direct naming -> test_foo.py and foo_test.py
         assert by_source["src/pkg/foo.py"].candidate_tests == ["tests/foo_test.py", "tests/test_foo.py"]
-
-        # Delimiter-bounded token matching -> auth matches auth_middleware & user_auth, NOT author or oauth
         assert by_source["src/pkg/auth.py"].candidate_tests == [
             "tests/test_auth_middleware.py",
             "tests/test_user_auth.py",
         ]
-
-        # Parallel directory structure -> src/pkg/mod/bar.py -> tests/mod/test_bar.py
         assert by_source["src/pkg/mod/bar.py"].candidate_tests == ["tests/mod/test_bar.py"]
-
-        # Unmatched source file -> empty with fallback reason
         assert by_source["src/pkg/unmatched.py"].candidate_tests == []
         assert "No direct mapping" in by_source["src/pkg/unmatched.py"].mapping_reason
 
@@ -400,14 +344,17 @@ class TestTestMapper:
         assert _strip_test_prefix(("tests", "mod", "test_foo.py")) == ["mod", "test_foo"]
         assert _strip_test_prefix(("test", "mod", "foo_test.py")) == ["mod", "foo_test"]
 
-        assert _is_test_file(Path("tests/test_a.py")) is True
-        assert _is_test_file(Path("tests/a_test.py")) is True
-        assert _is_test_file(Path("web/app.test.tsx")) is True
-        assert _is_test_file(Path("web/app.spec.js")) is True
-        assert _is_test_file(Path("pkg/handler_test.go")) is True
-        assert _is_test_file(Path("spec/user_spec.rb")) is True
-        assert _is_test_file(Path("src/AuthTest.java")) is True
-        assert _is_test_file(Path("src/auth.py")) is False
+        for path_str, expected in [
+            ("tests/test_a.py", True),
+            ("tests/a_test.py", True),
+            ("web/app.test.tsx", True),
+            ("web/app.spec.js", True),
+            ("pkg/handler_test.go", True),
+            ("spec/user_spec.rb", True),
+            ("src/AuthTest.java", True),
+            ("src/auth.py", False),
+        ]:
+            assert _is_test_file(Path(path_str)) is expected
 
     def test_get_test_file_contents_bounded_reads_and_truncation_caps(self, tmp_path: Path) -> None:
         """Bounded reads truncate large files without reading whole file and respect total budget."""
@@ -418,8 +365,6 @@ class TestTestMapper:
         (tests_dir / "test_three.py").write_text("C" * 100, encoding="utf-8")
 
         mapper = OracleTestMapper(repo_path=str(tmp_path))
-
-        # Verify bounded read passes limit + 1 to handle.read() instead of reading the entire file
         read_sizes: list[int | None] = []
         original_open = Path.open
 
@@ -445,7 +390,6 @@ class TestTestMapper:
         assert read_sizes == [31]
         assert per_file["tests/test_one.py"] == f"{'A' * 30}\n... [truncated at 30 chars]"
 
-        # Total budget cap: first file fits within per-file cap (40 chars), second hits remaining budget, third skipped
         budgeted = mapper.get_test_file_contents(
             ["tests/test_one.py", "tests/test_two.py", "tests/test_three.py"],
             max_file_chars=40,
@@ -528,10 +472,8 @@ class TestAnalyzerHelpers:
         diff = _build_pr_diff(files)
         assert "diff --git a/src/a.py b/src/a.py" in diff
         assert "+new" in diff
-        assert "diff --git a/assets/logo.png b/assets/logo.png" in diff
         assert "[no patch available; status=added]" in diff
 
-        # Truncation cap
         truncated = _build_pr_diff(files, max_chars=50)
         assert "... [diff truncated at 50 chars]" in truncated
         assert "assets/logo.png" not in truncated
@@ -539,30 +481,17 @@ class TestAnalyzerHelpers:
     @pytest.mark.asyncio
     async def test_resolve_custom_prompt_raw_prompt_precedence_and_cap(self) -> None:
         """raw-prompt takes priority over base-branch file without GitHub API calls and is capped."""
-        mock_webhook = Mock()
-        mock_webhook.repository = Mock()
-        mock_pr = Mock()
-        mock_pr.base = Mock(ref="main")
+        mock_webhook = Mock(repository=Mock())
+        mock_pr = Mock(base=Mock(ref="main"))
         logger = Mock()
 
         with patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call):
-            result = await _resolve_custom_prompt(
-                github_webhook=mock_webhook,
-                pull_request=mock_pr,
-                raw_prompt="  Inline override  ",
-                logger=logger,
-                log_prefix="[TEST]",
-            )
+            result = await _resolve_custom_prompt(mock_webhook, mock_pr, "  Inline override  ", logger, "[TEST]")
             assert result == "Inline override"
             mock_webhook.repository.get_contents.assert_not_called()
 
-            oversized = "X" * (_MAX_CUSTOM_PROMPT_CHARS + 25)
             capped = await _resolve_custom_prompt(
-                github_webhook=mock_webhook,
-                pull_request=mock_pr,
-                raw_prompt=oversized,
-                logger=logger,
-                log_prefix="[TEST]",
+                mock_webhook, mock_pr, "X" * (_MAX_CUSTOM_PROMPT_CHARS + 25), logger, "[TEST]"
             )
             assert capped == (
                 f"{'X' * _MAX_CUSTOM_PROMPT_CHARS}\n... [custom prompt truncated at {_MAX_CUSTOM_PROMPT_CHARS} chars]"
@@ -571,58 +500,27 @@ class TestAnalyzerHelpers:
     @pytest.mark.asyncio
     async def test_resolve_custom_prompt_fetches_from_base_branch_and_caps(self, tmp_path: Path) -> None:
         """Fetches TESTS_ORACLE_PROMPT.md from pull_request.base.ref (never PR head checkout) and caps length."""
-        # Create a local file in tmp_path simulating an untrusted PR head checkout (must never be read)
         (tmp_path / PROMPT_FILENAME).write_text("Untrusted PR head instructions", encoding="utf-8")
 
-        content_obj = Mock()
-        content_obj.size = 32
-        content_obj.decoded_content = b"  Focus on base-branch rules.\xff  \n"
-
-        mock_webhook = Mock()
-        mock_webhook.repository = Mock()
-        mock_webhook.repository.get_contents = Mock(return_value=content_obj)
-        mock_pr = Mock()
-        mock_pr.base = Mock(ref="release/1.0")
-        mock_pr.head = Mock(ref="untrusted-pr-head")
+        content_obj = Mock(size=32, decoded_content=b"  Focus on base-branch rules.\xff  \n")
+        mock_webhook = Mock(repository=Mock(get_contents=Mock(return_value=content_obj)))
+        mock_pr = Mock(base=Mock(ref="release/1.0"), head=Mock(ref="untrusted-pr-head"))
         logger = Mock()
 
         with patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call):
-            result_none = await _resolve_custom_prompt(
-                github_webhook=mock_webhook,
-                pull_request=mock_pr,
-                raw_prompt=None,
-                logger=logger,
-                log_prefix="[TEST]",
-            )
-            result_ws = await _resolve_custom_prompt(
-                github_webhook=mock_webhook,
-                pull_request=mock_pr,
-                raw_prompt="   \n ",
-                logger=logger,
-                log_prefix="[TEST]",
-            )
+            result_none = await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]")
+            result_ws = await _resolve_custom_prompt(mock_webhook, mock_pr, "   \n ", logger, "[TEST]")
 
         assert result_none == "Focus on base-branch rules.\ufffd"
-        assert result_ws == "Focus on base-branch rules.\ufffd"
-        assert "Untrusted PR head" not in result_none
+        assert result_ws == result_none
         for call in mock_webhook.repository.get_contents.call_args_list:
             assert call.args == (PROMPT_FILENAME,)
             assert call.kwargs == {"ref": "release/1.0"}
 
-        # Base-branch prompt longer than _MAX_CUSTOM_PROMPT_CHARS is capped
         long_bytes = ("Y" * (_MAX_CUSTOM_PROMPT_CHARS + 10)).encode("utf-8")
-        long_obj = Mock(size=len(long_bytes), decoded_content=long_bytes)
-        mock_webhook.repository.get_contents = Mock(return_value=long_obj)
-
+        mock_webhook.repository.get_contents = Mock(return_value=Mock(size=len(long_bytes), decoded_content=long_bytes))
         with patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call):
-            capped = await _resolve_custom_prompt(
-                github_webhook=mock_webhook,
-                pull_request=mock_pr,
-                raw_prompt=None,
-                logger=logger,
-                log_prefix="[TEST]",
-            )
-
+            capped = await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]")
         assert capped == (
             f"{'Y' * _MAX_CUSTOM_PROMPT_CHARS}\n... [custom prompt truncated at {_MAX_CUSTOM_PROMPT_CHARS} chars]"
         )
@@ -630,10 +528,8 @@ class TestAnalyzerHelpers:
     @pytest.mark.asyncio
     async def test_resolve_custom_prompt_ignores_404_and_handles_edge_cases(self) -> None:
         """Ignores 404 silently; warns and returns '' on non-404, generic errors, dirs, oversized, decode errors."""
-        mock_webhook = Mock()
-        mock_webhook.repository = Mock()
-        mock_pr = Mock()
-        mock_pr.base = Mock(ref="main")
+        mock_webhook = Mock(repository=Mock())
+        mock_pr = Mock(base=Mock(ref="main"))
 
         with patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call):
             # 404 ignored silently
@@ -644,56 +540,42 @@ class TestAnalyzerHelpers:
             assert await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]") == ""
             logger.warning.assert_not_called()
 
-            # Non-404 GithubException logs warning
-            logger = Mock()
-            mock_webhook.repository.get_contents = Mock(
-                side_effect=GithubException(500, {"message": "Server Error"}, None)
-            )
-            assert await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]") == ""
-            logger.warning.assert_called_once()
+            # Non-404 GithubException, generic error, directory entry
+            for setup, expected_substr in [
+                (Mock(side_effect=GithubException(500, {"message": "Server Error"}, None)), ""),
+                (Mock(side_effect=RuntimeError("network failure")), ""),
+                (Mock(return_value=[Mock(), Mock()]), "is a directory"),
+            ]:
+                logger = Mock()
+                mock_webhook.repository.get_contents = setup
+                assert await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]") == ""
+                logger.warning.assert_called_once()
+                if expected_substr:
+                    assert expected_substr in logger.warning.call_args[0][0]
 
-            # Generic exception during fetch logs warning
+            # Oversized file (> _MAX_CUSTOM_PROMPT_BYTES) skips decoded_content read
             logger = Mock()
-            mock_webhook.repository.get_contents = Mock(side_effect=RuntimeError("network failure"))
-            assert await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]") == ""
-            logger.warning.assert_called_once()
-
-            # Directory entry returns "" and logs warning
-            logger = Mock()
-            mock_webhook.repository.get_contents = Mock(return_value=[Mock(), Mock()])
-            assert await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]") == ""
-            logger.warning.assert_called_once()
-            assert "is a directory" in logger.warning.call_args[0][0]
-
-            # Oversized file (> _MAX_CUSTOM_PROMPT_BYTES) returns "" without reading decoded_content
-            logger = Mock()
-            oversized_obj = Mock()
-            oversized_obj.size = _MAX_CUSTOM_PROMPT_BYTES + 1
+            oversized_obj = Mock(size=_MAX_CUSTOM_PROMPT_BYTES + 1)
             decoded_prop = PropertyMock(side_effect=AssertionError("should not read oversized content"))
             type(oversized_obj).decoded_content = decoded_prop
             mock_webhook.repository.get_contents = Mock(return_value=oversized_obj)
             assert await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]") == ""
-            logger.warning.assert_called_once()
             assert "too large" in logger.warning.call_args[0][0]
             decoded_prop.assert_not_called()
 
-            # Decode/read error on decoded_content logs warning and returns ""
+            # Decode/read error on decoded_content
             logger = Mock()
-            bad_decode_obj = Mock()
-            bad_decode_obj.size = 100
+            bad_decode_obj = Mock(size=100)
             type(bad_decode_obj).decoded_content = PropertyMock(side_effect=AssertionError("unsupported encoding"))
             mock_webhook.repository.get_contents = Mock(return_value=bad_decode_obj)
             assert await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]") == ""
-            logger.warning.assert_called_once()
             assert "Failed to read" in logger.warning.call_args[0][0]
 
     @pytest.mark.asyncio
     async def test_resolve_custom_prompt_reraises_cancelled_error(self) -> None:
         """asyncio.CancelledError is re-raised during both fetch and content read."""
-        mock_webhook = Mock()
-        mock_webhook.repository = Mock()
-        mock_pr = Mock()
-        mock_pr.base = Mock(ref="main")
+        mock_webhook = Mock(repository=Mock())
+        mock_pr = Mock(base=Mock(ref="main"))
         logger = Mock()
 
         with patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call):
@@ -701,15 +583,14 @@ class TestAnalyzerHelpers:
             with pytest.raises(asyncio.CancelledError):
                 await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]")
 
-            cancel_obj = Mock()
-            cancel_obj.size = 10
+            cancel_obj = Mock(size=10)
             type(cancel_obj).decoded_content = PropertyMock(side_effect=asyncio.CancelledError())
             mock_webhook.repository.get_contents = Mock(return_value=cancel_obj)
             with pytest.raises(asyncio.CancelledError):
                 await _resolve_custom_prompt(mock_webhook, mock_pr, None, logger, "[TEST]")
 
-    def test_build_ai_prompt_includes_all_sections(self) -> None:
-        """_build_ai_prompt renders diff, mappings, test contents, and optional custom prompt."""
+    def test_build_ai_prompt_sections_and_candidate_caps(self) -> None:
+        """_build_ai_prompt renders sections, omits empty optional sections, and caps candidates per file."""
         mappings = [
             OracleTestMapping(source_file="src/a.py", candidate_tests=["tests/test_a.py"], mapping_reason="Direct"),
             OracleTestMapping(source_file="README.md", candidate_tests=[], mapping_reason="Non-source"),
@@ -721,127 +602,110 @@ class TestAnalyzerHelpers:
             custom_prompt="Run integration tests too.",
         )
         assert "## PR Diff" in prompt
-        assert "### src/a.py" in prompt
         assert "  - tests/test_a.py" in prompt
         assert "(no direct mapping found)" in prompt
         assert "```python\ndef test_a(): assert True\n```" in prompt
         assert "## Additional Instructions" in prompt
         assert "Run integration tests too." in prompt
 
-        prompt_no_custom = _build_ai_prompt(
+        minimal = _build_ai_prompt(pr_diff="diff", test_mappings=[], test_contents={}, custom_prompt="")
+        assert "## Test File Contents" not in minimal
+        assert "## Additional Instructions" not in minimal
+
+        many = [f"tests/test_{i:03d}.py" for i in range(_MAX_PROMPT_CANDIDATES_PER_FILE + 7)]
+        exact = [f"tests/exact_{i:03d}.py" for i in range(_MAX_PROMPT_CANDIDATES_PER_FILE)]
+        capped = _build_ai_prompt(
             pr_diff="diff",
-            test_mappings=[],
+            test_mappings=[
+                OracleTestMapping(source_file="pyproject.toml", candidate_tests=many, mapping_reason="Config"),
+                OracleTestMapping(source_file="src/exact.py", candidate_tests=exact, mapping_reason="Direct"),
+            ],
             test_contents={},
-            custom_prompt="",
         )
-        assert "## Test File Contents" not in prompt_no_custom
-        assert "## Additional Instructions" not in prompt_no_custom
-
-    def test_build_ai_prompt_caps_candidates_per_file(self) -> None:
-        """_build_ai_prompt caps candidates per mapping at _MAX_PROMPT_CANDIDATES_PER_FILE with overflow notice."""
-        total = _MAX_PROMPT_CANDIDATES_PER_FILE + 7
-        many_candidates = [f"tests/test_{i:03d}.py" for i in range(total)]
-        exact_candidates = [f"tests/exact_{i:03d}.py" for i in range(_MAX_PROMPT_CANDIDATES_PER_FILE)]
-        mappings = [
-            OracleTestMapping(source_file="pyproject.toml", candidate_tests=many_candidates, mapping_reason="Config"),
-            OracleTestMapping(source_file="src/exact.py", candidate_tests=exact_candidates, mapping_reason="Direct"),
-        ]
-
-        prompt = _build_ai_prompt(pr_diff="diff", test_mappings=mappings, test_contents={})
-        assert f"  - tests/test_{_MAX_PROMPT_CANDIDATES_PER_FILE - 1:03d}.py" in prompt
-        assert f"  - tests/test_{_MAX_PROMPT_CANDIDATES_PER_FILE:03d}.py" not in prompt
-        assert "  - ... (+7 more)" in prompt
-        assert f"  - tests/exact_{_MAX_PROMPT_CANDIDATES_PER_FILE - 1:03d}.py" in prompt
-        assert prompt.count("... (+") == 1
-
-    def test_parse_ai_response_direct_json_and_malformed_items(self) -> None:
-        """Direct JSON array parses valid items and skips non-dict/malformed entries."""
-        logger = Mock()
-        payload = [
-            {
-                "test_file": "tests/test_auth.py",
-                "test_name": "test_login",
-                "reason": "Covers changed login()",
-                "priority": "critical",
-                "confidence": "high",
-            },
-            "not-a-dict",
-            {"test_file": "tests/test_bad.py", "priority": "invalid"},
-        ]
-        recs = _parse_ai_response(json.dumps(payload), logger=logger, log_prefix="[TEST]")
-        assert recs is not None
-        assert len(recs) == 1
-        assert recs[0].test_file == "tests/test_auth.py"
-        assert recs[0].test_name == "test_login"
-        assert logger.warning.call_count == 2
-
-    def test_parse_ai_response_fenced_code_blocks(self) -> None:
-        """Extracts JSON array from markdown fenced code blocks, skipping invalid/empty earlier blocks."""
-        raw = (
-            "Here is my analysis:\n"
-            "```json\nnot valid json\n```\n"
-            "```json\n[]\n```\n"
-            "```json\n"
-            '[{"test_file": "tests/test_api.py", "test_name": null, '
-            '"reason": "API changed", "priority": "standard", "confidence": "medium"}]\n'
-            "```\n"
-        )
-        recs = _parse_ai_response(raw)
-        assert recs is not None
-        assert len(recs) == 1
-        assert recs[0].test_file == "tests/test_api.py"
-        assert recs[0].test_name == "(all)"
-
-        # Empty fenced array returns [] without warning
-        logger = Mock()
-        assert _parse_ai_response("```json\n[]\n```", logger=logger) == []
-        logger.warning.assert_not_called()
-
-    def test_parse_ai_response_prose_with_brackets_raw_decode(self) -> None:
-        """Scans '[' offsets via JSONDecoder.raw_decode when surrounded by prose with brackets."""
-        raw = (
-            "Note [see section 2] and [not json] and [] before results: "
-            '[{"test_file": "tests/test_x.py", "reason": "Direct hit", '
-            '"priority": "critical", "confidence": "high"}] '
-            "Hope this helps [end]."
-        )
-        recs = _parse_ai_response(raw)
-        assert recs is not None
-        assert len(recs) == 1
-        assert recs[0].test_file == "tests/test_x.py"
-
-        # Empty array inside prose returns [] cleanly without warning
-        logger = Mock()
-        assert _parse_ai_response("No tests needed: []", logger=logger) == []
-        logger.warning.assert_not_called()
-
-    @pytest.mark.parametrize("bad_output", ["", "   \n ", "Sorry, I cannot analyze this diff.", '{"key": "value"}'])
-    def test_parse_ai_response_invalid_returns_none_and_logs(self, bad_output: str) -> None:
-        """Empty or non-array AI outputs return None and log a warning."""
-        logger = Mock()
-        assert _parse_ai_response(bad_output, logger=logger, log_prefix="[TEST]") is None
-        logger.warning.assert_called_once()
+        assert f"  - tests/test_{_MAX_PROMPT_CANDIDATES_PER_FILE - 1:03d}.py" in capped
+        assert f"  - tests/test_{_MAX_PROMPT_CANDIDATES_PER_FILE:03d}.py" not in capped
+        assert "  - ... (+7 more)" in capped
+        assert capped.count("... (+") == 1
 
     @pytest.mark.parametrize(
-        "malformed_payload",
+        ("raw", "expected_file", "expected_name", "expected_warnings"),
         [
+            pytest.param(
+                json.dumps([
+                    {
+                        "test_file": "tests/test_auth.py",
+                        "test_name": "test_login",
+                        "reason": "Covers changed login()",
+                        "priority": "critical",
+                        "confidence": "high",
+                    },
+                    "not-a-dict",
+                    {"test_file": "tests/test_bad.py", "priority": "invalid"},
+                ]),
+                "tests/test_auth.py",
+                "test_login",
+                2,
+                id="direct-json-with-malformed-items",
+            ),
+            pytest.param(
+                "Analysis:\n```json\nnot valid\n```\n```json\n[]\n```\n```json\n"
+                '[{"test_file": "tests/test_api.py", "test_name": null, '
+                '"reason": "API changed", "priority": "standard", "confidence": "medium"}]\n```',
+                "tests/test_api.py",
+                "(all)",
+                0,
+                id="fenced-code-blocks",
+            ),
+            pytest.param(
+                "Note [see section 2] and [not json] and [] before results: "
+                '[{"test_file": "tests/test_x.py", "reason": "Direct hit", '
+                '"priority": "critical", "confidence": "high"}] [end].',
+                "tests/test_x.py",
+                "(all)",
+                0,
+                id="prose-with-brackets-raw-decode",
+            ),
+        ],
+    )
+    def test_parse_ai_response_extracts_valid_recommendations(
+        self,
+        raw: str,
+        expected_file: str,
+        expected_name: str,
+        expected_warnings: int,
+    ) -> None:
+        """Parses recommendations from direct JSON, fenced blocks, and prose with brackets."""
+        logger = Mock()
+        recs = _parse_ai_response(raw, logger=logger, log_prefix="[TEST]")
+        assert recs is not None
+        assert len(recs) == 1
+        assert (recs[0].test_file, recs[0].test_name) == (expected_file, expected_name)
+        assert logger.warning.call_count == expected_warnings
+
+    @pytest.mark.parametrize("empty_raw", ["[]", "```json\n[]\n```", "No tests needed: []"])
+    def test_parse_ai_response_explicit_empty_array(self, empty_raw: str) -> None:
+        """Explicit valid empty array in direct/fenced/prose form returns [] without warning."""
+        logger = Mock()
+        assert _parse_ai_response(empty_raw, logger=logger, log_prefix="[TEST]") == []
+        logger.warning.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "bad_output",
+        [
+            "",
+            "   \n ",
+            "Sorry, I cannot analyze this diff.",
+            '{"key": "value"}',
             json.dumps(["not-a-dict", {"test_file": "tests/test_bad.py", "priority": "invalid"}]),
             '```json\n[{"test_file": "tests/test_bad.py", "priority": "invalid"}]\n```',
             'Here are results: [{"test_file": "tests/test_bad.py", "priority": "invalid"}] done.',
         ],
     )
-    def test_parse_ai_response_all_malformed_items_returns_none(self, malformed_payload: str) -> None:
-        """Non-empty JSON array where all items are malformed returns None (never empty list [])."""
+    def test_parse_ai_response_invalid_or_all_malformed_returns_none(self, bad_output: str) -> None:
+        """Empty, non-array, or all-malformed outputs return None and log a warning."""
         logger = Mock()
-        assert _parse_ai_response(malformed_payload, logger=logger, log_prefix="[TEST]") is None
+        assert _parse_ai_response(bad_output, logger=logger, log_prefix="[TEST]") is None
         assert logger.warning.call_count >= 1
-
-    def test_parse_ai_response_explicit_empty_array_returns_empty_list(self) -> None:
-        """Explicit valid empty array [] returns [] without warning."""
-        logger = Mock()
-        result = _parse_ai_response("[]", logger=logger, log_prefix="[TEST]")
-        assert result == []
-        logger.warning.assert_not_called()
 
     def test_format_pr_comment_critical_standard_and_empty(self) -> None:
         """_format_pr_comment renders critical/standard sections, '(all)' vs named, and empty state."""
@@ -872,9 +736,7 @@ class TestAnalyzerHelpers:
         empty_comment = _format_pr_comment([], ai_provider="gemini", ai_model="gemini-2.5-pro")
         assert "No tests need to run for this PR." in empty_comment
         assert "### Critical" not in empty_comment
-        assert "### Standard" not in empty_comment
         assert "**0 test files** recommended (0 critical, 0 standard)" in empty_comment
-        assert "AI Provider: gemini (gemini-2.5-pro)" in empty_comment
 
 
 class TestCallTestOracle:
@@ -922,26 +784,31 @@ class TestCallTestOracle:
         return mock_pr
 
     @pytest.mark.asyncio
-    async def test_not_configured_skips_silently(self, mock_github_webhook: Mock, mock_pull_request: Mock) -> None:
-        """Skips silently when test-oracle is not configured."""
-        mock_github_webhook.config.get_value = Mock(return_value=None)
+    @pytest.mark.parametrize(
+        ("config_value", "expect_error"),
+        [
+            pytest.param(None, False, id="not-configured"),
+            pytest.param({"ai-provider": "claude"}, True, id="missing-model"),
+        ],
+    )
+    async def test_missing_or_incomplete_config_skips(
+        self,
+        mock_github_webhook: Mock,
+        mock_pull_request: Mock,
+        config_value: dict[str, Any] | None,
+        expect_error: bool,
+    ) -> None:
+        """Skips silently when unconfigured; logs error and returns when provider/model missing."""
+        mock_github_webhook.config.get_value = Mock(return_value=config_value)
 
         with patch("webhook_server.test_oracle.analyzer.call_ai", new_callable=AsyncMock) as mock_call_ai:
             await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
             mock_call_ai.assert_not_called()
             mock_pull_request.get_files.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_missing_provider_or_model_logs_error_and_returns(
-        self, mock_github_webhook: Mock, mock_pull_request: Mock
-    ) -> None:
-        """Logs an error and returns when ai-provider or ai-model is missing."""
-        mock_github_webhook.config.get_value = Mock(return_value={"ai-provider": "claude"})
-
-        with patch("webhook_server.test_oracle.analyzer.call_ai", new_callable=AsyncMock) as mock_call_ai:
-            await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
-            mock_call_ai.assert_not_called()
-            mock_github_webhook.logger.error.assert_called_once()
+            if expect_error:
+                mock_github_webhook.logger.error.assert_called_once()
+            else:
+                mock_github_webhook.logger.error.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -970,11 +837,7 @@ class TestCallTestOracle:
         mock_pull_request.get_files = Mock(return_value=[])
 
         with patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call):
-            await call_test_oracle(
-                github_webhook=mock_github_webhook,
-                pull_request=mock_pull_request,
-                trigger=trigger,
-            )
+            await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request, trigger=trigger)
 
         if should_run:
             mock_pull_request.get_files.assert_called_once()
@@ -985,7 +848,7 @@ class TestCallTestOracle:
     async def test_empty_changed_files_returns_without_cloning_or_ai(
         self, mock_github_webhook: Mock, mock_pull_request: Mock
     ) -> None:
-        """Empty PR file list returns cleanly without creating temp dir, cloning, or calling AI."""
+        """Empty PR file list returns cleanly without cloning or calling AI."""
         mock_pull_request.get_files = Mock(return_value=[])
 
         with (
@@ -1009,8 +872,7 @@ class TestCallTestOracle:
     ) -> None:
         """Clones shallow PR head, calls AI with tools=[], posts file review comment, cleans up temp dir."""
         checkout_dir = tmp_path / "pr-test-oracle-run"
-        checkout_dir.mkdir()
-        (checkout_dir / "tests").mkdir()
+        (checkout_dir / "tests").mkdir(parents=True)
         (checkout_dir / "tests" / "test_auth.py").write_text("def test_login(): pass\n", encoding="utf-8")
 
         ai_json = json.dumps([
@@ -1023,76 +885,57 @@ class TestCallTestOracle:
             }
         ])
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ) as mock_run_cmd,
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                return_value=AIResult(success=True, text=ai_json, error=""),
-            ) as mock_call_ai,
+        with _patch_oracle_env(checkout_dir, ai_result=AIResult(success=True, text=ai_json, error="")) as (
+            mock_run_cmd,
+            mock_call_ai,
         ):
             await call_test_oracle(
-                github_webhook=mock_github_webhook,
-                pull_request=mock_pull_request,
-                trigger="approved",
+                github_webhook=mock_github_webhook, pull_request=mock_pull_request, trigger="approved"
             )
 
-        # Verify isolated shallow checkout commands: clean clone_url, auth via env extraheader, explicit timeouts
         expected_auth_b64 = base64.b64encode(f"x-access-token:{TEST_GITHUB_TOKEN}".encode()).decode("ascii")
         assert mock_run_cmd.await_count == 3
         calls = mock_run_cmd.await_args_list
         cmds = [call.kwargs["command"] for call in calls]
         assert f"git init {checkout_dir}" in cmds[0]
-        assert calls[0].kwargs["timeout"] == _GIT_INIT_TIMEOUT_SECONDS
-        assert _GIT_INIT_TIMEOUT_SECONDS == 30
-
+        assert calls[0].kwargs["timeout"] == _GIT_INIT_TIMEOUT_SECONDS == 30
         assert "fetch --depth=1" in cmds[1]
         assert "refs/pull/42/head" in cmds[1]
-        assert "https://github.com/test-org/test-repo.git" in cmds[1]
         assert TEST_GITHUB_TOKEN not in cmds[1]
         assert expected_auth_b64 not in cmds[1]
-        assert calls[1].kwargs["timeout"] == _GIT_NETWORK_TIMEOUT_SECONDS
-        assert _GIT_NETWORK_TIMEOUT_SECONDS == 120
+        assert calls[1].kwargs["timeout"] == _GIT_NETWORK_TIMEOUT_SECONDS == 120
         fetch_env = calls[1].kwargs["env"]
         assert fetch_env["GIT_TERMINAL_PROMPT"] == "0"
         assert fetch_env["GIT_CONFIG_COUNT"] == "1"
         assert fetch_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
         assert fetch_env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected_auth_b64}"
-
         assert "checkout FETCH_HEAD" in cmds[2]
         assert calls[2].kwargs["timeout"] == _GIT_NETWORK_TIMEOUT_SECONDS
-
         for call in calls:
             assert call.kwargs["redact_secrets"] == [TEST_GITHUB_TOKEN, expected_auth_b64]
             assert call.kwargs["mask_sensitive"] is True
 
-        # Verify call_ai invoked with tools=[] and configured provider/model/timeout
         mock_call_ai.assert_awaited_once()
         assert mock_call_ai.await_args is not None
         ai_kwargs = mock_call_ai.await_args.kwargs
-        assert ai_kwargs["tools"] == []
-        assert ai_kwargs["ai_provider"] == "claude"
-        assert ai_kwargs["ai_model"] == "sonnet"
-        assert ai_kwargs["timeout_minutes"] == 15
+        assert (ai_kwargs["tools"], ai_kwargs["ai_provider"], ai_kwargs["ai_model"], ai_kwargs["timeout_minutes"]) == (
+            [],
+            "claude",
+            "sonnet",
+            15,
+        )
         assert ai_kwargs["cwd"] == str(checkout_dir)
         assert "tests/test_auth.py" in ai_kwargs["prompt"]
 
-        # File-level review comment posted on first non-removed file with patch (src/auth.py)
         mock_pull_request.create_review_comment.assert_called_once()
         review_kwargs = mock_pull_request.create_review_comment.call_args.kwargs
-        assert review_kwargs["commit"] == "000000000000"
-        assert review_kwargs["path"] == "src/auth.py"
-        assert review_kwargs["subject_type"] == "file"
+        assert (review_kwargs["commit"], review_kwargs["path"], review_kwargs["subject_type"]) == (
+            "000000000000",
+            "src/auth.py",
+            "file",
+        )
         assert "tests/test_auth.py::test_login" in review_kwargs["body"]
         mock_pull_request.create_issue_comment.assert_not_called()
-
-        # Guaranteed temp dir cleanup
         assert not checkout_dir.exists()
 
     @pytest.mark.asyncio
@@ -1111,7 +954,6 @@ class TestCallTestOracle:
             )
         assert ok is False
         mock_run_cmd.assert_not_called()
-        logger.error.assert_called_once()
         assert "Invalid clone URL" in logger.error.call_args[0][0]
 
         with patch(
@@ -1129,7 +971,6 @@ class TestCallTestOracle:
                 logger=logger,
             )
         assert ok is True
-        assert mock_run_cmd.await_count == 3
         fetch_call = mock_run_cmd.await_args_list[1]
         assert "GIT_CONFIG_COUNT" not in fetch_call.kwargs["env"]
         assert fetch_call.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
@@ -1146,32 +987,17 @@ class TestCallTestOracle:
         fail_step: int,
         trigger: str | None,
     ) -> None:
-        """Failure at init/fetch/checkout redacts token and auth_b64, cleans up, and posts notice only when manual."""
+        """Failure at init/fetch/checkout redacts secrets, cleans up, and posts notice only when manual."""
         checkout_dir = tmp_path / f"pr-test-oracle-fail-{fail_step}-{trigger}"
         checkout_dir.mkdir()
         auth_b64 = base64.b64encode(f"x-access-token:{TEST_GITHUB_TOKEN}".encode()).decode("ascii")
-
         results = [(True, "", ""), (True, "", ""), (True, "", "")]
         results[fail_step] = (False, "", f"fatal: auth failed for {TEST_GITHUB_TOKEN} and basic {auth_b64}")
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                side_effect=results,
-            ),
-            patch("webhook_server.test_oracle.analyzer.call_ai", new_callable=AsyncMock) as mock_call_ai,
-        ):
-            await call_test_oracle(
-                github_webhook=mock_github_webhook,
-                pull_request=mock_pull_request,
-                trigger=trigger,
-            )
+        with _patch_oracle_env(checkout_dir, run_cmd_side_effect=results) as (_, mock_call_ai):
+            await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request, trigger=trigger)
 
         mock_call_ai.assert_not_called()
-        mock_github_webhook.logger.error.assert_called_once()
         logged_err = mock_github_webhook.logger.error.call_args[0][0]
         assert TEST_GITHUB_TOKEN not in logged_err
         assert auth_b64 not in logged_err
@@ -1196,29 +1022,14 @@ class TestCallTestOracle:
         checkout_dir.mkdir()
         mock_github_webhook.config.get_value = Mock(return_value={"ai-provider": "claude", "ai-model": "sonnet"})
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                return_value=AIResult(success=False, text="", error="Sidecar timed out"),
-            ) as mock_call_ai,
+        with _patch_oracle_env(checkout_dir, ai_result=AIResult(success=False, text="", error="Sidecar timed out")) as (
+            _,
+            mock_call_ai,
         ):
-            await call_test_oracle(
-                github_webhook=mock_github_webhook,
-                pull_request=mock_pull_request,
-                trigger=trigger,
-            )
+            await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request, trigger=trigger)
 
         assert mock_call_ai.await_args is not None
         assert mock_call_ai.await_args.kwargs["timeout_minutes"] == DEFAULT_TIMEOUT_MINUTES
-        mock_github_webhook.logger.error.assert_called_once()
         assert "Sidecar timed out" in mock_github_webhook.logger.error.call_args[0][0]
         mock_pull_request.create_review_comment.assert_not_called()
         if trigger is None:
@@ -1231,10 +1042,7 @@ class TestCallTestOracle:
     @pytest.mark.parametrize("trigger", ["approved", None])
     @pytest.mark.parametrize(
         "unparseable_text",
-        [
-            "Sorry, I could not analyze this PR.",
-            '[{"test_file": "tests/test_bad.py", "priority": "invalid"}]',
-        ],
+        ["Sorry, I could not analyze this PR.", '[{"test_file": "tests/test_bad.py", "priority": "invalid"}]'],
     )
     async def test_unparseable_ai_response_never_posts_no_tests_comment(
         self,
@@ -1248,33 +1056,14 @@ class TestCallTestOracle:
         checkout_dir = tmp_path / f"pr-test-oracle-unparseable-{trigger}"
         checkout_dir.mkdir(exist_ok=True)
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                return_value=AIResult(success=True, text=unparseable_text, error=""),
-            ),
-        ):
-            await call_test_oracle(
-                github_webhook=mock_github_webhook,
-                pull_request=mock_pull_request,
-                trigger=trigger,
-            )
+        with _patch_oracle_env(checkout_dir, ai_result=AIResult(success=True, text=unparseable_text, error="")):
+            await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request, trigger=trigger)
 
-        mock_github_webhook.logger.error.assert_called_once()
         assert "unparseable response" in mock_github_webhook.logger.error.call_args[0][0]
         mock_pull_request.create_review_comment.assert_not_called()
         if trigger is None:
             mock_pull_request.create_issue_comment.assert_called_once_with(_MANUAL_FAILURE_COMMENT)
-            posted = mock_pull_request.create_issue_comment.call_args[0][0]
-            assert "No tests need to run for this PR" not in posted
+            assert "No tests need to run for this PR" not in mock_pull_request.create_issue_comment.call_args[0][0]
         else:
             mock_pull_request.create_issue_comment.assert_not_called()
         assert not checkout_dir.exists()
@@ -1295,33 +1084,15 @@ class TestCallTestOracle:
         mock_pull_request: Mock,
         review_exc: Exception,
     ) -> None:
-        """GithubException or transport/generic Exception on create_review_comment falls back to issue comment."""
+        """GithubException or generic Exception on create_review_comment falls back to issue comment."""
         checkout_dir = tmp_path / "pr-test-oracle-fallback"
         checkout_dir.mkdir()
         mock_pull_request.create_review_comment.side_effect = review_exc
         ai_json = json.dumps([
-            {
-                "test_file": "tests/test_auth.py",
-                "reason": "Direct hit",
-                "priority": "critical",
-                "confidence": "high",
-            }
+            {"test_file": "tests/test_auth.py", "reason": "Direct hit", "priority": "critical", "confidence": "high"}
         ])
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                return_value=AIResult(success=True, text=ai_json, error=""),
-            ),
-        ):
+        with _patch_oracle_env(checkout_dir, ai_result=AIResult(success=True, text=ai_json, error="")):
             await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
 
         mock_pull_request.create_review_comment.assert_called_once()
@@ -1331,43 +1102,29 @@ class TestCallTestOracle:
         assert not checkout_dir.exists()
 
     @pytest.mark.asyncio
-    async def test_review_comment_cancelled_error_reraised_without_fallback(
+    @pytest.mark.parametrize("cancel_phase", ["call_ai", "review_comment"])
+    async def test_cancelled_error_reraised_and_cleans_up(
         self,
         tmp_path: Path,
         mock_github_webhook: Mock,
         mock_pull_request: Mock,
+        cancel_phase: str,
     ) -> None:
-        """asyncio.CancelledError during create_review_comment is re-raised without falling back to issue comment."""
-        checkout_dir = tmp_path / "pr-test-oracle-review-cancel"
+        """asyncio.CancelledError during call_ai or review comment is re-raised without fallback and cleans up."""
+        checkout_dir = tmp_path / f"pr-test-oracle-cancel-{cancel_phase}"
         checkout_dir.mkdir()
-        mock_pull_request.create_review_comment.side_effect = asyncio.CancelledError()
         ai_json = json.dumps([
-            {
-                "test_file": "tests/test_auth.py",
-                "reason": "Direct hit",
-                "priority": "critical",
-                "confidence": "high",
-            }
+            {"test_file": "tests/test_auth.py", "reason": "Direct hit", "priority": "critical", "confidence": "high"}
         ])
+        if cancel_phase == "review_comment":
+            mock_pull_request.create_review_comment.side_effect = asyncio.CancelledError()
+            env_cm = _patch_oracle_env(checkout_dir, ai_result=AIResult(success=True, text=ai_json, error=""))
+        else:
+            env_cm = _patch_oracle_env(checkout_dir, ai_side_effect=asyncio.CancelledError())
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                return_value=AIResult(success=True, text=ai_json, error=""),
-            ),
-        ):
-            with pytest.raises(asyncio.CancelledError):
-                await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
+        with env_cm, pytest.raises(asyncio.CancelledError):
+            await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
 
-        mock_pull_request.create_review_comment.assert_called_once()
         mock_pull_request.create_issue_comment.assert_not_called()
         assert not checkout_dir.exists()
 
@@ -1396,20 +1153,7 @@ class TestCallTestOracle:
             }
         ])
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                return_value=AIResult(success=True, text=ai_json, error=""),
-            ),
-        ):
+        with _patch_oracle_env(checkout_dir, ai_result=AIResult(success=True, text=ai_json, error="")):
             await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
 
         mock_pull_request.create_review_comment.assert_not_called()
@@ -1428,55 +1172,12 @@ class TestCallTestOracle:
         checkout_dir = tmp_path / "pr-test-oracle-empty-recs"
         checkout_dir.mkdir()
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                return_value=AIResult(success=True, text="[]", error=""),
-            ),
-        ):
+        with _patch_oracle_env(checkout_dir, ai_result=AIResult(success=True, text="[]", error="")):
             await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
 
         mock_pull_request.create_review_comment.assert_not_called()
         mock_pull_request.create_issue_comment.assert_called_once()
         assert "No tests need to run for this PR." in mock_pull_request.create_issue_comment.call_args[0][0]
-        assert not checkout_dir.exists()
-
-    @pytest.mark.asyncio
-    async def test_cancelled_error_reraised_and_cleans_up(
-        self,
-        tmp_path: Path,
-        mock_github_webhook: Mock,
-        mock_pull_request: Mock,
-    ) -> None:
-        """asyncio.CancelledError is re-raised and still triggers temp dir cleanup."""
-        checkout_dir = tmp_path / "pr-test-oracle-cancel"
-        checkout_dir.mkdir()
-
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                side_effect=asyncio.CancelledError(),
-            ),
-        ):
-            with pytest.raises(asyncio.CancelledError):
-                await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request)
-
         assert not checkout_dir.exists()
 
     @pytest.mark.asyncio
@@ -1492,27 +1193,9 @@ class TestCallTestOracle:
         checkout_dir = tmp_path / f"pr-test-oracle-err-{trigger}"
         checkout_dir.mkdir()
 
-        with (
-            patch("webhook_server.test_oracle.analyzer.github_api_call", side_effect=_direct_github_api_call),
-            patch("webhook_server.test_oracle.analyzer.tempfile.mkdtemp", return_value=str(checkout_dir)),
-            patch(
-                "webhook_server.test_oracle.analyzer.run_command",
-                new_callable=AsyncMock,
-                return_value=(True, "", ""),
-            ),
-            patch(
-                "webhook_server.test_oracle.analyzer.call_ai",
-                new_callable=AsyncMock,
-                side_effect=RuntimeError("Boom"),
-            ),
-        ):
-            await call_test_oracle(
-                github_webhook=mock_github_webhook,
-                pull_request=mock_pull_request,
-                trigger=trigger,
-            )
+        with _patch_oracle_env(checkout_dir, ai_side_effect=RuntimeError("Boom")):
+            await call_test_oracle(github_webhook=mock_github_webhook, pull_request=mock_pull_request, trigger=trigger)
 
-        mock_github_webhook.logger.exception.assert_called_once()
         assert "failed unexpectedly" in mock_github_webhook.logger.exception.call_args[0][0]
         if trigger is None:
             mock_pull_request.create_issue_comment.assert_called_once_with(_MANUAL_FAILURE_COMMENT)

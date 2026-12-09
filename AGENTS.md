@@ -129,6 +129,14 @@ value = self.config.get_value("key")
 - Test tokens: `TEST_GITHUB_TOKEN = "ghp_test1234..."  # pragma: allowlist secret`
 - Tests location: `webhook_server/tests/`
 
+### Test Hygiene (Avoid Bloat)
+- Use `@pytest.mark.parametrize` / table-driven tests instead of separate `def test_*` pileups per input permutation or review finding
+- No test theater: no inline re-implementations of production helpers, mock-return echoes, flaky wall-clock/RSS benchmarks, or dead uncollected files
+- Extend the owning module's existing test file instead of creating per-PR micro-files or duplicating fixtures
+- Test observable behavior and state transitions, not exact log wording, comment prose, or HTML/CSS cosmetics
+- No `.read_text()` / `inspect.getsource()` grepping of docs, prompts, or source text — exercise runtime code
+- Test public contracts rather than private helpers or stdlib tautologies already covered through public APIs
+
 ## Security
 - **NEVER expose log viewer (`/logs/*`) to public internet** — endpoints are unauthenticated; deploy on trusted networks only
 - Tokens: env vars or secret management, never committed — use `mask-sensitive-data` schema option

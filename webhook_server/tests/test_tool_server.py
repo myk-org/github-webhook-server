@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -21,7 +23,7 @@ def _create_app() -> web.Application:
 
 
 @pytest.fixture
-async def client() -> TestClient:
+async def client() -> AsyncIterator[TestClient]:
     app = _create_app()
     server = TestServer(app)
     _client = TestClient(server)
@@ -34,251 +36,171 @@ class TestToolServerEndpoint:
     """Test suite for /tools/run endpoint."""
 
     @pytest.mark.asyncio
-    async def test_git_diff(self, client: TestClient) -> None:
+    @pytest.mark.parametrize(
+        ("payload", "stdout", "returncode", "expected_argv"),
+        [
+            pytest.param(
+                {"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "origin/main --stat"},
+                b"file.py | 2 +-\n",
+                0,
+                ("git", "-C", "/tmp/test-repo", "diff", "origin/main", "--stat"),
+                id="git-diff",
+            ),
+            pytest.param(
+                {"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD"},
+                b"file.py | 2 +-\n",
+                1,
+                ("git", "-C", "/tmp/test-repo", "diff", "HEAD"),
+                id="git-diff-exit-1-is-success",
+            ),
+            pytest.param(
+                {"tool": "git_log", "cwd": "/tmp/test-repo", "args": "origin/main..HEAD --oneline"},
+                b"abc1234 feat: add feature\n",
+                0,
+                ("git", "-C", "/tmp/test-repo", "log", "origin/main..HEAD", "--oneline"),
+                id="git-log",
+            ),
+            pytest.param(
+                {"tool": "git_log", "cwd": "/tmp/test-repo", "args": "--raw -5"},
+                b"output\n",
+                0,
+                ("git", "-C", "/tmp/test-repo", "log", "--raw", "-5"),
+                id="git-log-unblocked-flag",
+            ),
+            pytest.param(
+                {"tool": "git_show", "cwd": "/tmp/test-repo", "args": "HEAD"},
+                b"commit abc1234\nAuthor: test\n",
+                0,
+                ("git", "-C", "/tmp/test-repo", "show", "HEAD"),
+                id="git-show",
+            ),
+            pytest.param(
+                {"tool": "git_status", "cwd": "/tmp/path with spaces/repo", "args": ""},
+                b"On branch main\n",
+                0,
+                ("git", "-C", "/tmp/path with spaces/repo", "status"),
+                id="git-status-cwd-with-spaces",
+            ),
+            pytest.param(
+                {"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "path/to/file.py"},
+                b"rm 'path/to/file.py'\n",
+                0,
+                ("git", "-C", "/tmp/test-repo", "rm", "path/to/file.py"),
+                id="git-rm",
+            ),
+        ],
+    )
+    async def test_allowed_tools_succeed(
+        self,
+        client: TestClient,
+        payload: dict[str, Any],
+        stdout: bytes,
+        returncode: int,
+        expected_argv: tuple[str, ...],
+    ) -> None:
         with patch(MOCK_TARGET) as mock_proc:
             process = AsyncMock()
-            process.communicate.return_value = (b"file.py | 2 +-\n", b"")
-            process.returncode = 0
+            process.communicate.return_value = (stdout, b"")
+            process.returncode = returncode
             mock_proc.return_value = process
 
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "origin/main --stat"},
-            )
+            resp = await client.post("/tools/run", json=payload)
 
         assert resp.status == 200
         data = await resp.json()
         assert data["success"] is True
-        assert "file.py" in data["output"]
+        assert stdout.decode() in data["output"]
+        assert mock_proc.call_args[0] == expected_argv
 
     @pytest.mark.asyncio
-    async def test_git_log(self, client: TestClient) -> None:
+    @pytest.mark.parametrize(
+        ("tool", "args"),
+        [
+            pytest.param("git_rm", "--cached file.py", id="rm-cached"),
+            pytest.param("git_rm", "-r .", id="rm-r"),
+            pytest.param("git_rm", "-f file.py", id="rm-f"),
+            pytest.param("git_rm", "--force file.py", id="rm-force"),
+            pytest.param("git_rm", "--pathspec-from-file=/tmp/files.txt", id="rm-pathspec-from-file"),
+            pytest.param("git_rm", "-rf .", id="rm-rf"),
+            pytest.param("git_rm", "-fr file.py", id="rm-fr"),
+            pytest.param("git_diff", "--no-index /a /b", id="diff-no-index"),
+            pytest.param("git_diff", "--output=/tmp/x HEAD", id="diff-output-equals"),
+        ],
+    )
+    async def test_blocked_flags_return_403(self, client: TestClient, tool: str, args: str) -> None:
+        resp = await client.post("/tools/run", json={"tool": tool, "cwd": "/tmp/test-repo", "args": args})
+        assert resp.status == 403
+        data = await resp.json()
+        assert "not allowed" in data["detail"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("payload", "expected_status", "expected_detail"),
+        [
+            pytest.param(
+                {"tool": "git_push", "cwd": "/tmp/test-repo", "args": "origin main"},
+                404,
+                "Unknown tool",
+                id="unknown-tool",
+            ),
+            pytest.param({"cwd": "/tmp/test-repo", "args": "status"}, 400, "Missing 'tool'", id="missing-tool"),
+            pytest.param({"tool": "git_status", "args": ""}, 400, "Missing 'cwd'", id="missing-cwd"),
+        ],
+    )
+    async def test_invalid_requests(
+        self,
+        client: TestClient,
+        payload: dict[str, Any],
+        expected_status: int,
+        expected_detail: str,
+    ) -> None:
+        resp = await client.post("/tools/run", json=payload)
+        assert resp.status == expected_status
+        data = await resp.json()
+        assert expected_detail in data["detail"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool", "returncode", "stderr"),
+        [
+            pytest.param("git_diff", 128, b"fatal: not a git repository\n", id="diff-128"),
+            pytest.param("git_log", 1, b"fatal: bad default revision\n", id="log-1"),
+        ],
+    )
+    async def test_command_failure_returns_stderr(
+        self,
+        client: TestClient,
+        tool: str,
+        returncode: int,
+        stderr: bytes,
+    ) -> None:
         with patch(MOCK_TARGET) as mock_proc:
             process = AsyncMock()
-            process.communicate.return_value = (b"abc1234 feat: add feature\n", b"")
-            process.returncode = 0
+            process.communicate.return_value = (b"", stderr)
+            process.returncode = returncode
             mock_proc.return_value = process
 
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_log", "cwd": "/tmp/test-repo", "args": "origin/main..HEAD --oneline"},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["success"] is True
-        assert "feat: add feature" in data["output"]
-
-    @pytest.mark.asyncio
-    async def test_git_show(self, client: TestClient) -> None:
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"commit abc1234\nAuthor: test\n", b"")
-            process.returncode = 0
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_show", "cwd": "/tmp/test-repo", "args": "HEAD"},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["success"] is True
-
-    @pytest.mark.asyncio
-    async def test_git_status(self, client: TestClient) -> None:
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"On branch main\nnothing to commit\n", b"")
-            process.returncode = 0
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_status", "cwd": "/tmp/test-repo", "args": ""},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["success"] is True
-
-    @pytest.mark.asyncio
-    async def test_git_rm(self, client: TestClient) -> None:
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"rm 'path/to/file.py'\n", b"")
-            process.returncode = 0
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "path/to/file.py"},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["success"] is True
-        call_args = mock_proc.call_args[0]
-        assert call_args == ("git", "-C", "/tmp/test-repo", "rm", "path/to/file.py")
-
-    @pytest.mark.asyncio
-    async def test_git_rm_blocked_cached_flag(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "--cached file.py"},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_git_rm_blocked_recursive_flag(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "-r ."},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_git_rm_blocked_force_flag(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "-f file.py"},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_git_rm_blocked_long_force_flag(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "--force file.py"},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_git_rm_blocked_pathspec_from_file_flag(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "--pathspec-from-file=/tmp/files.txt"},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_git_rm_blocked_combined_rf_flag(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "-rf ."},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_git_rm_blocked_combined_fr_flag(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_rm", "cwd": "/tmp/test-repo", "args": "-fr file.py"},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_unknown_tool_returns_404(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_push", "cwd": "/tmp/test-repo", "args": "origin main"},
-        )
-        assert resp.status == 404
-        data = await resp.json()
-        assert "Unknown tool" in data["detail"]
-        assert "git_push" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_missing_tool_field(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"cwd": "/tmp/test-repo", "args": "status"},
-        )
-        assert resp.status == 400
-        data = await resp.json()
-        assert "Missing 'tool'" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_missing_cwd_field(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_status", "args": ""},
-        )
-        assert resp.status == 400
-        data = await resp.json()
-        assert "Missing 'cwd'" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_blocked_flag_exact(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "--no-index /a /b"},
-        )
-        assert resp.status == 403
-        data = await resp.json()
-        assert "not allowed" in data["detail"]
-
-    @pytest.mark.asyncio
-    async def test_blocked_flag_with_equals(self, client: TestClient) -> None:
-        resp = await client.post(
-            "/tools/run",
-            json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "--output=/tmp/x HEAD"},
-        )
-        assert resp.status == 403
-
-    @pytest.mark.asyncio
-    async def test_unblocked_tool_allows_same_flag(self, client: TestClient) -> None:
-        """git_log has no blocked flags — --raw should be allowed."""
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"output\n", b"")
-            process.returncode = 0
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_log", "cwd": "/tmp/test-repo", "args": "--raw -5"},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["success"] is True
-
-    @pytest.mark.asyncio
-    async def test_command_failure_returns_stderr(self, client: TestClient) -> None:
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"", b"fatal: not a git repository\n")
-            process.returncode = 128
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_diff", "cwd": "/tmp/not-a-repo", "args": "HEAD"},
-            )
+            resp = await client.post("/tools/run", json={"tool": tool, "cwd": "/tmp/test-repo", "args": "HEAD"})
 
         assert resp.status == 200
         data = await resp.json()
         assert data["success"] is False
-        assert "not a git repository" in data["output"]
+        assert stderr.decode().strip() in data["output"]
 
     @pytest.mark.asyncio
-    async def test_timeout_kills_process(self, client: TestClient) -> None:
+    @pytest.mark.parametrize(
+        ("extra_payload", "expected_text"),
+        [
+            pytest.param({}, "timed out", id="default-timeout"),
+            pytest.param({"timeout": 5}, "timed out after 5s", id="custom-timeout"),
+        ],
+    )
+    async def test_timeout_kills_process(
+        self,
+        client: TestClient,
+        extra_payload: dict[str, Any],
+        expected_text: str,
+    ) -> None:
         with patch(MOCK_TARGET) as mock_proc:
             process = AsyncMock()
             process.communicate.side_effect = TimeoutError()
@@ -288,28 +210,24 @@ class TestToolServerEndpoint:
 
             resp = await client.post(
                 "/tools/run",
-                json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD"},
+                json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD", **extra_payload},
             )
 
         assert resp.status == 200
         data = await resp.json()
         assert data["success"] is False
-        assert "timed out" in data["output"]
+        assert expected_text in data["output"]
         process.kill.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_output_capped_at_50k(self, client: TestClient) -> None:
         with patch(MOCK_TARGET) as mock_proc:
             process = AsyncMock()
-            large_output = b"x" * 100_000
-            process.communicate.return_value = (large_output, b"")
+            process.communicate.return_value = (b"x" * 100_000, b"")
             process.returncode = 0
             mock_proc.return_value = process
 
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD"},
-            )
+            resp = await client.post("/tools/run", json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD"})
 
         assert resp.status == 200
         data = await resp.json()
@@ -318,108 +236,32 @@ class TestToolServerEndpoint:
 
     @pytest.mark.asyncio
     async def test_oserror_exception(self, client: TestClient) -> None:
-        with patch(MOCK_TARGET) as mock_proc:
-            mock_proc.side_effect = OSError("No such file or directory")
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD"},
-            )
+        with patch(MOCK_TARGET, side_effect=OSError("No such file or directory")):
+            resp = await client.post("/tools/run", json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD"})
 
         assert resp.status == 200
         data = await resp.json()
         assert data["success"] is False
         assert "No such file" in data["output"]
 
-    @pytest.mark.asyncio
-    async def test_cwd_substituted_in_command(self, client: TestClient) -> None:
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"ok\n", b"")
-            process.returncode = 0
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_status", "cwd": "/tmp/path with spaces/repo", "args": ""},
-            )
-
-        assert resp.status == 200
-        call_args = mock_proc.call_args[0]
-        assert call_args == ("git", "-C", "/tmp/path with spaces/repo", "status")
-
-    @pytest.mark.asyncio
-    async def test_diff_exit_code_1_is_success(self, client: TestClient) -> None:
-        """git diff returns exit code 1 when differences exist — should be success."""
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"file.py | 2 +-\n", b"")
-            process.returncode = 1
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD"},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["success"] is True
-
-    @pytest.mark.asyncio
-    async def test_log_exit_code_1_is_failure(self, client: TestClient) -> None:
-        """git log exit code 1 is a real error — should be failure."""
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.return_value = (b"", b"fatal: bad default revision\n")
-            process.returncode = 1
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_log", "cwd": "/tmp/test-repo", "args": "HEAD"},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert data["success"] is False
-
-    @pytest.mark.asyncio
-    async def test_custom_timeout_override(self, client: TestClient) -> None:
-        """Caller can override the default timeout."""
-        with patch(MOCK_TARGET) as mock_proc:
-            process = AsyncMock()
-            process.communicate.side_effect = TimeoutError()
-            process.kill = Mock()
-            process.wait = AsyncMock()
-            mock_proc.return_value = process
-
-            resp = await client.post(
-                "/tools/run",
-                json={"tool": "git_diff", "cwd": "/tmp/test-repo", "args": "HEAD", "timeout": 5},
-            )
-
-        assert resp.status == 200
-        data = await resp.json()
-        assert "timed out after 5s" in data["output"]
-
 
 class TestBuildCustomTools:
     """Test suite for _build_custom_tools helper."""
 
-    def test_builds_selected_tools(self) -> None:
-        tools = _build_custom_tools("/tmp/wt", ["git_diff", "git_log"])
-        assert len(tools) == 2
-        names = [t["name"] for t in tools]
-        assert names == ["git_diff", "git_log"]
+    @pytest.mark.parametrize(
+        "selected",
+        [
+            pytest.param(["git_diff", "git_log"], id="subset"),
+            pytest.param(["git_diff", "git_log", "git_show", "git_status", "git_rm"], id="all-five"),
+        ],
+    )
+    def test_builds_selected_tools(self, selected: list[str]) -> None:
+        tools = _build_custom_tools("/data/worktrees/abc123", selected)
+        assert [t["name"] for t in tools] == selected
+        assert all(t["http"]["body_template"]["cwd"] == "/data/worktrees/abc123" for t in tools)
 
-    def test_builds_all_five_tools(self) -> None:
-        tools = _build_custom_tools("/tmp/wt", ["git_diff", "git_log", "git_show", "git_status", "git_rm"])
-        assert len(tools) == 5
-
-    def test_tool_structure(self) -> None:
-        tools = _build_custom_tools("/tmp/my-worktree", ["git_diff"])
-        tool = tools[0]
+    def test_tool_structure_and_custom_port(self) -> None:
+        tool = _build_custom_tools("/tmp/my-worktree", ["git_diff"])[0]
         assert tool["name"] == "git_diff"
         assert "description" in tool
         assert tool["parameters"]["type"] == "object"
@@ -427,19 +269,11 @@ class TestBuildCustomTools:
         assert tool["parameters"]["required"] == ["args"]
         assert tool["http"]["method"] == "POST"
         assert tool["http"]["url"] == "http://127.0.0.1:5001/tools/run"
-        assert tool["http"]["body_template"]["tool"] == "git_diff"
-        assert tool["http"]["body_template"]["cwd"] == "/tmp/my-worktree"
-        assert tool["http"]["body_template"]["args"] == "{args}"
+        assert tool["http"]["body_template"] == {"tool": "git_diff", "cwd": "/tmp/my-worktree", "args": "{args}"}
 
-    def test_custom_server_port(self) -> None:
-        tools = _build_custom_tools("/tmp/wt", ["git_diff"], server_port=8080)
-        assert tools[0]["http"]["url"] == "http://127.0.0.1:8080/tools/run"
+        custom = _build_custom_tools("/tmp/wt", ["git_diff"], server_port=8080)[0]
+        assert custom["http"]["url"] == "http://127.0.0.1:8080/tools/run"
 
     def test_unknown_tool_raises_keyerror(self) -> None:
         with pytest.raises(KeyError):
             _build_custom_tools("/tmp/wt", ["nonexistent_tool"])
-
-    def test_worktree_path_in_body(self) -> None:
-        tools = _build_custom_tools("/data/worktrees/abc123", ["git_log", "git_status"])
-        for tool in tools:
-            assert tool["http"]["body_template"]["cwd"] == "/data/worktrees/abc123"
