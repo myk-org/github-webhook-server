@@ -2091,9 +2091,7 @@ For more information, please refer to the project documentation or contact the m
             _labels = await self.labels_handler.pull_request_labels_names(pull_request=pull_request)
             self.logger.debug(f"{self.log_prefix} check if can be merged. PR labels are: {_labels}")
 
-            is_pr_mergable = await github_api_call(
-                lambda: pull_request.mergeable, logger=self.logger, log_prefix=self.log_prefix
-            )
+            is_pr_mergable = await self._get_definitive_mergeable(pull_request=pull_request)
             self.logger.debug(f"{self.log_prefix} PR mergeable is {is_pr_mergable}")
             if not is_pr_mergable:
                 failure_output += f"PR is not mergeable: {is_pr_mergable}\n"
@@ -2156,7 +2154,18 @@ For more information, please refer to the project documentation or contact the m
 
             if not failure_output:
                 await self.labels_handler._add_label(pull_request=pull_request, label=CAN_BE_MERGED_STR)
-                await self.check_run_handler.set_check_success(name=CAN_BE_MERGED_STR)
+                success_written = await self.check_run_handler.set_check_success(name=CAN_BE_MERGED_STR)
+                if not success_written:
+                    self.logger.warning(
+                        f"{self.log_prefix} Failed to publish {CAN_BE_MERGED_STR} success check run; "
+                        "removing label and reporting merge ineligible"
+                    )
+                    await self.labels_handler._remove_label(pull_request=pull_request, label=CAN_BE_MERGED_STR)
+                    if self.ctx:
+                        self.ctx.complete_step(
+                            "check_merge_eligibility", can_merge=False, reason="failed_to_set_check_success"
+                        )
+                    return False
                 self.logger.info(f"{self.log_prefix} Pull request can be merged")
                 if self.ctx:
                     self.ctx.complete_step("check_merge_eligibility", can_merge=True)

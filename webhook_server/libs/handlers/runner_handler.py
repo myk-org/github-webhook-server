@@ -407,7 +407,8 @@ class RunnerHandler:
 
                 if rc:
                     self.logger.info(f"{self.log_prefix} Check {check_config.name} completed successfully")
-                    return await self.check_run_handler.set_check_success(name=check_config.name, output=output)
+                    await self.check_run_handler.set_check_success(name=check_config.name, output=output)
+                    return
                 else:
                     self.logger.info(f"{self.log_prefix} Check {check_config.name} failed")
                     return await self.check_run_handler.set_check_failure(name=check_config.name, output=output)
@@ -1749,7 +1750,7 @@ class RunnerHandler:
                         "pushed by a concurrent request; not rebuilding it"
                     )
                     if pull_request and set_check:
-                        return await self.check_run_handler.set_check_success(
+                        await self.check_run_handler.set_check_success(
                             name=BUILD_CONTAINER_STR, output={"title": "Build container", "summary": "", "text": None}
                         )
                     return
@@ -1988,7 +1989,8 @@ class RunnerHandler:
                 if pull_request and set_check:
                     if push_failed:
                         return await self.check_run_handler.set_check_failure(name=BUILD_CONTAINER_STR, output=output)
-                    return await self.check_run_handler.set_check_success(name=BUILD_CONTAINER_STR, output=output)
+                    await self.check_run_handler.set_check_success(name=BUILD_CONTAINER_STR, output=output)
+                    return
         finally:
             # Only deregister ourselves: a cancelled build must not drop its replacement
             if build_key is not None:
@@ -2122,9 +2124,8 @@ Your team can configure additional types in the repository settings.
                             f"Title updated from: `{title}`\n"
                             f"Title updated to: `{ai_suggestion}`\n"
                         )
-                        return await self.check_run_handler.set_check_success(
-                            name=CONVENTIONAL_TITLE_STR, output=output
-                        )
+                        await self.check_run_handler.set_check_success(name=CONVENTIONAL_TITLE_STR, output=output)
+                        return
                     except Exception:
                         self.logger.exception(f"{self.log_prefix} Failed to auto-fix PR title")
                         if output["text"] is not None:

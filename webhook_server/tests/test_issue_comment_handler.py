@@ -1,6 +1,7 @@
 import asyncio
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -41,7 +42,7 @@ class TestIssueCommentHandler:
     """Test suite for IssueCommentHandler class."""
 
     @pytest.fixture
-    def mock_github_webhook(self) -> Mock:
+    def mock_github_webhook(self, tmp_path: Path) -> Mock:
         """Create a mock GithubWebhook instance."""
         mock_webhook = Mock()
         mock_webhook.hook_data = {
@@ -53,6 +54,7 @@ class TestIssueCommentHandler:
         mock_webhook.logger = Mock()
         mock_webhook.log_prefix = "[TEST]"
         mock_webhook.repository = Mock()
+        mock_webhook.repository_full_name = "test-org/test-repo"
         mock_webhook.issue_url_for_welcome_msg = "welcome-message-url"
         mock_webhook.build_and_push_container = True
         mock_webhook.current_pull_request_supported_retest = [TOX_STR, "pre-commit"]
@@ -64,8 +66,9 @@ class TestIssueCommentHandler:
         mock_webhook.can_be_merged_required_labels = []
         mock_webhook.last_commit = Mock(sha="head-sha-1")
         mock_webhook.github_app_id = "12345"
-        # Mock config for draft PR command filtering
+        # Mock config for draft PR command filtering and per-PR merge lock dir
         mock_webhook.config = Mock()
+        mock_webhook.config.data_dir = str(tmp_path)
         mock_webhook.config.get_value = Mock(return_value=None)
         return mock_webhook
 
@@ -2155,6 +2158,310 @@ class TestIssueCommentHandler:
             mock_recheck.assert_awaited_once_with(pull_request=mock_pull_request)
             mock_pull_request.merge.assert_called_once_with(merge_method="squash", sha="head-sha-1")
             mock_pull_request.create_issue_comment.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_reevaluation_is_merged_error_posts_refusal(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Test /merge logs error and still posts refusal comment when is_merged() fails."""
+        mock_pull_request = Mock()
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api,
+            patch.object(
+                issue_comment_handler.pull_request_handler,
+                "check_if_can_be_merged",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+        ):
+            mock_api.side_effect = [
+                None,  # pull_request.update() head refresh
+                "head-sha-1",  # pull_request.head.sha
+                "head-sha-1",  # last_commit.sha
+                None,  # latest can-be-merged conclusion
+                RuntimeError("transient error"),  # pull_request.is_merged() fails
+                None,  # rejection comment
+            ]
+            await issue_comment_handler.process_merge_command(
+                pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+            )
+
+            issue_comment_handler.logger.exception.assert_called_once()
+            merge_calls = [c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.merge]
+            assert not merge_calls
+            comment_calls = [
+                c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.create_issue_comment
+            ]
+            assert len(comment_calls) == 1
+            assert comment_calls[0].kwargs.get("body") == (
+                f"{CAN_BE_MERGED_STR} check is not green for the current head commit, not merging"
+            )
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_reevaluation_is_merged_cancelled_reraises(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Test /merge propagates CancelledError from is_merged() without posting a comment."""
+        mock_pull_request = Mock()
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api,
+            patch.object(
+                issue_comment_handler.pull_request_handler,
+                "check_if_can_be_merged",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+        ):
+            mock_api.side_effect = [
+                None,  # pull_request.update() head refresh
+                "head-sha-1",  # pull_request.head.sha
+                "head-sha-1",  # last_commit.sha
+                None,  # latest can-be-merged conclusion
+                asyncio.CancelledError(),  # pull_request.is_merged() cancelled
+            ]
+            with pytest.raises(asyncio.CancelledError):
+                await issue_comment_handler.process_merge_command(
+                    pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+                )
+
+            comment_calls = [
+                c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.create_issue_comment
+            ]
+            assert not comment_calls
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_reevaluation_exception_posts_reply(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Test /merge posts an error reply when live check_if_can_be_merged raises an exception."""
+        mock_pull_request = Mock()
+        mock_pull_request.number = 42
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api,
+            patch.object(
+                issue_comment_handler.pull_request_handler,
+                "check_if_can_be_merged",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("check evaluation crashed"),
+            ),
+        ):
+            mock_api.side_effect = [
+                None,  # pull_request.update() head refresh
+                "head-sha-1",  # pull_request.head.sha
+                "head-sha-1",  # last_commit.sha
+                None,  # latest can-be-merged conclusion
+                None,  # error reply comment
+            ]
+            await issue_comment_handler.process_merge_command(
+                pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+            )
+
+            issue_comment_handler.logger.exception.assert_called_once()
+            merge_calls = [c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.merge]
+            assert not merge_calls
+            comment_calls = [
+                c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.create_issue_comment
+            ]
+            assert len(comment_calls) == 1
+            assert f"Failed to evaluate {CAN_BE_MERGED_STR} check" in comment_calls[0].kwargs.get("body", "")
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_reevaluation_cancelled_reraises(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Test /merge propagates CancelledError from live check_if_can_be_merged."""
+        mock_pull_request = Mock()
+        mock_pull_request.number = 42
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api,
+            patch.object(
+                issue_comment_handler.pull_request_handler,
+                "check_if_can_be_merged",
+                new_callable=AsyncMock,
+                side_effect=asyncio.CancelledError(),
+            ),
+        ):
+            mock_api.side_effect = [
+                None,  # pull_request.update() head refresh
+                "head-sha-1",  # pull_request.head.sha
+                "head-sha-1",  # last_commit.sha
+                None,  # latest can-be-merged conclusion
+            ]
+            with pytest.raises(asyncio.CancelledError):
+                await issue_comment_handler.process_merge_command(
+                    pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+                )
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_holds_shared_merge_lock_during_reevaluation_and_merge(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """/merge holds the per-PR automerge lock so auto-merge cannot race and override merge method."""
+        mock_pull_request = Mock()
+        mock_pull_request.number = 77
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.github_webhook.merge_command_method = "rebase"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        lock_held_during_check = False
+
+        async def _check_and_probe(*, pull_request: Any) -> bool:
+            nonlocal lock_held_during_check
+            # Contending auto-merge lock attempt must see the lock held (return None)
+            contender = issue_comment_handler.check_run_handler.acquire_pr_merge_lock(pr_number=pull_request.number)
+            lock_held_during_check = contender is None
+            if contender is not None:
+                issue_comment_handler.check_run_handler.release_pr_merge_lock(contender)
+            return True
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api,
+            patch.object(
+                issue_comment_handler.pull_request_handler,
+                "check_if_can_be_merged",
+                new_callable=AsyncMock,
+                side_effect=_check_and_probe,
+            ),
+        ):
+            mock_api.side_effect = [
+                None,  # pull_request.update() head refresh
+                "head-sha-1",  # pull_request.head.sha
+                "head-sha-1",  # last_commit.sha
+                None,  # latest can-be-merged conclusion
+                Mock(merged=True),  # pull_request.merge
+                True,  # merge_status.merged
+            ]
+            await issue_comment_handler.process_merge_command(
+                pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+            )
+
+        assert lock_held_during_check is True
+        merge_calls = [c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.merge]
+        assert len(merge_calls) == 1
+        assert merge_calls[0].kwargs.get("merge_method") == "rebase"
+        assert merge_calls[0].kwargs.get("sha") == "head-sha-1"
+        # Lock must be released after /merge completes
+        after_fd = issue_comment_handler.check_run_handler.acquire_pr_merge_lock(pr_number=77)
+        assert after_fd is not None
+        issue_comment_handler.check_run_handler.release_pr_merge_lock(after_fd)
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_skips_when_merge_lock_held(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Test /merge comments and skips when another merge/auto-merge already holds the PR lock."""
+        mock_pull_request = Mock()
+        mock_pull_request.number = 88
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        held_fd = issue_comment_handler.check_run_handler.acquire_pr_merge_lock(pr_number=88)
+        assert held_fd is not None
+        try:
+            with patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api:
+                mock_api.side_effect = [
+                    None,  # pull_request.update() head refresh
+                    "head-sha-1",  # pull_request.head.sha
+                    "head-sha-1",  # last_commit.sha
+                    None,  # lock-held comment
+                ]
+                await issue_comment_handler.process_merge_command(
+                    pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+                )
+
+                merge_calls = [c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.merge]
+                assert not merge_calls
+                comment_calls = [
+                    c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.create_issue_comment
+                ]
+                assert len(comment_calls) == 1
+                assert "already in progress" in comment_calls[0].kwargs.get("body", "")
+        finally:
+            issue_comment_handler.check_run_handler.release_pr_merge_lock(held_fd)
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_lock_oserror_posts_failure_comment(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Test /merge posts a failure comment and returns when acquiring the merge lock raises OSError."""
+        mock_pull_request = Mock()
+        mock_pull_request.number = 89
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api,
+            patch.object(
+                issue_comment_handler.check_run_handler,
+                "acquire_pr_merge_lock",
+                side_effect=OSError("disk full"),
+            ),
+        ):
+            mock_api.side_effect = [
+                None,  # pull_request.update() head refresh
+                "head-sha-1",  # pull_request.head.sha
+                "head-sha-1",  # last_commit.sha
+                None,  # failure comment
+            ]
+            await issue_comment_handler.process_merge_command(
+                pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+            )
+
+            issue_comment_handler.logger.exception.assert_called_once()
+            merge_calls = [c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.merge]
+            assert not merge_calls
+            comment_calls = [
+                c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.create_issue_comment
+            ]
+            assert len(comment_calls) == 1
+            assert "Failed to merge" in comment_calls[0].kwargs.get("body", "")
 
     @pytest.mark.asyncio
     async def test_process_merge_command_root_approvers_required(

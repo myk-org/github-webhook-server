@@ -316,6 +316,50 @@ class CheckRunHandler:
         with contextlib.suppress(OSError):
             os.close(lock_fd)
 
+    def acquire_pr_merge_lock(self, pr_number: int) -> int | None:
+        """Acquire the per-PR merge lock shared by auto-merge and `/merge`."""
+        return self._acquire_automerge_lock(self._get_automerge_lock_path(pr_number=pr_number))
+
+    def release_pr_merge_lock(self, lock_fd: int) -> None:
+        """Release the per-PR merge lock acquired by `acquire_pr_merge_lock`."""
+        self._release_automerge_lock(lock_fd)
+
+    def is_server_check_run(self, check_run: CheckRun) -> bool:
+        """Return True if the check run was created by this server's GitHub App.
+
+        Fails closed whenever the creating app or configured `github_app_id` cannot
+        be verified so a foreign app or workflow job cannot spoof a server-owned check.
+        """
+        try:
+            app = check_run.app
+            github_app_id = self.github_webhook.github_app_id
+            return app is not None and bool(github_app_id) and app.id == int(github_app_id)
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def server_owned_required_checks(self) -> set[str]:
+        """Return the set of mandatory check names produced by this webhook server."""
+        checks: set[str] = set()
+        if self.github_webhook.tox:
+            checks.add(TOX_STR)
+        if self.github_webhook.verified_job:
+            checks.add(VERIFIED_LABEL_STR)
+        if self.github_webhook.build_and_push_container:
+            checks.add(BUILD_CONTAINER_STR)
+        if self.github_webhook.pypi:
+            checks.add(PYTHON_MODULE_INSTALL_STR)
+        if self.github_webhook.conventional_title:
+            checks.add(CONVENTIONAL_TITLE_STR)
+        for custom_check in self.github_webhook.custom_check_runs:
+            if custom_check.get("mandatory", True):
+                checks.add(custom_check["name"])
+        if self.github_webhook.security_mandatory:
+            if self.github_webhook.security_suspicious_paths:
+                checks.add(SECURITY_SUSPICIOUS_PATHS_STR)
+            if self.github_webhook.security_committer_identity_check:
+                checks.add(SECURITY_COMMITTER_IDENTITY_STR)
+        return checks
+
     async def process_pull_request_check_run_webhook_data(self, pull_request: PullRequest | None = None) -> bool:
         """Return True if check_if_can_be_merged need to run"""
         if self.ctx:
@@ -493,7 +537,7 @@ class CheckRunHandler:
         """
         await self.set_check_run_status(check_run=name, status=IN_PROGRESS_STR)
 
-    async def set_check_success(self, name: str, output: CheckRunOutput | None = None) -> None:
+    async def set_check_success(self, name: str, output: CheckRunOutput | None = None) -> bool:
         """Set check run to success.
 
         Generic method for setting any check run (built-in or custom) to success status.
@@ -501,8 +545,12 @@ class CheckRunHandler:
         Args:
             name: The name of the check run (e.g., TOX_STR, PRE_COMMIT_STR, or custom check name)
             output: Optional output dictionary with title, summary, and text fields
+
+        Returns:
+            True if the success check run write succeeded; False if the writer fell back to
+            publishing a failure check run after a rejected success write.
         """
-        await self.set_check_run_status(check_run=name, conclusion=SUCCESS_STR, output=output)
+        return await self.set_check_run_status(check_run=name, conclusion=SUCCESS_STR, output=output)
 
     async def set_check_failure(self, name: str, output: CheckRunOutput | None = None) -> None:
         """Set check run to failure.
@@ -521,7 +569,7 @@ class CheckRunHandler:
         status: str = "",
         conclusion: str = "",
         output: CheckRunOutput | None = None,
-    ) -> None:
+    ) -> bool:
         kwargs: dict[str, Any] = {"name": check_run, "head_sha": self.github_webhook.last_commit.sha}
 
         if status:
@@ -548,7 +596,7 @@ class CheckRunHandler:
             )
             if conclusion in (SUCCESS_STR, IN_PROGRESS_STR):
                 self.logger.info(msg)
-            return
+            return True
 
         except asyncio.CancelledError:
             raise  # Always re-raise CancelledError
@@ -579,6 +627,7 @@ class CheckRunHandler:
                 # Both attempts failed: the check will stay in_progress. Raising tells the caller
                 # that reporting failed instead of letting it return as if the status was sent.
                 raise retry_error
+            return False
 
     def _redact_output(self, text: str) -> str:
         """Replace sensitive tokens, passwords, and credentials with *****."""
@@ -797,34 +846,37 @@ class CheckRunHandler:
     ) -> str:
         failed_check_runs: list[str] = []
 
-        # Find required checks that are missing entirely from check runs list
+        # Find required checks that are missing entirely from trusted check runs / statuses.
+        # For server-owned checks, only check runs created by this server's GitHub App are
+        # trusted — foreign check runs and legacy commit statuses with the same name must
+        # never satisfy or override a server-managed check.
         required_checks = set(await self.all_required_status_checks(pull_request=pull_request))
-        existing_check_names = {cr.name for cr in last_commit_check_runs}
-        missing_required_checks = required_checks - existing_check_names
+        server_owned_checks = self.server_owned_required_checks()
+        trusted_check_runs = [
+            cr for cr in last_commit_check_runs if cr.name not in server_owned_checks or self.is_server_check_run(cr)
+        ]
+        trusted_statuses = [status for status in last_commit_statuses if status.context not in server_owned_checks]
 
-        # Add missing checks to no_status list (these haven't been created yet)
-        no_status_check_runs: list[str] = list(missing_required_checks)
-
-        # Add commit statuses (legacy API) to existing checks
-        status_check_names = {status.context for status in last_commit_statuses}
+        existing_check_names = {cr.name for cr in trusted_check_runs}
+        # Add commit statuses (legacy API) for non-server-owned checks (e.g. pre-commit.ci)
+        status_check_names = {status.context for status in trusted_statuses}
         existing_check_names = existing_check_names | status_check_names
 
-        # Recalculate missing checks after adding statuses
         missing_required_checks = required_checks - existing_check_names
-        no_status_check_runs = list(missing_required_checks)
+        no_status_check_runs: list[str] = list(missing_required_checks)
 
         # Check commit statuses for failures/pending
-        self.logger.debug(f"{self.log_prefix} Status details: {[(s.context, s.state) for s in last_commit_statuses]}")
+        self.logger.debug(f"{self.log_prefix} Status details: {[(s.context, s.state) for s in trusted_statuses]}")
 
         # Filter to latest status per context (highest ID = most recent)
         status_by_context: dict[str, CommitStatus] = {}
-        for status in last_commit_statuses:
+        for status in trusted_statuses:
             if status.context not in status_by_context or status.id > status_by_context[status.context].id:
                 status_by_context[status.context] = status
 
         latest_statuses = list(status_by_context.values())
         self.logger.debug(
-            f"{self.log_prefix} Filtered {len(last_commit_statuses)} statuses to {len(latest_statuses)} latest statuses"
+            f"{self.log_prefix} Filtered {len(trusted_statuses)} statuses to {len(latest_statuses)} latest statuses"
         )
 
         for status in latest_statuses:
@@ -844,15 +896,8 @@ class CheckRunHandler:
                 if status.context not in failed_check_runs:
                     failed_check_runs.append(status.context)
 
-        for check_run in last_commit_check_runs:
-            # Skip check runs that have a corresponding success status
-            status_contexts = {status.context for status in latest_statuses if status.state == "success"}
-            if check_run.name in status_contexts:
-                continue
-
-            if check_run.name == CAN_BE_MERGED_STR or check_run.name not in await self.all_required_status_checks(
-                pull_request=pull_request
-            ):
+        for check_run in trusted_check_runs:
+            if check_run.name == CAN_BE_MERGED_STR or check_run.name not in required_checks:
                 continue
 
             if check_run.conclusion is None:
@@ -1107,12 +1152,15 @@ class CheckRunHandler:
     ) -> tuple[str, list[str]]:
         self.logger.debug(f"{self.log_prefix} Check if any required check runs in progress.")
 
+        required_checks = set(await self.all_required_status_checks(pull_request=pull_request))
+        server_owned_checks = self.server_owned_required_checks()
         check_runs_in_progress = [
             check_run.name
             for check_run in last_commit_check_runs
             if check_run.status == IN_PROGRESS_STR
             and check_run.name != CAN_BE_MERGED_STR
-            and check_run.name in await self.all_required_status_checks(pull_request=pull_request)
+            and check_run.name in required_checks
+            and (check_run.name not in server_owned_checks or self.is_server_check_run(check_run))
         ]
 
         # Note: Status API doesn't have an "in_progress" state - only pending (queued),

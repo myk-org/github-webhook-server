@@ -68,6 +68,7 @@ class TestCheckRunHandler:
         mock_webhook.security_suspicious_paths = []
         mock_webhook.security_committer_identity_check = False
         mock_webhook.security_mandatory = False
+        mock_webhook.github_app_id = "12345"
         return mock_webhook
 
     @pytest.fixture
@@ -1702,6 +1703,7 @@ class TestCheckRunHandler:
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1727,10 +1729,12 @@ class TestCheckRunHandler:
         mock_tox_check.name = TOX_STR
         mock_tox_check.status = QUEUED_STR
         mock_tox_check.conclusion = None
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1762,6 +1766,7 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = conclusion
+        mock_tox_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=[TOX_STR]):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1782,9 +1787,11 @@ class TestCheckRunHandler:
         failed_check = Mock()
         failed_check.name = TOX_STR
         failed_check.conclusion = FAILURE_STR
+        failed_check.app = Mock(id=12345)
         never_started_check = Mock()
         never_started_check.name = VERIFIED_LABEL_STR
         never_started_check.conclusion = None
+        never_started_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=[TOX_STR, VERIFIED_LABEL_STR]):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1807,10 +1814,12 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = FAILURE_STR
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1833,14 +1842,17 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = SUCCESS_STR
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         mock_container_check = Mock()
         mock_container_check.name = BUILD_CONTAINER_STR
         mock_container_check.conclusion = SUCCESS_STR
+        mock_container_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1863,11 +1875,13 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = SUCCESS_STR
+        mock_tox_check.app = Mock(id=12345)
 
         # BUILD_CONTAINER_STR exists but is not required
         mock_container_check = Mock()
         mock_container_check.name = BUILD_CONTAINER_STR
         mock_container_check.conclusion = SUCCESS_STR
+        mock_container_check.app = Mock(id=12345)
 
         # VERIFIED_LABEL_STR is missing but not required
 
@@ -1895,6 +1909,7 @@ class TestCheckRunHandler:
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -1920,15 +1935,18 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = FAILURE_STR  # Failed
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = None  # Queued/In progress
         mock_verified_check.status = QUEUED_STR
+        mock_verified_check.app = Mock(id=12345)
 
         mock_container_check = Mock()
         mock_container_check.name = BUILD_CONTAINER_STR
         mock_container_check.conclusion = SUCCESS_STR  # Successful
+        mock_container_check.app = Mock(id=12345)
 
         # PYTHON_MODULE_INSTALL_STR is missing entirely
 
@@ -1965,10 +1983,12 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = FAILURE_STR  # Failed but in progress
+        mock_tox_check.app = Mock(id=12345)
 
         mock_verified_check = Mock()
         mock_verified_check.name = VERIFIED_LABEL_STR
         mock_verified_check.conclusion = SUCCESS_STR
+        mock_verified_check.app = Mock(id=12345)
 
         # TOX_STR is in the in_progress list (being rerun)
         check_runs_in_progress = [TOX_STR]
@@ -1998,10 +2018,12 @@ class TestCheckRunHandler:
         mock_tox_check = Mock()
         mock_tox_check.name = TOX_STR
         mock_tox_check.conclusion = SUCCESS_STR
+        mock_tox_check.app = Mock(id=12345)
 
         mock_merge_check = Mock()
         mock_merge_check.name = CAN_BE_MERGED_STR
         mock_merge_check.conclusion = FAILURE_STR  # Failed, but should be ignored
+        mock_merge_check.app = Mock(id=12345)
 
         with patch.object(check_run_handler, "all_required_status_checks", return_value=required_checks):
             result = await check_run_handler.required_check_failed_or_no_status(
@@ -2034,14 +2056,17 @@ class TestCheckRunHandler:
         mock_check_run_tox = Mock(spec=CheckRun)
         mock_check_run_tox.name = TOX_STR
         mock_check_run_tox.conclusion = SUCCESS_STR
+        mock_check_run_tox.app = Mock(id=12345)
 
         mock_check_run_verified = Mock(spec=CheckRun)
         mock_check_run_verified.name = VERIFIED_LABEL_STR
         mock_check_run_verified.conclusion = None  # Queued
+        mock_check_run_verified.app = Mock(id=12345)
 
         mock_check_run_container = Mock(spec=CheckRun)
         mock_check_run_container.name = BUILD_CONTAINER_STR
         mock_check_run_container.conclusion = SUCCESS_STR
+        mock_check_run_container.app = Mock(id=12345)
 
         check_runs = [mock_check_run_tox, mock_check_run_verified, mock_check_run_container]
 
@@ -2072,6 +2097,78 @@ class TestCheckRunHandler:
         assert "Some check runs not started" in result
         assert VERIFIED_LABEL_STR in result
         assert "CodeRabbit" not in result  # Not required, should be ignored
+
+    @pytest.mark.asyncio
+    async def test_required_check_failed_or_no_status_rejects_spoofed_server_check_and_status(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Security: foreign check runs and commit statuses must not satisfy or override required checks."""
+        required_checks = [TOX_STR, VERIFIED_LABEL_STR, "external-ci"]
+
+        # Foreign app green check run impersonating server-owned `tox`
+        foreign_tox = Mock(spec=CheckRun)
+        foreign_tox.name = TOX_STR
+        foreign_tox.conclusion = SUCCESS_STR
+        foreign_tox.app = Mock(id=99999)
+
+        # Server-owned `verified` failed, accompanied by a spoofed green commit status
+        failed_verified = Mock(spec=CheckRun)
+        failed_verified.name = VERIFIED_LABEL_STR
+        failed_verified.conclusion = FAILURE_STR
+        failed_verified.app = Mock(id=12345)
+
+        # External check run failed, accompanied by a green commit status of the same name
+        failed_external = Mock(spec=CheckRun)
+        failed_external.name = "external-ci"
+        failed_external.conclusion = FAILURE_STR
+        failed_external.app = Mock(id=88888)
+
+        spoofed_verified_status = Mock(spec=CommitStatus)
+        spoofed_verified_status.context = VERIFIED_LABEL_STR
+        spoofed_verified_status.state = "success"
+        spoofed_verified_status.id = 10
+
+        spoofed_tox_status = Mock(spec=CommitStatus)
+        spoofed_tox_status.context = TOX_STR
+        spoofed_tox_status.state = "success"
+        spoofed_tox_status.id = 11
+
+        conflicting_external_status = Mock(spec=CommitStatus)
+        conflicting_external_status.context = "external-ci"
+        conflicting_external_status.state = "success"
+        conflicting_external_status.id = 12
+
+        with patch.object(check_run_handler, "all_required_status_checks", new=AsyncMock(return_value=required_checks)):
+            result = await check_run_handler.required_check_failed_or_no_status(
+                pull_request=mock_pull_request,
+                last_commit_check_runs=[foreign_tox, failed_verified, failed_external],
+                last_commit_statuses=[spoofed_verified_status, spoofed_tox_status, conflicting_external_status],
+                check_runs_in_progress=[],
+            )
+
+        assert f"Some check runs not started: {TOX_STR}" in result
+        assert VERIFIED_LABEL_STR in result
+        assert "external-ci" in result
+        assert "Some check runs failed:" in result
+
+    @pytest.mark.asyncio
+    async def test_set_check_success_returns_false_on_fallback_failure(
+        self, check_run_handler: CheckRunHandler
+    ) -> None:
+        """set_check_success returns False when initial write fails and falls back to publishing failure."""
+        check_run_handler.github_webhook.repository_by_github_app.create_check_run = Mock(
+            side_effect=[RuntimeError("rejected"), None]
+        )
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            result = await check_run_handler.set_check_success(name=CAN_BE_MERGED_STR)
+
+        assert result is False
+        assert check_run_handler.github_webhook.repository_by_github_app.create_check_run.call_count == 2
+        fallback_kwargs = check_run_handler.github_webhook.repository_by_github_app.create_check_run.call_args_list[
+            1
+        ].kwargs
+        assert fallback_kwargs["conclusion"] == FAILURE_STR
 
 
 class TestCheckRunRepositoryCloning:
