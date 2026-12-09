@@ -138,6 +138,8 @@ class GithubWebhook:
         self.last_committer_id: int = 0
         self.pr_base_sha: str = ""
         self.pr_head_sha: str = ""
+        self.pr_base_ref: str = ""
+        self.pull_request: PullRequest | None = None
         self._check_run_sha_verified: bool = False
         self.x_github_delivery: str = headers.get("X-GitHub-Delivery", "")
         self.github_event: str = headers["X-GitHub-Event"]
@@ -450,11 +452,13 @@ class GithubWebhook:
             # Fetch only what's needed instead of all refs
             if pull_request:
                 # Fetch the base branch first (needed for checkout)
-                base_ref = await github_api_call(
+                base_ref = self.pr_base_ref or await github_api_call(
                     lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix
                 )
+                self.pr_base_ref = base_ref
+                base_refspec = f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}"
                 rc, _, err = await run_command(
-                    command=f"{git_cmd} fetch origin {base_ref}",
+                    command=f"{git_cmd} fetch origin {shlex.quote(base_refspec)}",
                     log_prefix=self.log_prefix,
                     mask_sensitive=self.mask_sensitive,
                 )
@@ -528,9 +532,7 @@ class GithubWebhook:
 
             # Determine checkout target
             if pull_request:
-                checkout_target = await github_api_call(
-                    lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix
-                )
+                checkout_target = self.pr_base_ref
             else:
                 # For push events (tags only - branch pushes skip cloning)
                 # checkout_ref guaranteed to be non-None by validation at function start
@@ -720,6 +722,7 @@ class GithubWebhook:
             return None
 
         pull_request = await self.get_pull_request()
+        self.pull_request = pull_request
         if pull_request:
             # Update context with PR info
             if self.ctx:
@@ -816,10 +819,12 @@ class GithubWebhook:
             if self.github_event == "pull_request":
                 self.pr_base_sha = self.hook_data["pull_request"]["base"]["sha"]
                 self.pr_head_sha = self.hook_data["pull_request"]["head"]["sha"]
+                self.pr_base_ref = self.hook_data["pull_request"]["base"]["ref"]
             else:
-                self.pr_base_sha, self.pr_head_sha = await asyncio.gather(
+                self.pr_base_sha, self.pr_head_sha, self.pr_base_ref = await asyncio.gather(
                     github_api_call(lambda: pull_request.base.sha, logger=self.logger, log_prefix=self.log_prefix),
                     github_api_call(lambda: pull_request.head.sha, logger=self.logger, log_prefix=self.log_prefix),
+                    github_api_call(lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix),
                 )
 
             if self.github_event == "pull_request" and self.hook_data.get("action") in (

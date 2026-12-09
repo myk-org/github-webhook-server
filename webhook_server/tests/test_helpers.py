@@ -813,6 +813,17 @@ class TestHelpers:
         assert result[0] is False
 
     @pytest.mark.asyncio
+    async def test_run_command_failure_log_error_false_logs_debug(self) -> None:
+        """Test run_command(..., log_error=False) logs non-zero exit at debug instead of error."""
+        mock_logger = Mock()
+        with patch("webhook_server.utils.helpers.get_logger_with_params", return_value=mock_logger):
+            result = await run_command("false", log_prefix="[TEST]", log_error=False)
+
+        assert result[0] is False
+        mock_logger.error.assert_not_called()
+        assert any("Failed to run" in str(call_args) for call_args in mock_logger.debug.call_args_list)
+
+    @pytest.mark.asyncio
     async def test_run_command_stderr(self):
         """Test run_command with stderr and verify_stderr=True."""
         # Use python to print to stderr

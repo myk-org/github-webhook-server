@@ -99,38 +99,110 @@ class OwnersFileHandler:
         self.logger.debug(f"{self.log_prefix} ROOT allowed users: {normalized}")
         return normalized
 
+    async def _list_changed_files_from_api(self, pull_request: PullRequest) -> list[str]:
+        """Fetch changed file paths via the GitHub API fallback."""
+        try:
+            pr_files = await github_api_call(
+                lambda: list(pull_request.get_files()),
+                logger=self.logger,
+                log_prefix=self.log_prefix,
+            )
+            changed_files = [pr_file.filename for pr_file in pr_files]
+            self.logger.debug(f"{self.log_prefix} Changed files: {changed_files}")
+            return changed_files
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            error_msg = f"Unexpected error getting changed files via GitHub API fallback: {ex}"
+            self.logger.exception(f"{self.log_prefix} {error_msg}")
+            raise RuntimeError(error_msg) from ex
+
     async def list_changed_files(self) -> list[str]:
         """List changed files in the PR using git diff on cloned repository.
 
-        Uses local git diff command instead of GitHub API to reduce API calls.
-        The repository is already cloned to self.github_webhook.clone_repo_dir.
-        SHAs are read from the webhook payload to avoid race conditions with
-        live API calls (base branch may receive new commits between clone and API call).
-        If the PR is force-pushed between webhook delivery and processing,
-        _clone_repository() explicitly fetches payload SHAs to ensure they exist.
+        Uses local git three-dot diff against the live remote base branch ref
+        (``refs/remotes/origin/<base_ref>``) when available and the PR head is not
+        already an ancestor of it (e.g. merged PRs), falling back to ``pr_base_sha``
+        otherwise. When three-dot diff fails with "no merge base" and a PullRequest
+        object is available, falls back to the GitHub API (``pull_request.get_files()``)
+        instead of a two-dot diff. If the head SHA or diff base is unavailable,
+        the GitHub API fallback is used directly when a pull request object is
+        available.
 
         Returns:
             List of changed file paths relative to repository root
 
         Raises:
-            RuntimeError: If git diff command fails
+            RuntimeError: If git diff command fails without an API fallback,
+                or if the GitHub API fallback itself fails
             asyncio.CancelledError: Propagates cancellation (never caught)
         """
-        # SHAs are stored on the GithubWebhook instance during process():
-        # - From webhook payload for pull_request events (avoids race condition with live API)
-        # - From PullRequest object for other event types (issue_comment, check_run, etc.)
         base_sha = self.github_webhook.pr_base_sha
         head_sha = self.github_webhook.pr_head_sha
+        base_ref = self.github_webhook.pr_base_ref
+        clone_dir = self.github_webhook.clone_repo_dir
+        pull_request = self.github_webhook.pull_request
 
-        # Run git diff command on cloned repository
-        # Quote clone_repo_dir to handle paths with spaces or special characters
-        # First try three-dot diff (shows changes since common ancestor)
-        diff_syntax = "..."  # Track which syntax is used for accurate error reporting
-        git_diff_command = (
-            f"git -C {shlex.quote(self.github_webhook.clone_repo_dir)} diff --name-only {base_sha}...{head_sha}"
-        )
+        if not head_sha:
+            if pull_request is not None:
+                self.logger.warning(f"{self.log_prefix} pr_head_sha is empty, falling back to GitHub API")
+                return await self._list_changed_files_from_api(pull_request)
+            raise RuntimeError("Cannot determine changed files: pr_head_sha is empty and no pull_request is available")
+
+        quoted_clone_dir = shlex.quote(clone_dir)
+        diff_base = base_sha
+        diff_base_source = "base_sha"
 
         try:
+            # pr_base_ref defaults to "" when no PR base ref was populated
+            if base_ref:
+                live_base_ref = f"refs/remotes/origin/{base_ref}"
+                quoted_live_base_ref = shlex.quote(live_base_ref)
+                ref_exists, _, _ = await run_command(
+                    command=(
+                        f"git -C {quoted_clone_dir} rev-parse --verify --quiet --end-of-options {quoted_live_base_ref}"
+                    ),
+                    log_prefix=self.log_prefix,
+                    verify_stderr=False,
+                    mask_sensitive=self.github_webhook.mask_sensitive,
+                    log_error=False,
+                )
+                if ref_exists:
+                    is_ancestor, _, ancestor_err = await run_command(
+                        command=(
+                            f"git -C {quoted_clone_dir} merge-base --is-ancestor --end-of-options "
+                            f"{shlex.quote(head_sha)} {quoted_live_base_ref}"
+                        ),
+                        log_prefix=self.log_prefix,
+                        verify_stderr=False,
+                        mask_sensitive=self.github_webhook.mask_sensitive,
+                        log_error=False,
+                    )
+                    if not is_ancestor:
+                        if ancestor_err and ancestor_err.strip():
+                            self.logger.debug(
+                                f"{self.log_prefix} git merge-base --is-ancestor stderr: {ancestor_err.strip()}"
+                            )
+                        diff_base = live_base_ref
+                        diff_base_source = "live_base_ref"
+
+            self.logger.debug(
+                f"{self.log_prefix} Selected diff_base={diff_base!r} ({diff_base_source}) "
+                f"for git diff against {head_sha}"
+            )
+
+            if not diff_base:
+                if pull_request is not None:
+                    self.logger.warning(f"{self.log_prefix} diff_base is empty, falling back to GitHub API")
+                    return await self._list_changed_files_from_api(pull_request)
+                raise RuntimeError(
+                    "Cannot determine changed files: diff_base is empty and no pull_request is available"
+                )
+
+            git_diff_command = (
+                f"git -C {quoted_clone_dir} diff --name-only --end-of-options "
+                f"{shlex.quote(f'{diff_base}...{head_sha}')} --"
+            )
             success, out, err = await run_command(
                 command=git_diff_command,
                 log_prefix=self.log_prefix,
@@ -138,24 +210,17 @@ class OwnersFileHandler:
                 mask_sensitive=self.github_webhook.mask_sensitive,
             )
 
-            # If three-dot fails with "no merge base", try two-dot diff
-            if not success and "no merge base" in (err or "").lower():
-                self.logger.warning(f"{self.log_prefix} No merge base found, falling back to two-dot diff")
-                diff_syntax = ".."  # Update to reflect the fallback syntax
-                git_diff_command = (
-                    f"git -C {shlex.quote(self.github_webhook.clone_repo_dir)} diff --name-only {base_sha}..{head_sha}"
+            # If three-dot fails with "no merge base", fall back to GitHub API when PR object is available
+            if not success and "no merge base" in (err or "").lower() and pull_request is not None:
+                self.logger.warning(
+                    f"{self.log_prefix} No merge base found for {diff_base}...{head_sha}, falling back to GitHub API"
                 )
-                success, out, err = await run_command(
-                    command=git_diff_command,
-                    log_prefix=self.log_prefix,
-                    verify_stderr=False,
-                    mask_sensitive=self.github_webhook.mask_sensitive,
-                )
+                return await self._list_changed_files_from_api(pull_request)
 
             # Check success flag - raise if git diff failed
             if not success:
                 error_msg = (
-                    f"git diff command failed for {base_sha}{diff_syntax}{head_sha}. "
+                    f"git diff command failed for {diff_base}...{head_sha}. "
                     f"stdout: {out.strip() if out else '(empty)'}, "
                     f"stderr: {err.strip() if err else '(empty)'}"
                 )
@@ -173,14 +238,12 @@ class OwnersFileHandler:
             raise
 
         except RuntimeError:
-            # Re-raise RuntimeError from git diff failure check
+            # Re-raise RuntimeError from validation, git diff failure, or API fallback failure
             raise
 
         except Exception as ex:
             # Wrap unexpected exceptions with context
-            error_msg = (
-                f"Unexpected error getting changed files via git diff for {base_sha}{diff_syntax}{head_sha}: {ex}"
-            )
+            error_msg = f"Unexpected error getting changed files via git diff for {diff_base}...{head_sha}: {ex}"
             self.logger.exception(f"{self.log_prefix} {error_msg}")
             raise RuntimeError(error_msg) from ex
 

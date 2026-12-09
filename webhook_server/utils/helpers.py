@@ -384,6 +384,7 @@ async def run_command(
     mask_sensitive: bool = True,
     on_start: Callable[[int], None] | None = None,
     on_finish: Callable[[int], None] | None = None,
+    log_error: bool = True,
     **kwargs: Any,
 ) -> tuple[bool, str, str]:
     """
@@ -399,6 +400,8 @@ async def run_command(
         mask_sensitive (bool, default True): Whether to mask sensitive data in logs. If False, logs unredacted output.
         on_start (Callable[[int], None] | None, optional): Invoked with the subprocess PID once created.
         on_finish (Callable[[int], None] | None, optional): Invoked with the subprocess PID after wait() completes.
+        log_error (bool, default True): Log non-zero exit codes and stderr failures at error level when True,
+            or debug level when False (useful for probe commands whose non-zero exit is expected).
 
     Returns:
         tuple[bool, str, str]: (success, stdout, stderr) where stdout and stderr are UNREDACTED strings.
@@ -510,13 +513,15 @@ async def run_command(
             f"rc: {sub_process.returncode}, out: {truncated_out}, error: {truncated_err}"
         )
 
+        log_fn = logger.error if log_error else logger.debug
+
         if sub_process.returncode != 0:
-            logger.error(error_msg)
+            log_fn(error_msg)
             return False, out_decoded, err_decoded
 
         # From this point and onwards we are guaranteed that sub_process.returncode == 0
         if err_decoded and verify_stderr:
-            logger.error(error_msg)
+            log_fn(error_msg)
             return False, out_decoded, err_decoded
 
         return True, out_decoded, err_decoded

@@ -117,8 +117,12 @@ Without the key every dot-directory is ignored exactly as before.
 ## How owners are resolved for a PR
 
 1. The webhook server clones the repo and runs
-   `git diff --name-only <base_sha>...<head_sha>` to get the changed files. (It falls back to
-   two-dot `..` if there is no merge base.)
+   `git diff --name-only refs/remotes/origin/<base_ref>...<head_sha>` to get the changed files,
+   fetching the base ref from `origin` first so a stale webhook `base.sha` (e.g. after a rebase)
+   cannot skew the diff. If `<head_sha>` is already an ancestor of the live base ref — an
+   already-merged PR — it falls back to `<base_sha>...<head_sha>` from the payload. If that
+   three-dot diff fails with `no merge base` (or if the head SHA or diff base is unavailable), it
+   falls back to the GitHub API (`pull_request.get_files()`).
 2. It takes the parent directory of every changed file as the set of *changed folders*.
 3. Every `OWNERS` file whose directory is equal to, or an ancestor of, a changed folder is
    matched. So `webhook_server/OWNERS` matches a change to `webhook_server/libs/config.py`, and
