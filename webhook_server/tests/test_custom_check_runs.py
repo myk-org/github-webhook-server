@@ -26,6 +26,10 @@ def mock_github_webhook(tmp_path: Path) -> Mock:
     mock_webhook.last_commit.sha = "test-sha-123"
     mock_webhook.clone_repo_dir = str(tmp_path / "test-repo")
     mock_webhook.mask_sensitive = True
+    mock_webhook.token = "test-token"
+    mock_webhook.pypi = {}
+    mock_webhook.container_repository_username = "test-user"
+    mock_webhook.container_repository_password = "test-pass"  # pragma: allowlist secret
     mock_webhook.security_suspicious_paths = []
     mock_webhook.security_committer_identity_check = False
     mock_webhook.security_mandatory = False
@@ -97,17 +101,18 @@ def test_validate_custom_check_runs_valid(
     with patch("shutil.which", side_effect=mock_which):
         validated = GithubWebhook._validate_custom_check_runs(mock_github_webhook, raw_checks)
 
+    assert validated == raw_checks
     assert [c["name"] for c in validated] == expected_names
     mock_github_webhook.logger.warning.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    ("raw_checks", "known_executables", "expected_names"),
+    ("raw_checks", "known_executables", "expected_names", "expected_diagnostics"),
     [
-        pytest.param("not-a-list", {"echo"}, [], id="non-list-root"),
-        pytest.param(["not-a-dict"], {"echo"}, [], id="non-dict-entry"),
-        pytest.param([{"command": "echo test"}], {"echo"}, [], id="missing-name"),
-        pytest.param([{"name": 123, "command": "echo test"}], {"echo"}, [], id="non-str-name"),
+        pytest.param("not-a-list", {"echo"}, [], ["not a list"], id="non-list-root"),
+        pytest.param(["not-a-dict"], {"echo"}, [], ["not a mapping"], id="non-dict-entry"),
+        pytest.param([{"command": "echo test"}], {"echo"}, [], ["missing required 'name'"], id="missing-name"),
+        pytest.param([{"name": 123, "command": "echo test"}], {"echo"}, [], ["not a string"], id="non-str-name"),
         pytest.param(
             [
                 {"name": "check with spaces", "command": "echo test"},
@@ -118,9 +123,16 @@ def test_validate_custom_check_runs_valid(
             ],
             {"echo"},
             [],
+            ["check with spaces", "check;injection", "check$(cmd)", "missing required 'name'", "a" * 65],
             id="unsafe-or-invalid-names",
         ),
-        pytest.param([{"name": "tox", "command": "echo test"}], {"echo"}, [], id="builtin-collision"),
+        pytest.param(
+            [{"name": "tox", "command": "echo test"}],
+            {"echo"},
+            [],
+            ["tox", "conflicts with built-in"],
+            id="builtin-collision",
+        ),
         pytest.param(
             [
                 {"name": "dup", "command": "echo 1"},
@@ -128,6 +140,7 @@ def test_validate_custom_check_runs_valid(
             ],
             {"echo"},
             ["dup"],
+            ["Duplicate custom check name 'dup'"],
             id="duplicate-name",
         ),
         pytest.param(
@@ -143,6 +156,16 @@ def test_validate_custom_check_runs_valid(
             ],
             {"echo"},
             ["good-check"],
+            [
+                "no-cmd",
+                "empty-cmd",
+                "int-cmd",
+                "whitespace-cmd",
+                "bad-quote",
+                "only-env",
+                "missing-exec",
+                "nonexistent_tool",
+            ],
             id="invalid-commands-and-mixed-batch",
         ),
     ],
@@ -152,6 +175,7 @@ def test_validate_custom_check_runs_invalid(
     raw_checks: object,
     known_executables: set[str],
     expected_names: list[str],
+    expected_diagnostics: list[str],
 ) -> None:
     def mock_which(cmd: str) -> str | None:
         return f"/usr/bin/{cmd}" if cmd in known_executables else None
@@ -160,32 +184,49 @@ def test_validate_custom_check_runs_invalid(
         validated = GithubWebhook._validate_custom_check_runs(mock_github_webhook, raw_checks)
 
     assert [c["name"] for c in validated] == expected_names
-    mock_github_webhook.logger.warning.assert_called()
+    per_check_warnings = [
+        str(call.args[0])
+        for call in mock_github_webhook.logger.warning.call_args_list
+        if not str(call.args[0]).startswith("Skipped ")
+    ]
+    assert per_check_warnings
+    for token in expected_diagnostics:
+        assert any(token in msg for msg in per_check_warnings), (
+            f"Expected diagnostic {token!r} in per-check warnings: {per_check_warnings}"
+        )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "command", "checkout_ok", "cmd_result", "expect_success"),
+    ("name", "command", "checkout_ok", "cmd_result", "expect_success", "expected_failure_text"),
     [
-        pytest.param("build", "uv tool run --from build python -m build", True, (True, "ok", ""), True, id="simple-ok"),
+        pytest.param(
+            "build", "uv tool run --from build python -m build", True, (True, "ok", ""), True, None, id="simple-ok"
+        ),
         pytest.param(
             "long-check",
             "python -c \"\nimport sys\nprint('Running check')\nsys.exit(0)\n\"",
             True,
             (True, "ok", ""),
             True,
+            None,
             id="multiline-ok",
         ),
-        pytest.param("sec", "uv tool run --from bandit bandit -r .", True, (False, "", "boom"), False, id="failure"),
+        pytest.param(
+            "sec", "uv tool run --from bandit bandit -r .", True, (False, "", "boom"), False, "boom", id="failure"
+        ),
         pytest.param(
             "slow",
             "uv tool run --from pkg slow",
             True,
             (False, "", f"Command timed out after {CHECK_COMMAND_TIMEOUT_SECONDS}s"),
             False,
+            f"Command timed out after {CHECK_COMMAND_TIMEOUT_SECONDS}s",
             id="timeout",
         ),
-        pytest.param("lint", "uv tool run --from pytest pytest", False, None, False, id="checkout-failure"),
+        pytest.param(
+            "lint", "uv tool run --from pytest pytest", False, None, False, "checkout-err", id="checkout-failure"
+        ),
     ],
 )
 async def test_run_custom_check(
@@ -196,14 +237,13 @@ async def test_run_custom_check(
     checkout_ok: bool,
     cmd_result: tuple[bool, str, str] | None,
     expect_success: bool,
+    expected_failure_text: str | None,
 ) -> None:
     runner_handler = RunnerHandler(mock_github_webhook)
     runner_handler.check_run_handler.is_check_run_in_progress = AsyncMock(return_value=False)
     runner_handler.check_run_handler.set_check_in_progress = AsyncMock()
     runner_handler.check_run_handler.set_check_success = AsyncMock()
     runner_handler.check_run_handler.set_check_failure = AsyncMock()
-    runner_handler.check_run_handler.get_check_run_text = Mock(return_value="Output")
-    runner_handler.check_run_handler.get_check_run_summary = Mock(return_value="Summary")
 
     mock_pull_request = Mock(number=123)
     mock_pull_request.base = Mock(ref="main")
@@ -211,7 +251,7 @@ async def test_run_custom_check(
     worktree = tmp_path / "worktree"
     mock_checkout_cm = AsyncMock()
     mock_checkout_cm.__aenter__ = AsyncMock(
-        return_value=(checkout_ok, str(worktree) if checkout_ok else "", "out", "err")
+        return_value=(checkout_ok, str(worktree) if checkout_ok else "", "out", "checkout-err")
     )
     mock_checkout_cm.__aexit__ = AsyncMock(return_value=None)
 
@@ -241,6 +281,10 @@ async def test_run_custom_check(
     else:
         runner_handler.check_run_handler.set_check_failure.assert_awaited_once()
         runner_handler.check_run_handler.set_check_success.assert_not_awaited()
+        output = runner_handler.check_run_handler.set_check_failure.call_args.kwargs["output"]
+        assert expected_failure_text is not None
+        assert expected_failure_text in output["summary"]
+        assert expected_failure_text in output["text"]
 
 
 @pytest.mark.asyncio
