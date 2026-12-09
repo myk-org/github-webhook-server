@@ -2,6 +2,7 @@ import types
 from collections.abc import Mapping
 
 OTHER_MAIN_BRANCH: str = "master"
+LIVE_BASE_REF_PREFIX: str = "refs/webhook-base"
 TOX_STR: str = "tox"
 PRE_COMMIT_STR: str = "pre-commit"
 PREK_STR: str = "prek"
