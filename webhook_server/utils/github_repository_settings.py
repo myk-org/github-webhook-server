@@ -684,72 +684,78 @@ def collect_repository_interrupted_check_runs(
             logger=LOGGER,
             log_prefix=pr_log_prefix,
         )
-        in_progress_runs = github_api_call_sync(
-            lambda: list(commit.get_check_runs(status=IN_PROGRESS_STR, filter="all")),
-            logger=LOGGER,
-            log_prefix=pr_log_prefix,
-        )
-        queued_runs = github_api_call_sync(
-            lambda: list(commit.get_check_runs(status=QUEUED_STR, filter="all")),
+        all_runs = github_api_call_sync(
+            lambda: list(commit.get_check_runs(filter="all")),
             logger=LOGGER,
             log_prefix=pr_log_prefix,
         )
         check_runs_by_id: dict[Any, Any] = {}
-        for cr in (*in_progress_runs, *queued_runs):
-            if cr.id not in check_runs_by_id:
+        for cr in all_runs:
+            if (
+                cr.app is not None
+                and cr.app.id == github_app_id
+                and cr.name != VERIFIED_LABEL_STR
+                and cr.id not in check_runs_by_id
+            ):
                 check_runs_by_id[cr.id] = cr
 
-        matching = [
-            cr
-            for cr in check_runs_by_id.values()
-            if cr.status in (IN_PROGRESS_STR, QUEUED_STR)
-            and cr.app is not None
-            and cr.app.id == github_app_id
-            and cr.name != VERIFIED_LABEL_STR
-        ]
-        # Process newest check run first so any older duplicate with the same name is cancelled cleanly.
-        matching.sort(key=lambda cr: cr.id if isinstance(cr.id, int) else 0, reverse=True)
+        runs_by_name: dict[str, list[Any]] = {}
+        for cr in check_runs_by_id.values():
+            runs_by_name.setdefault(cr.name, []).append(cr)
 
         interrupted_checks: list[InterruptedCheckRun] = []
-        seen_names: set[str] = set()
-        for check_run in matching:
-            if check_run.name in seen_names:
+        for check_name, runs in runs_by_name.items():
+            # Process newest check run first so a newer completed run suppresses recovery of older
+            # pending runs and any older pending duplicate is cancelled cleanly.
+            runs.sort(key=lambda cr: cr.id if isinstance(cr.id, int) else 0, reverse=True)
+            newest = runs[0]
+            newest_is_pending = newest.status in (IN_PROGRESS_STR, QUEUED_STR)
+            older_summary = (
+                "Superseded by a newer check run during startup recovery."
+                if newest_is_pending
+                else "Superseded by a newer completed check run during startup recovery."
+            )
+
+            for older_run in runs[1:]:
+                if older_run.status not in (IN_PROGRESS_STR, QUEUED_STR):
+                    continue
                 try:
                     github_api_call_sync(
-                        check_run.edit,
+                        older_run.edit,
                         status="completed",
                         conclusion="cancelled",
                         output={
-                            "title": f"{check_run.name} superseded",
-                            "summary": "Superseded by a newer check run during startup recovery.",
+                            "title": f"{older_run.name} superseded",
+                            "summary": older_summary,
                         },
                         logger=LOGGER,
                         log_prefix=pr_log_prefix,
                     )
                 except Exception:
                     LOGGER.exception(
-                        f"{pr_log_prefix} Failed to cancel duplicate check run '{check_run.name}' (id={check_run.id})"
+                        f"{pr_log_prefix} Failed to cancel duplicate check run '{older_run.name}' (id={older_run.id})"
                     )
+
+            if not newest_is_pending:
                 continue
 
-            seen_names.add(check_run.name)
-            if check_run.external_id == STARTUP_RECOVERED_EXTERNAL_ID:
+            if newest.external_id == STARTUP_RECOVERED_EXTERNAL_ID:
                 LOGGER.warning(
-                    f"{pr_log_prefix} Check run '{check_run.name}' (id={check_run.id}) was already recovered once; "
+                    f"{pr_log_prefix} Check run '{check_name}' (id={newest.id}) was already recovered once; "
                     f"marking as {FAILURE_STR} to prevent restart loop"
                 )
                 try:
                     github_api_call_sync(
-                        check_run.edit,
+                        newest.edit,
                         status="completed",
                         conclusion=FAILURE_STR,
                         output={
-                            "title": f"{check_run.name} interrupted by server restart",
+                            "title": f"{newest.name} interrupted by server restart",
                             "summary": "Automatic startup recovery already ran once for this check run.",
                             "text": (
-                                f"The webhook server restarted again while `{check_run.name}` was in progress. "
+                                f"The webhook server restarted again while `{newest.name}` was in progress. "
                                 "Automatic recovery is limited to one retry to prevent crash loops. "
-                                f"Run `/retest {check_run.name}` (or `/check-can-merge` for `can-be-merged`) "
+                                f"Run `/retest {newest.name}` (or `/check-can-merge` for `can-be-merged`) "
                                 "to trigger it manually."
                             ),
                         },
@@ -758,16 +764,15 @@ def collect_repository_interrupted_check_runs(
                     )
                 except Exception:
                     LOGGER.exception(
-                        f"{pr_log_prefix} Failed to fail circuit-broken check run '{check_run.name}' "
-                        f"(id={check_run.id})"
+                        f"{pr_log_prefix} Failed to fail circuit-broken check run '{newest.name}' (id={newest.id})"
                     )
                 continue
 
             LOGGER.warning(
-                f"{pr_log_prefix} Check run '{check_run.name}' (id={check_run.id}) status is {check_run.status}; "
+                f"{pr_log_prefix} Check run '{newest.name}' (id={newest.id}) status is {newest.status}; "
                 "queuing for automatic startup recovery"
             )
-            interrupted_checks.append(InterruptedCheckRun(check_name=check_run.name, check_run_id=check_run.id))
+            interrupted_checks.append(InterruptedCheckRun(check_name=newest.name, check_run_id=newest.id))
 
         if not interrupted_checks:
             return None

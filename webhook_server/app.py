@@ -351,14 +351,14 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
                 mcp_session_manager = None
                 await mcp_exit_stack.aclose()
 
-        interrupted_prs = claim_startup_recovery_manifest()
+        claimed_manifest_path, interrupted_prs = claim_startup_recovery_manifest()
         if interrupted_prs:
             LOGGER.info(
                 f"Claimed startup recovery manifest for {len(interrupted_prs)} pull request(s); "
                 "scheduling background recovery task"
             )
             recovery_task = asyncio.create_task(
-                recover_interrupted_pull_requests(interrupted_prs),
+                recover_interrupted_pull_requests(interrupted_prs, manifest_path=claimed_manifest_path),
                 name="startup-recovery",
             )
             _background_tasks.add(recovery_task)

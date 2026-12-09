@@ -1,8 +1,11 @@
 """Tests for webhook_server.utils.startup_recovery (post-startup recovery of interrupted check runs)."""
 
 import asyncio
+import contextlib
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -158,9 +161,11 @@ class TestRecoverInterruptedPullRequests:
         wh._clone_repository.assert_awaited_once()
         wh.cleanup.assert_awaited_once()
         assert wh.active_check_runs == {}
-        # Post-clone HEAD verification: matching SHA ran against the cloned repo directory
+        # Post-clone PR-ref verification: the fetched refs/remotes/origin/pr/{n} rev-parse matched
         stack["run_command"].assert_awaited_once()
-        assert stack["run_command"].call_args.kwargs["command"] == f"git -C {_CLONE_DIR} rev-parse HEAD"
+        assert stack["run_command"].call_args.kwargs["command"] == (
+            f"git -C {_CLONE_DIR} rev-parse refs/remotes/origin/pr/42"
+        )
         # The one-retry stamp is applied exactly once per check, only in the execution phase (Qodo #1)
         for run in check_run_mocks.values():
             stamps = _stamp_calls(run)
@@ -409,7 +414,7 @@ class TestRecoverInterruptedPullRequests:
         wh.cleanup.assert_awaited_once()
 
     async def test_clone_head_mismatch_cancels_remaining_runs(self, stack: dict[str, Mock]) -> None:
-        """A cloned HEAD that does not match the PR head SHA cancels the remaining runs and skips execution."""
+        """A fetched PR ref that does not match the PR head SHA cancels the remaining runs and skips execution."""
         item = _item([(TOX_STR, 1), (CAN_BE_MERGED_STR, 2)])
         wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
         stack["run_command"].return_value = (True, _MOVED_SHA, "")
@@ -423,7 +428,13 @@ class TestRecoverInterruptedPullRequests:
         stack["runner_cls"].return_value.run_retests.assert_not_awaited()
         stack["pull_request_cls"].return_value.check_if_can_be_merged.assert_not_awaited()
         stack["owners_file_cls"].assert_not_called()
+        assert stack["run_command"].await_count == 1
+        assert stack["run_command"].call_args.kwargs["command"] == (
+            f"git -C {_CLONE_DIR} rev-parse refs/remotes/origin/pr/42"
+        )
         for run in check_run_mocks.values():
+            # A head mismatch never burns the 1-retry stamp
+            assert _stamp_calls(run) == []
             cancelled_kwargs = run.edit.call_args.kwargs
             assert cancelled_kwargs["status"] == "completed"
             assert cancelled_kwargs["conclusion"] == "cancelled"
@@ -446,10 +457,99 @@ class TestRecoverInterruptedPullRequests:
 
         stack["runner_cls"].return_value.run_retests.assert_not_awaited()
         wh.logger.exception.assert_called_once()
+        assert _stamp_calls(check_run_mocks[1]) == []
         failed_kwargs = check_run_mocks[1].edit.call_args.kwargs
         assert failed_kwargs["status"] == "completed"
         assert failed_kwargs["conclusion"] == FAILURE_STR
         wh.cleanup.assert_awaited_once()
+
+    async def test_clone_failure_never_stamps_startup_recovered(self, stack: dict[str, Mock]) -> None:
+        """A failure during _clone_repository never stamps `startup-recovered` (retry budget intact)."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        wh._clone_repository = AsyncMock(side_effect=RuntimeError("clone failed"))
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        stack["run_command"].assert_not_awaited()
+        stack["owners_file_cls"].assert_not_called()
+        stack["runner_cls"].assert_not_called()
+        for run in check_run_mocks.values():
+            assert _stamp_calls(run) == []
+        assert check_run_mocks[1].edit.call_args.kwargs["conclusion"] == FAILURE_STR
+        wh.cleanup.assert_awaited_once()
+
+    async def test_owners_init_failure_never_stamps_startup_recovered(self, stack: dict[str, Mock]) -> None:
+        """A failure during OwnersFileHandler.initialize() never stamps `startup-recovered`."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        stack["owners_file_cls"].return_value.initialize = AsyncMock(side_effect=RuntimeError("owners init failed"))
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        stack["runner_cls"].assert_not_called()
+        stack["pull_request_cls"].assert_not_called()
+        for run in check_run_mocks.values():
+            assert _stamp_calls(run) == []
+        assert check_run_mocks[1].edit.call_args.kwargs["conclusion"] == FAILURE_STR
+        wh.cleanup.assert_awaited_once()
+
+    async def test_stamp_happens_after_clone_pr_ref_and_owners_init(self, stack: dict[str, Mock]) -> None:
+        """The startup-recovery stamp is the first edit and follows clone, rev-parse and owners-init."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        order: list[str] = []
+        wh._clone_repository = AsyncMock(side_effect=lambda **_kwargs: order.append("clone"))
+        stack["run_command"].side_effect = lambda **_kwargs: order.append("rev-parse") or (True, _HEAD_SHA, "")
+        stack["owners_file_cls"].return_value.initialize = AsyncMock(side_effect=lambda: order.append("owners-init"))
+        check_run_mocks[1].edit = Mock(side_effect=lambda *_args, **_kwargs: order.append("edit"))
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])
+
+        # The first edit is the startup-recovery stamp, and it strictly follows the setup steps
+        assert order[:4] == ["clone", "rev-parse", "owners-init", "edit"]
+        assert _stamp_calls(check_run_mocks[1])
+
+    async def test_recovery_unlinks_claimed_manifest_after_completion(
+        self, stack: dict[str, Mock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The claimed manifest stays on disk while recovery runs and is unlinked once it completes."""
+        monkeypatch.delenv(STARTUP_RECOVERY_FILE_ENV, raising=False)
+        item = _item([(TOX_STR, 1)])
+        wh, pull_request, _check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        path = write_startup_recovery_manifest([item])
+        assert path is not None
+        try:
+            claimed_path, interrupted_prs = claim_startup_recovery_manifest()
+            assert interrupted_prs == [item]
+            assert os.path.exists(claimed_path)  # survives on disk during recovery
+
+            with (
+                patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+                patch("asyncio.to_thread", new=_inline_to_thread),
+            ):
+                await recover_interrupted_pull_requests(interrupted_prs, manifest_path=claimed_path)
+
+            assert not os.path.exists(claimed_path)
+            stack["runner_cls"].return_value.run_retests.assert_awaited_once_with(
+                supported_retests=[TOX_STR], pull_request=pull_request
+            )
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(f"{path}.claimed-{os.getpid()}")
+            os.environ.pop(STARTUP_RECOVERY_FILE_ENV, None)
 
     async def test_unhandled_gather_exception_logged_with_exc_info(self, stack: dict[str, Mock]) -> None:
         """An exception escaping _recover_pull_request (here: a crashing cleanup) is logged with traceback info."""
@@ -605,7 +705,8 @@ class TestWriteStartupRecoveryManifest:
 
 
 class TestClaimStartupRecoveryManifest:
-    """claim_startup_recovery_manifest atomically consumes the manifest so exactly one worker runs it."""
+    """claim_startup_recovery_manifest atomically renames the manifest to .claimed-<pid> so one
+    live worker owns it (and its on-disk file) until recovery finishes and unlinks it."""
 
     @pytest.fixture
     def manifest_env(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
@@ -614,27 +715,98 @@ class TestClaimStartupRecoveryManifest:
         yield
         os.environ.pop(STARTUP_RECOVERY_FILE_ENV, None)
 
-    def test_no_env_var_returns_empty_list(self, manifest_env: None) -> None:
-        assert claim_startup_recovery_manifest() == []
+    def test_no_env_var_returns_empty_tuple(self, manifest_env: None) -> None:
+        assert claim_startup_recovery_manifest() == (None, [])
 
-    def test_first_worker_claims_and_unlinks(self, manifest_env: None) -> None:
+    def test_valid_manifest_is_claimed_and_kept_until_recovery(self, manifest_env: None) -> None:
+        """A valid manifest is atomically renamed to .claimed-<pid>; the file stays on disk at
+        claimed_path until recover_interrupted_pull_requests(..., manifest_path=claimed_path) finishes."""
         item = _item([(TOX_STR, 1)])
         path = write_startup_recovery_manifest([item])
         assert path is not None
+        claimed_path = f"{path}.claimed-{os.getpid()}"
 
-        claimed = claim_startup_recovery_manifest()
+        try:
+            claimed, interrupted_prs = claim_startup_recovery_manifest()
 
-        assert claimed == [item]
-        assert not os.path.exists(path)
-        assert not os.path.exists(f"{path}.claimed-{os.getpid()}")
+            assert claimed == claimed_path
+            assert interrupted_prs == [item]
+            assert not os.path.exists(path)
+            assert os.path.exists(claimed_path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(claimed_path)
 
-    def test_second_concurrent_worker_gets_empty_list(self, manifest_env: None) -> None:
-        """After the first claim renamed and consumed the manifest, a second worker gets []."""
+    def test_second_concurrent_worker_gets_nothing(self, manifest_env: None) -> None:
+        """After the first worker claimed (renamed) the manifest, a second worker gets (None, [])
+        and cannot steal the first worker's claimed file."""
         item = _item([(TOX_STR, 1)])
-        write_startup_recovery_manifest([item])
+        path = write_startup_recovery_manifest([item])
+        assert path is not None
+        first_claimed, interrupted_prs = claim_startup_recovery_manifest()
+        assert interrupted_prs == [item]
 
-        assert claim_startup_recovery_manifest() == [item]
-        assert claim_startup_recovery_manifest() == []
+        try:
+            assert claim_startup_recovery_manifest() == (None, [])
+            assert first_claimed == f"{path}.claimed-{os.getpid()}"
+            assert os.path.exists(first_claimed)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(first_claimed)
+
+    def test_stale_claim_from_dead_worker_is_reclaimed(self, manifest_env: None) -> None:
+        """A .claimed-<dead_pid> file left behind by a dead worker is reclaimed via os.replace."""
+        item = _item([(TOX_STR, 1)])
+        path = write_startup_recovery_manifest([item])
+        assert path is not None
+        dead = subprocess.Popen(args=[sys.executable, "-c", "pass"])
+        assert dead.wait() == 0  # reaped: os.kill(dead.pid, 0) raises ProcessLookupError
+        stale_path = f"{path}.claimed-{dead.pid}"
+        os.replace(path, stale_path)  # simulate the worker that claimed and then died
+
+        try:
+            claimed, interrupted_prs = claim_startup_recovery_manifest()
+
+            assert claimed == f"{path}.claimed-{os.getpid()}"
+            assert interrupted_prs == [item]
+            assert not os.path.exists(stale_path)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(f"{path}.claimed-{os.getpid()}")
+
+    def test_live_claim_from_running_worker_is_not_stolen(self, manifest_env: None) -> None:
+        """A .claimed-<live_pid> file owned by a running worker (os.kill succeeds) is never stolen."""
+        item = _item([(TOX_STR, 1)])
+        path = write_startup_recovery_manifest([item])
+        assert path is not None
+        owner = subprocess.Popen(args=[sys.executable, "-c", "import time; time.sleep(60)"])
+        live_path = f"{path}.claimed-{owner.pid}"
+        os.replace(path, live_path)  # simulate the worker that claimed and is still alive
+
+        try:
+            assert claim_startup_recovery_manifest() == (None, [])
+            assert os.path.exists(live_path)
+            assert not os.path.exists(f"{path}.claimed-{os.getpid()}")
+        finally:
+            owner.kill()
+            owner.wait()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(live_path)
+
+    def test_claim_by_unsignallable_pid_is_not_stolen(self, manifest_env: None) -> None:
+        """A .claimed-1 file (os.kill(1, 0) raises PermissionError for unprivileged workers) is not stolen."""
+        item = _item([(TOX_STR, 1)])
+        path = write_startup_recovery_manifest([item])
+        assert path is not None
+        live_path = f"{path}.claimed-1"
+        os.replace(path, live_path)  # a privileged worker (pid 1) owns the claim
+
+        try:
+            with patch("webhook_server.utils.startup_recovery.os.kill", side_effect=PermissionError):
+                assert claim_startup_recovery_manifest() == (None, [])
+            assert os.path.exists(live_path)
+        finally:
+            os.unlink(live_path)
 
     @pytest.mark.parametrize(
         ("raw_content", "expect_exception_log"),
@@ -651,7 +823,7 @@ class TestClaimStartupRecoveryManifest:
         monkeypatch.setenv(STARTUP_RECOVERY_FILE_ENV, str(path))
 
         with patch("webhook_server.utils.startup_recovery.get_logger_with_params") as mock_logger_factory:
-            assert claim_startup_recovery_manifest() == []
+            assert claim_startup_recovery_manifest() == (None, [])
 
         logger = mock_logger_factory.return_value
         assert logger.exception.called is expect_exception_log
@@ -662,4 +834,4 @@ class TestClaimStartupRecoveryManifest:
         path = tmp_path / "missing.json"
         monkeypatch.setenv(STARTUP_RECOVERY_FILE_ENV, str(path))
 
-        assert claim_startup_recovery_manifest() == []
+        assert claim_startup_recovery_manifest() == (None, [])

@@ -574,7 +574,8 @@ class TestWebhookApp:
         item = InterruptedPullRequest(
             repository="org/repo", pr_number=7, head_sha="abc123", checks=[InterruptedCheckRun("tox", 5)]
         )
-        mock_claim.return_value = [item]
+        claimed_path = "/tmp/webhook-startup-recovery.json.claimed-123"  # pragma: allowlist secret
+        mock_claim.return_value = (claimed_path, [item])
         mock_config.return_value.root_data = {"verify-github-ips": False, "verify-cloudflare-ips": False}
         background_tasks: set[asyncio.Task[None]] = set()
 
@@ -587,10 +588,10 @@ class TestWebhookApp:
                 assert len(background_tasks) == 1
                 assert next(iter(background_tasks)).get_name() == "startup-recovery"
 
-            mock_recover.assert_awaited_once_with([item])
+            mock_recover.assert_awaited_once_with([item], manifest_path=claimed_path)
 
     @patch("webhook_server.app.Config")
-    @patch("webhook_server.app.claim_startup_recovery_manifest", return_value=[])
+    @patch("webhook_server.app.claim_startup_recovery_manifest", return_value=(None, []))
     @patch("webhook_server.app.recover_interrupted_pull_requests", new_callable=AsyncMock)
     async def test_lifespan_empty_manifest_noops(
         self, mock_recover: AsyncMock, mock_claim: Mock, mock_config: Mock

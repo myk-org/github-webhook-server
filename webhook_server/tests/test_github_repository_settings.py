@@ -1058,7 +1058,6 @@ class TestCollectInterruptedCheckRuns:
         repository_app_api: Any = _SCAN_DEFAULT,
         head_sha: str = "abc123",
         pulls: list[Mock] | None = None,
-        queued_runs: list[Mock] | None = None,
         check_runs_error: Exception | None = None,
         app_repo_error: Exception | None = None,
         github_repo_error: Exception | None = None,
@@ -1067,22 +1066,14 @@ class TestCollectInterruptedCheckRuns:
         """Wire one repository scan with mocked PRs whose head commit carries `check_runs`.
 
         ``None`` for `github_api` / `repository_app_api` emulates the failing/missing client;
-        leaving them at :data:`_SCAN_DEFAULT` wires a working Mock.
-        `queued_runs` splits the IN_PROGRESS and QUEUED query results; by default both queries
-        return `check_runs`. `scan_mocks` receives the app-repo mock for call-count assertions.
+        leaving them at :data:`_SCAN_DEFAULT` wires a working Mock. The single query returns
+        `check_runs`. `scan_mocks` receives the app-repo mock for call-count assertions.
         """
         app_api = repository_app_api if repository_app_api is not _SCAN_DEFAULT else Mock()
         github_client = github_api if github_api is not _SCAN_DEFAULT else Mock()
         app_repo = Mock()
         commit = Mock()
-        if queued_runs is None:
-            commit.get_check_runs = Mock(return_value=check_runs, side_effect=check_runs_error)
-        else:
-
-            def _dispatch_by_status(*_args: Any, status: str = "", **_kwargs: Any) -> list[Mock]:
-                return queued_runs if status == QUEUED_STR else check_runs
-
-            commit.get_check_runs = Mock(side_effect=_dispatch_by_status)
+        commit.get_check_runs = Mock(return_value=check_runs, side_effect=check_runs_error)
 
         if app_api is not None:
             app_api.get_repo = Mock(side_effect=app_repo_error, return_value=app_repo)
@@ -1137,8 +1128,8 @@ class TestCollectInterruptedCheckRuns:
             pytest.param(
                 [_make_check_run("tox", 5), _make_check_run("build-container", 6)],
                 [
-                    InterruptedCheckRun(check_name="build-container", check_run_id=6),
                     InterruptedCheckRun(check_name="tox", check_run_id=5),
+                    InterruptedCheckRun(check_name="build-container", check_run_id=6),
                 ],
                 id="all-server-owned",
             ),
@@ -1191,40 +1182,68 @@ class TestCollectInterruptedCheckRuns:
                 checks=[InterruptedCheckRun(check_name="tox", check_run_id=5)],
             )
         ]
-        # The shared head SHA is fetched and queried exactly once: no duplicate scan of the same commit
-        assert scan_mocks["app_repo"].get_commit.call_count == 1
-        assert scan_mocks["app_repo"].get_commit.return_value.get_check_runs.call_count == 2
+        # The shared head SHA is fetched and queried exactly once via the single filter="all" call:
+        # no duplicate scan of the same commit
+        get_check_runs = scan_mocks["app_repo"].get_commit.return_value.get_check_runs
+        assert get_check_runs.call_count == 1
+        assert get_check_runs.call_args.kwargs["filter"] == "all"
         check_run.edit.assert_not_called()
 
     def test_collect_repository_interrupted_check_runs_queries_in_progress_and_queued(self) -> None:
-        """IN_PROGRESS and QUEUED are each queried with filter=all, deduped by id; queued runs recovered."""
+        """One filter="all" query yields both queued and in_progress runs; duplicate ids are deduped."""
         kept_in_progress = _make_check_run("tox", 10)
         kept_queued = _make_check_run("build-container", 7, status=QUEUED_STR)
         older_queued_dup = _make_check_run("tox", 2, status=QUEUED_STR)
         verified_queued = _make_check_run(VERIFIED_LABEL_STR, 9, status=QUEUED_STR)
-        in_progress_runs = [kept_in_progress, kept_queued]
-        queued_runs = [older_queued_dup, kept_queued, verified_queued]
+        duplicate_id = _make_check_run("build-container", 7, status=QUEUED_STR)
         scan_mocks: dict[str, Mock] = {}
 
-        result = self._scan(in_progress_runs, queued_runs=queued_runs, scan_mocks=scan_mocks)
+        result = self._scan(
+            [kept_in_progress, kept_queued, older_queued_dup, verified_queued, duplicate_id],
+            scan_mocks=scan_mocks,
+        )
 
         get_check_runs = scan_mocks["app_repo"].get_commit.return_value.get_check_runs
-        assert {call.kwargs["status"] for call in get_check_runs.call_args_list} == {IN_PROGRESS_STR, QUEUED_STR}
-        assert {call.kwargs["filter"] for call in get_check_runs.call_args_list} == {"all"}
+        assert get_check_runs.call_count == 1
+        assert get_check_runs.call_args.kwargs["filter"] == "all"
 
         assert result[0] is True
         assert result[3][0].checks == [
             InterruptedCheckRun(check_name="tox", check_run_id=10),
             InterruptedCheckRun(check_name="build-container", check_run_id=7),
         ]
-        # The app-owned queued run occurring in both queries is recovered only once (dedup by cr.id)
+        # The run with an id already seen is deduped; the older pending duplicate of a pending
+        # newest run is cancelled in place
+        duplicate_id.edit.assert_not_called()
         cancelled_kwargs = older_queued_dup.edit.call_args.kwargs
         assert cancelled_kwargs["status"] == "completed"
         assert cancelled_kwargs["conclusion"] == "cancelled"
         assert cancelled_kwargs["output"]["title"] == "tox superseded"
+        assert cancelled_kwargs["output"]["summary"] == "Superseded by a newer check run during startup recovery."
         verified_queued.edit.assert_not_called()
         kept_in_progress.edit.assert_not_called()
         kept_queued.edit.assert_not_called()
+
+    def test_collect_repository_interrupted_check_runs_completed_newest_cancels_older_pending(self) -> None:
+        """A newest completed run cancels older in_progress/queued duplicates without queueing recovery."""
+        older_in_progress = _make_check_run("tox", 1, status=IN_PROGRESS_STR)
+        older_queued = _make_check_run("tox", 2, status=QUEUED_STR)
+        newest_completed = _make_check_run("tox", 3, status="completed")
+
+        result = self._scan([older_in_progress, older_queued, newest_completed])
+
+        assert result[0] is True
+        # Newest run already completed: the check is NOT enqueued for startup recovery
+        assert result[3] == []
+        newest_completed.edit.assert_not_called()
+        for older in (older_in_progress, older_queued):
+            cancelled_kwargs = older.edit.call_args.kwargs
+            assert cancelled_kwargs["status"] == "completed"
+            assert cancelled_kwargs["conclusion"] == "cancelled"
+            assert cancelled_kwargs["output"]["title"] == "tox superseded"
+            assert cancelled_kwargs["output"]["summary"] == (
+                "Superseded by a newer completed check run during startup recovery."
+            )
 
     def test_collect_repository_interrupted_check_runs_circuit_breaker(self) -> None:
         """An already-recovered run is failed in place instead of being queued for re-execution."""

@@ -76,17 +76,58 @@ def write_startup_recovery_manifest(interrupted_prs: list[InterruptedPullRequest
     return path
 
 
-def claim_startup_recovery_manifest() -> list[InterruptedPullRequest]:
-    """Atomically claim and consume the startup recovery manifest so exactly one worker executes it."""
+def _is_pid_dead(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _reclaim_stale_manifest(path: str, claimed_path: str) -> bool:
+    parent_dir = os.path.dirname(path) or "."
+    prefix = f"{os.path.basename(path)}.claimed-"
+    try:
+        entries = os.listdir(parent_dir)
+    except OSError:
+        return False
+
+    for entry in entries:
+        if not entry.startswith(prefix):
+            continue
+        pid_str = entry.removeprefix(prefix)
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            continue
+        if not _is_pid_dead(pid):
+            continue
+        stale_path = os.path.join(parent_dir, entry)
+        try:
+            os.replace(stale_path, claimed_path)
+        except FileNotFoundError:
+            continue
+        return True
+
+    return False
+
+
+def claim_startup_recovery_manifest() -> tuple[str | None, list[InterruptedPullRequest]]:
+    """Atomically claim the startup recovery manifest so one live worker owns it until recovery finishes."""
     path = os.environ.get(STARTUP_RECOVERY_FILE_ENV)
     if not path:
-        return []
+        return None, []
 
     claimed_path = f"{path}.claimed-{os.getpid()}"
     try:
         os.replace(path, claimed_path)
     except FileNotFoundError:
-        return []
+        if not _reclaim_stale_manifest(path=path, claimed_path=claimed_path):
+            return None, []
 
     try:
         with open(claimed_path, encoding="utf-8") as fh:
@@ -95,7 +136,9 @@ def claim_startup_recovery_manifest() -> list[InterruptedPullRequest]:
             get_logger_with_params().error(
                 f"Startup recovery manifest {claimed_path} has unexpected root type {type(raw_items).__name__}"
             )
-            return []
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(claimed_path)
+            return None, []
         interrupted_prs: list[InterruptedPullRequest] = []
         for entry in raw_items:
             checks = [
@@ -113,13 +156,18 @@ def claim_startup_recovery_manifest() -> list[InterruptedPullRequest]:
                     checks=checks,
                 )
             )
-        return interrupted_prs
     except Exception:
         get_logger_with_params().exception(f"Failed to read startup recovery manifest {claimed_path}")
-        return []
-    finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(claimed_path)
+        return None, []
+
+    if not interrupted_prs:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(claimed_path)
+        return None, []
+
+    return claimed_path, interrupted_prs
 
 
 async def _conclude_single_check_run(
@@ -400,50 +448,6 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
             if not runnable and not run_can_be_merged:
                 return
 
-            # Stamp check runs only after PR verification and right before execution so a
-            # pre-execution crash never burns the 1-retry startup recovery budget.
-            to_stamp = list(runnable)
-            if run_can_be_merged:
-                to_stamp.append(CAN_BE_MERGED_STR)
-
-            stamped_runnable: list[str] = []
-            stamped_can_be_merged = False
-            for check_name in to_stamp:
-                check_run_obj = github_webhook.active_check_runs.get((item.head_sha, check_name))
-                if check_run_obj is None:
-                    continue
-                try:
-                    await github_api_call(
-                        check_run_obj.edit,
-                        status=IN_PROGRESS_STR,
-                        external_id=STARTUP_RECOVERED_EXTERNAL_ID,
-                        output={
-                            "title": f"{check_name} restarting after server restart",
-                            "summary": (
-                                f"Webhook server restarted while `{check_name}` was in progress; "
-                                "re-executing automatically."
-                            ),
-                        },
-                        logger=github_webhook.logger,
-                        log_prefix=github_webhook.log_prefix,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    github_webhook.logger.exception(
-                        f"{github_webhook.log_prefix} Failed to stamp check run '{check_name}' for startup recovery"
-                    )
-                    continue
-                if check_name == CAN_BE_MERGED_STR:
-                    stamped_can_be_merged = True
-                else:
-                    stamped_runnable.append(check_name)
-
-            runnable = stamped_runnable
-            run_can_be_merged = stamped_can_be_merged
-            if not runnable and not run_can_be_merged:
-                return
-
             api_users = await github_webhook.get_api_users()
             github_webhook.api_users = {user.lower() for user in api_users if user}
             github_webhook.auto_verified_and_merged_users.extend(user for user in api_users if user is not None)
@@ -489,18 +493,19 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
             github_webhook.pr_head_sha = live_head_sha
 
             await github_webhook._clone_repository(pull_request=pull_request)
+            pr_ref = f"refs/remotes/origin/pr/{item.pr_number}"
             rc, out, err = await run_command(
-                command=f"git -C {shlex.quote(github_webhook.clone_repo_dir)} rev-parse HEAD",
+                command=f"git -C {shlex.quote(github_webhook.clone_repo_dir)} rev-parse {pr_ref}",
                 log_prefix=github_webhook.log_prefix,
             )
             if not rc:
                 raise RuntimeError(
-                    f"Failed to verify cloned HEAD commit in {github_webhook.clone_repo_dir}: {err.strip()}"
+                    f"Failed to verify fetched PR ref {pr_ref} in {github_webhook.clone_repo_dir}: {err.strip()}"
                 )
-            checked_out_sha = out.strip()
-            if checked_out_sha != item.head_sha:
+            fetched_pr_sha = out.strip()
+            if fetched_pr_sha != item.head_sha:
                 github_webhook.logger.warning(
-                    f"{github_webhook.log_prefix} Cloned HEAD {checked_out_sha[:7]} does not match "
+                    f"{github_webhook.log_prefix} Fetched PR ref {pr_ref} ({fetched_pr_sha[:7]}) does not match "
                     f"expected head SHA {item.head_sha[:7]}; cancelling stale startup recovery"
                 )
                 await _conclude_remaining_check_runs(
@@ -513,6 +518,50 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
                 return
 
             owners_file_handler = await OwnersFileHandler(github_webhook=github_webhook).initialize()
+
+            # Stamp check runs only after full setup/cloning and right before execution so a
+            # setup failure or pre-execution crash never burns the 1-retry startup recovery budget.
+            to_stamp = list(runnable)
+            if run_can_be_merged:
+                to_stamp.append(CAN_BE_MERGED_STR)
+
+            stamped_runnable: list[str] = []
+            stamped_can_be_merged = False
+            for check_name in to_stamp:
+                check_run_obj = github_webhook.active_check_runs.get((item.head_sha, check_name))
+                if check_run_obj is None:
+                    continue
+                try:
+                    await github_api_call(
+                        check_run_obj.edit,
+                        status=IN_PROGRESS_STR,
+                        external_id=STARTUP_RECOVERED_EXTERNAL_ID,
+                        output={
+                            "title": f"{check_name} restarting after server restart",
+                            "summary": (
+                                f"Webhook server restarted while `{check_name}` was in progress; "
+                                "re-executing automatically."
+                            ),
+                        },
+                        logger=github_webhook.logger,
+                        log_prefix=github_webhook.log_prefix,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    github_webhook.logger.exception(
+                        f"{github_webhook.log_prefix} Failed to stamp check run '{check_name}' for startup recovery"
+                    )
+                    continue
+                if check_name == CAN_BE_MERGED_STR:
+                    stamped_can_be_merged = True
+                else:
+                    stamped_runnable.append(check_name)
+
+            runnable = stamped_runnable
+            run_can_be_merged = stamped_can_be_merged
+            if not runnable and not run_can_be_merged:
+                return
 
             if runnable:
                 runner_handler = RunnerHandler(
@@ -553,24 +602,32 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
 async def recover_interrupted_pull_requests(
     interrupted_prs: list[InterruptedPullRequest],
     max_concurrency: int = 3,
+    manifest_path: str | None = None,
 ) -> None:
     """Re-execute check runs interrupted by a server restart with bounded concurrency."""
-    if not interrupted_prs:
-        return
+    try:
+        if not interrupted_prs:
+            return
 
-    logger = get_logger_with_params()
-    logger.info(f"Starting recovery for {len(interrupted_prs)} pull request(s) with max_concurrency={max_concurrency}")
-    semaphore = asyncio.Semaphore(max_concurrency)
-    results = await asyncio.gather(
-        *(_recover_pull_request(item=item, semaphore=semaphore) for item in interrupted_prs),
-        return_exceptions=True,
-    )
-    for item, result in zip(interrupted_prs, results, strict=True):
-        if isinstance(result, asyncio.CancelledError):
-            raise result
-        if isinstance(result, BaseException):
-            logger.error(
-                f"Unhandled exception recovering {item.repository} PR #{item.pr_number}: {result}",
-                exc_info=(type(result), result, result.__traceback__),
-            )
-    logger.info(f"Completed startup recovery for {len(interrupted_prs)} pull request(s)")
+        logger = get_logger_with_params()
+        logger.info(
+            f"Starting recovery for {len(interrupted_prs)} pull request(s) with max_concurrency={max_concurrency}"
+        )
+        semaphore = asyncio.Semaphore(max_concurrency)
+        results = await asyncio.gather(
+            *(_recover_pull_request(item=item, semaphore=semaphore) for item in interrupted_prs),
+            return_exceptions=True,
+        )
+        for item, result in zip(interrupted_prs, results, strict=True):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                logger.error(
+                    f"Unhandled exception recovering {item.repository} PR #{item.pr_number}: {result}",
+                    exc_info=(type(result), result, result.__traceback__),
+                )
+        logger.info(f"Completed startup recovery for {len(interrupted_prs)} pull request(s)")
+    finally:
+        if manifest_path:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(manifest_path)
