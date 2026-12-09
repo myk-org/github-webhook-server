@@ -12,7 +12,7 @@ import threading
 import time
 import traceback
 from asyncio import Task
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import github
 import httpx
@@ -66,6 +66,9 @@ from webhook_server.utils.helpers import (
 )
 from webhook_server.utils.staleness import MergeCheckDebouncer, is_stale_for_pr
 from webhook_server.utils.webhook_skip import payload_skip_reason
+
+if TYPE_CHECKING:
+    from github.CheckRun import CheckRun
 
 _SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 _WELCOME_EXTRA_INFO_MAX_BYTES: int = 10240
@@ -134,6 +137,9 @@ class GithubWebhook:
         self.repository_name: str = hook_data["repository"]["name"]
         self.repository_full_name: str = hook_data["repository"]["full_name"]
         self._bg_tasks: set[Task[Any]] = set()
+        self.active_check_runs: dict[tuple[str, str], CheckRun] = {}
+        self.clone_repo_dir: str = ""
+        self._repo_cloned: bool = False
         self.parent_committer: str = ""
         self.last_committer: str = "unknown"
         self.last_committer_id: int = 0
@@ -250,8 +256,8 @@ class GithubWebhook:
         # Create unique temp directory to avoid collisions and security issues
         # Format: /tmp/tmp{random}/github-webhook-{repo_name}
         # This prevents predictable paths and ensures isolation between concurrent webhook handlers
-        self.clone_repo_dir: str = tempfile.mkdtemp(prefix=f"github-webhook-{self.repository_name}-")
-        self._repo_cloned: bool = False  # Track if repository has been cloned
+        self.clone_repo_dir = tempfile.mkdtemp(prefix=f"github-webhook-{self.repository_name}-")
+        self._repo_cloned = False  # Track if repository has been cloned
         # Note: auto-verified users from API users are initialized in process()
         # because the method is async and requires asyncio.to_thread() for blocking calls
 

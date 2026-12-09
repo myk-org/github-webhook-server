@@ -23,7 +23,7 @@ Every check follows the same lifecycle, implemented in `webhook_server/libs/hand
 4. The command runs, stdout/stderr are stripped of ANSI codes and redacted, then posted to the check run output.
 5. `set_check_success` or `set_check_failure`.
 
-All check runs are written to `last_commit.sha`.
+All check runs are written to `last_commit.sha`. Each status transition (`queued` → `in_progress` → `completed`) updates the same check run in place via `CheckRun.edit()` (`PATCH /check-runs/{id}`), tracked in an `active_check_runs` map keyed by `(head_sha, check name)` — no duplicate check runs are created per status change.
 
 GitHub caps both `output.summary` and `output.text` at 65,535 **UTF-8 bytes** (not characters) and silently discards whatever exceeds it. All three fields are therefore built byte-first:
 
@@ -183,7 +183,7 @@ Custom commands run through `/bin/sh -c` with the worktree as the working direct
 
 `/retest <check>` re-runs a single check, and `/retest all` re-runs everything available. The allowed names come from `GithubWebhook._current_pull_request_supported_retest`: `tox` (if configured), `build-container` (if configured), `python-module-install` (if configured), `pre-commit` (if configured), `conventional-title` (if configured), every custom check name — mandatory or not — and both security checks when they are enabled. `can-be-merged` and `verified` are not retestable. An unknown name is logged and skipped. The welcome comment lists the supported retests for the repository.
 
-On startup, `set_all_in_progress_check_runs_to_queued()` walks open pull requests and resets any check run in `BUILTIN_CHECK_NAMES` that is stuck in `in_progress` back to `queued`, so a server restart during a run does not leave a gate hanging. Custom checks and `verified` are not covered by that sweep.
+On startup, the server scans open pull requests for check runs owned by its own GitHub App (`github-app-id`) that are stuck in `in_progress` (`verified` is excluded). Each interrupted check run is updated in place via `CheckRun.edit()`, which keeps it `in_progress` and only stamps `external_id` set to `startup-recovered` plus a restarting note in its output — and is then automatically re-executed after the server is up, with bounded concurrency. Older duplicates of the same check name are cancelled. Before re-executing, the recovery verifies the PR is still open and its head SHA is unchanged; stale or no-longer-configured checks are concluded as `cancelled`. If a restart happens *again* while a recovered check run is running (detected via its `external_id` of `startup-recovered`), startup concludes it in place as `failure` advising `/retest <name>` (or `/check-can-merge`), a one-retry circuit breaker that prevents restart crash loops.
 
 ### Related repository keys
 

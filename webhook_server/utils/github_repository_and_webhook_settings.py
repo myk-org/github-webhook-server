@@ -5,7 +5,8 @@ import github
 
 from webhook_server.libs.config import Config
 from webhook_server.utils.github_repository_settings import (
-    set_all_in_progress_check_runs_to_queued,
+    InterruptedPullRequest,
+    collect_interrupted_check_runs,
     set_repositories_settings,
 )
 from webhook_server.utils.helpers import get_api_with_highest_rate_limit, get_logger_with_params
@@ -22,7 +23,7 @@ def get_repository_api(repository: str) -> tuple[str, github.Github | None, str]
     return repository, github_api, api_user
 
 
-async def repository_and_webhook_settings(webhook_secret: str | None = None) -> None:
+async def repository_and_webhook_settings(webhook_secret: str | None = None) -> list[InterruptedPullRequest]:
     config = Config(logger=LOGGER)
     apis_dict: dict[str, dict[str, Any]] = {}
 
@@ -43,5 +44,6 @@ async def repository_and_webhook_settings(webhook_secret: str | None = None) -> 
     LOGGER.debug(f"Repositories APIs: {apis_dict}")
 
     await set_repositories_settings(config=config, apis_dict=apis_dict)
-    set_all_in_progress_check_runs_to_queued(repo_config=config, apis_dict=apis_dict)
+    interrupted_prs = collect_interrupted_check_runs(repo_config=config, apis_dict=apis_dict)
     create_webhook(config=config, apis_dict=apis_dict, secret=webhook_secret)
+    return interrupted_prs

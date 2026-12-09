@@ -727,20 +727,26 @@ class CheckRunHandler:
         output: CheckRunOutput | None = None,
         external_id: str | None = None,
     ) -> bool:
-        kwargs: dict[str, Any] = {"name": check_run, "head_sha": self.github_webhook.last_commit.sha}
+        head_sha = self.github_webhook.last_commit.sha
+        run_key = (head_sha, check_run)
+        raw_active = getattr(self.github_webhook, "active_check_runs", None)
+        active_check_runs: dict[tuple[str, str], CheckRun] | None = raw_active if isinstance(raw_active, dict) else None
+        existing = active_check_runs.get(run_key) if active_check_runs is not None else None
+
+        edit_kwargs: dict[str, Any] = {}
 
         if status:
-            kwargs["status"] = status
+            edit_kwargs["status"] = status
 
         if conclusion:
-            kwargs["conclusion"] = conclusion
-            kwargs["status"] = "completed"  # Explicitly set status when conclusion is provided
+            edit_kwargs["conclusion"] = conclusion
+            edit_kwargs["status"] = "completed"  # Explicitly set status when conclusion is provided
 
         if output:
-            kwargs["output"] = output
+            edit_kwargs["output"] = output
 
         if external_id is not None:
-            kwargs["external_id"] = external_id
+            edit_kwargs["external_id"] = external_id
 
         msg: str = f"{self.log_prefix} check run {check_run} status: {status or conclusion}"
 
@@ -748,12 +754,31 @@ class CheckRunHandler:
             self.logger.debug(
                 f"{self.log_prefix} Setting check run for {check_run}, status={status}, conclusion={conclusion}"
             )
-            await github_api_call(
-                self.github_webhook.repository_by_github_app.create_check_run,
-                **kwargs,
-                logger=self.logger,
-                log_prefix=self.log_prefix,
-            )
+            if existing is not None:
+                await github_api_call(
+                    existing.edit,
+                    **edit_kwargs,
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+                if conclusion and active_check_runs is not None:
+                    active_check_runs.pop(run_key, None)
+            else:
+                created = await github_api_call(
+                    self.github_webhook.repository_by_github_app.create_check_run,
+                    name=check_run,
+                    head_sha=head_sha,
+                    **edit_kwargs,
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+                if (
+                    not conclusion
+                    and created is not None
+                    and callable(getattr(created, "edit", None))
+                    and active_check_runs is not None
+                ):
+                    active_check_runs[run_key] = created
             if conclusion in (SUCCESS_STR, IN_PROGRESS_STR):
                 self.logger.info(msg)
             return True
@@ -762,24 +787,39 @@ class CheckRunHandler:
             raise  # Always re-raise CancelledError
         except Exception:
             self.logger.exception(f"{self.log_prefix} Failed to set check run status for {check_run}")
-            kwargs["conclusion"] = FAILURE_STR
-            kwargs["status"] = "completed"
+            fallback_kwargs: dict[str, Any] = {
+                **edit_kwargs,
+                "conclusion": FAILURE_STR,
+                "status": "completed",
+            }
             # GitHub rejects a payload it does not like (most often oversized output). Retrying it
             # verbatim fails the same way and leaves the check stuck in progress with nothing
             # reported, so drop the detail and at least report the failure.
-            rejected_output = kwargs.pop("output", None)
+            rejected_output = fallback_kwargs.pop("output", None)
             if isinstance(rejected_output, dict):
                 # The summary is byte-limited by GitHub too, and it can be built from an arbitrary
                 # exception string, so cap it rather than resending whatever was rejected.
                 summary, _ = _tail_bytes(str(rejected_output.get("summary") or ""), SUMMARY_MAX_BYTES)
-                kwargs["output"] = {"title": rejected_output.get("title", check_run), "summary": summary}
+                fallback_kwargs["output"] = {"title": rejected_output.get("title", check_run), "summary": summary}
             try:
-                await github_api_call(
-                    self.github_webhook.repository_by_github_app.create_check_run,
-                    **kwargs,
-                    logger=self.logger,
-                    log_prefix=self.log_prefix,
-                )
+                if existing is not None:
+                    await github_api_call(
+                        existing.edit,
+                        **fallback_kwargs,
+                        logger=self.logger,
+                        log_prefix=self.log_prefix,
+                    )
+                    if active_check_runs is not None:
+                        active_check_runs.pop(run_key, None)
+                else:
+                    await github_api_call(
+                        self.github_webhook.repository_by_github_app.create_check_run,
+                        name=check_run,
+                        head_sha=head_sha,
+                        **fallback_kwargs,
+                        logger=self.logger,
+                        log_prefix=self.log_prefix,
+                    )
             except asyncio.CancelledError:
                 raise  # Always re-raise CancelledError
             except Exception as retry_error:

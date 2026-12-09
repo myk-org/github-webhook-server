@@ -9,6 +9,7 @@ import uvicorn
 
 from webhook_server.libs.config import Config
 from webhook_server.utils.github_repository_and_webhook_settings import repository_and_webhook_settings
+from webhook_server.utils.startup_recovery import start_startup_recovery
 from webhook_server.web.tool_server import TOOL_SERVER_PORT, start_tool_server
 
 _config = Config()
@@ -49,7 +50,7 @@ if __name__ == "__main__":
     # Run Podman cleanup before starting the application
     run_podman_cleanup()
 
-    result = asyncio.run(repository_and_webhook_settings(webhook_secret=_webhook_secret))
+    interrupted_prs = asyncio.run(repository_and_webhook_settings(webhook_secret=_webhook_secret))
 
     # Logging Configuration:
     # - Uvicorn uses default logging which automatically respects FORCE_COLOR environment variable
@@ -68,5 +69,7 @@ if __name__ == "__main__":
     # Start tool server on separate event loop (avoids contention with CI checks)
     start_tool_server()
     print(f"\u2705 Tool server starting on 127.0.0.1:{TOOL_SERVER_PORT}")
+
+    start_startup_recovery(interrupted_prs)
 
     uvicorn.run("webhook_server.app:FASTAPI_APP", **uvicorn_kwargs)

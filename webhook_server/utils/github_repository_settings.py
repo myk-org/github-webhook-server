@@ -4,6 +4,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 import github
@@ -11,7 +12,6 @@ import yaml
 from github import Auth, Github, GithubIntegration
 from github.Auth import AppAuth
 from github.Branch import Branch
-from github.Commit import Commit
 from github.GithubException import GithubException, UnknownObjectException
 from github.Label import Label
 from github.PullRequest import PullRequest
@@ -21,18 +21,19 @@ from requests.exceptions import RequestException
 from webhook_server.libs.config import Config
 from webhook_server.utils.constants import (
     BUILD_CONTAINER_STR,
-    BUILTIN_CHECK_NAMES,
     CAN_BE_MERGED_STR,
     CONTAINER_COMMAND_TIMEOUT_SECONDS,
     CONVENTIONAL_TITLE_STR,
     DEFAULT_SUSPICIOUS_PATHS,
+    FAILURE_STR,
     IN_PROGRESS_STR,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
-    QUEUED_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
     SECURITY_SUSPICIOUS_PATHS_STR,
+    STARTUP_RECOVERED_EXTERNAL_ID,
     STATIC_LABELS_DICT,
+    VERIFIED_LABEL_STR,
 )
 from webhook_server.utils.github_retry import TRANSIENT_API_ERRORS, github_api_call_sync
 from webhook_server.utils.helpers import (
@@ -557,80 +558,270 @@ def set_repository(
     return True, f"[API user {api_user}] - {full_repository_name}: Setting repository settings is done", LOGGER.info
 
 
-def set_all_in_progress_check_runs_to_queued(repo_config: Config, apis_dict: dict[str, dict[str, Any]]) -> None:
-    futures: list[Future[Any]] = []
+@dataclass(frozen=True, slots=True)
+class InterruptedCheckRun:
+    """A single check run left in_progress when the server restarted."""
+
+    check_name: str
+    check_run_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class InterruptedPullRequest:
+    """Pull request whose interrupted check runs must be re-executed after startup."""
+
+    repository: str
+    pr_number: int
+    head_sha: str
+    checks: list[InterruptedCheckRun]
+
+
+def collect_interrupted_check_runs(
+    repo_config: Config,
+    apis_dict: dict[str, dict[str, Any]],
+) -> list[InterruptedPullRequest]:
+    """Scan all configured repositories for in_progress check runs from this app and queue them for recovery."""
+    futures: list[Future[tuple[bool, str, Callable[..., Any], list[InterruptedPullRequest]]]] = []
 
     with ThreadPoolExecutor() as executor:
         for repo, data in repo_config.root_data["repositories"].items():
-            repo_config = Config(repository=repo, logger=LOGGER)
+            per_repo_config = Config(repository=repo, logger=LOGGER)
             futures.append(
                 executor.submit(
-                    set_repository_check_runs_to_queued,
-                    **{
-                        "config_": repo_config,
-                        "data": data,
-                        "github_api": apis_dict[repo]["api"],
-                        "check_runs": BUILTIN_CHECK_NAMES,
-                        "api_user": apis_dict[repo]["user"],
-                    },
+                    collect_repository_interrupted_check_runs,
+                    config_=per_repo_config,
+                    data=data,
+                    github_api=apis_dict[repo]["api"],
+                    api_user=apis_dict[repo]["user"],
                 )
             )
 
-    get_future_results(futures=futures)
+    interrupted_prs: list[InterruptedPullRequest] = []
+    for future in as_completed(futures):
+        try:
+            _, message, logger_func, repo_interrupted = future.result()
+            logger_func(message)
+            interrupted_prs.extend(repo_interrupted)
+        except Exception as ex:
+            LOGGER.exception(f"Startup check-run recovery scan crashed ({type(ex).__name__}: {ex})")
+
+    return interrupted_prs
 
 
-def set_repository_check_runs_to_queued(
+def collect_repository_interrupted_check_runs(
     config_: Config,
     data: dict[str, Any],
-    github_api: Github,
-    check_runs: frozenset[str],
+    github_api: Github | None,
     api_user: str,
-) -> tuple[bool, str, Callable[..., Any]]:
-    def _set_checkrun_queued(_api: Repository, _pull_request: PullRequest) -> None:
-        # Avoid materializing all commits - use single-pass iteration to find last commit
-        # This is O(1) memory instead of O(N) for large PRs
-        last_commit: Commit | None = None
-        for commit in _pull_request.get_commits():
-            last_commit = commit  # Assign on each iteration to get final value
-        if last_commit is None:
-            LOGGER.error(f"[API user {api_user}] - {repository}: [PR:{_pull_request.number}] No commits found")
-            return
-        # Use REST API method directly (this is REST-only code)
-        for check_run in last_commit.get_check_runs():
-            if check_run.name in check_runs and check_run.status == IN_PROGRESS_STR:
-                LOGGER.warning(
-                    f"[API user {api_user}] - {repository}: [PR:{_pull_request.number}] "
-                    f"{check_run.name} status is {IN_PROGRESS_STR}, "
-                    f"Setting check run {check_run.name} to {QUEUED_STR}"
-                )
-                _api.create_check_run(name=check_run.name, head_sha=last_commit.sha, status=QUEUED_STR)
-
+) -> tuple[bool, str, Callable[..., Any], list[InterruptedPullRequest]]:
+    """Inspect open PRs in one repository, update interrupted check runs in place, and return PRs to recover."""
     repository: str = data["name"]
-    repository_app_api = get_repository_github_app_api(config_=config_, repository_name=repository)
+    log_prefix = f"[API user {api_user}] - {repository}:"
+
+    raw_app_id = config_.get_value("github-app-id")
+    if raw_app_id is None or isinstance(raw_app_id, bool):
+        return (
+            False,
+            f"{log_prefix} github-app-id not configured or invalid, skipping startup check-run recovery",
+            LOGGER.error,
+            [],
+        )
+    try:
+        github_app_id = int(raw_app_id)
+    except (TypeError, ValueError):
+        return (
+            False,
+            f"{log_prefix} Invalid github-app-id {raw_app_id!r}, skipping startup check-run recovery",
+            LOGGER.error,
+            [],
+        )
+
+    if not github_api:
+        return False, f"{log_prefix} Failed to get GitHub API for repository {repository}", LOGGER.error, []
+
+    repository_app_api = github_api_call_sync(
+        get_repository_github_app_api,
+        config_=config_,
+        repository_name=repository,
+        logger=LOGGER,
+        log_prefix=log_prefix,
+    )
     if not repository_app_api:
-        return False, f"[API user {api_user}] - {repository}: Failed to get repositories GitHub app API", LOGGER.error
+        return False, f"{log_prefix} Failed to get repositories GitHub app API", LOGGER.error, []
 
-    app_api = _get_github_repo_api(github_api=repository_app_api, repository=repository)
-    if not app_api:
-        LOGGER.error(f"[API user {api_user}] - Failed to get GitHub app API for repository {repository}")
-        return False, f"[API user {api_user}] - Failed to get GitHub app API for repository {repository}", LOGGER.error
+    try:
+        app_api = github_api_call_sync(
+            repository_app_api.get_repo,
+            repository,
+            logger=LOGGER,
+            log_prefix=log_prefix,
+        )
+    except UnknownObjectException:
+        return False, f"{log_prefix} Failed to get GitHub app API for repository {repository}", LOGGER.error, []
 
-    repo = _get_github_repo_api(github_api=github_api, repository=repository)
-    if not repo:
-        LOGGER.error(f"[API user {api_user}] - Failed to get GitHub API for repository {repository}")
-        return False, f"[API user {api_user}] - Failed to get GitHub API for repository {repository}", LOGGER.error
+    try:
+        repo = github_api_call_sync(
+            github_api.get_repo,
+            repository,
+            logger=LOGGER,
+            log_prefix=log_prefix,
+        )
+    except UnknownObjectException:
+        return False, f"{log_prefix} Failed to get GitHub API for repository {repository}", LOGGER.error, []
 
-    LOGGER.info(f"{repository}: Set all {IN_PROGRESS_STR} check runs to {QUEUED_STR}")
+    def _collect_pr_interrupted(_pull_request: PullRequest) -> InterruptedPullRequest | None:
+        pr_number = _pull_request.number
+        pr_log_prefix = f"{log_prefix} [PR:{pr_number}]"
+        head_sha = github_api_call_sync(
+            lambda: _pull_request.head.sha,
+            logger=LOGGER,
+            log_prefix=pr_log_prefix,
+        )
+        if not head_sha:
+            LOGGER.warning(f"{pr_log_prefix} Missing head SHA, skipping")
+            return None
 
-    futures = []
+        # Fetch commit via GitHub App installation API so check_run.edit() authenticates as the creating app.
+        commit = github_api_call_sync(
+            app_api.get_commit,
+            head_sha,
+            logger=LOGGER,
+            log_prefix=pr_log_prefix,
+        )
+        check_runs = github_api_call_sync(
+            lambda: list(commit.get_check_runs(status=IN_PROGRESS_STR)),
+            logger=LOGGER,
+            log_prefix=pr_log_prefix,
+        )
+
+        matching = [
+            cr
+            for cr in check_runs
+            if cr.status == IN_PROGRESS_STR
+            and cr.app is not None
+            and cr.app.id == github_app_id
+            and cr.name != VERIFIED_LABEL_STR
+        ]
+        # Process newest check run first so any older duplicate with the same name is cancelled cleanly.
+        matching.sort(key=lambda cr: cr.id if isinstance(cr.id, int) else 0, reverse=True)
+
+        interrupted_checks: list[InterruptedCheckRun] = []
+        seen_names: set[str] = set()
+        for check_run in matching:
+            if check_run.name in seen_names:
+                try:
+                    github_api_call_sync(
+                        check_run.edit,
+                        status="completed",
+                        conclusion="cancelled",
+                        output={
+                            "title": f"{check_run.name} superseded",
+                            "summary": "Superseded by a newer check run during startup recovery.",
+                        },
+                        logger=LOGGER,
+                        log_prefix=pr_log_prefix,
+                    )
+                except Exception:
+                    LOGGER.exception(
+                        f"{pr_log_prefix} Failed to cancel duplicate check run '{check_run.name}' (id={check_run.id})"
+                    )
+                continue
+
+            seen_names.add(check_run.name)
+            if check_run.external_id == STARTUP_RECOVERED_EXTERNAL_ID:
+                LOGGER.warning(
+                    f"{pr_log_prefix} Check run '{check_run.name}' (id={check_run.id}) was already recovered once; "
+                    f"marking as {FAILURE_STR} to prevent restart loop"
+                )
+                try:
+                    github_api_call_sync(
+                        check_run.edit,
+                        status="completed",
+                        conclusion=FAILURE_STR,
+                        output={
+                            "title": f"{check_run.name} interrupted by server restart",
+                            "summary": "Automatic startup recovery already ran once for this check run.",
+                            "text": (
+                                f"The webhook server restarted again while `{check_run.name}` was in progress. "
+                                "Automatic recovery is limited to one retry to prevent crash loops. "
+                                f"Run `/retest {check_run.name}` (or `/check-can-merge` for `can-be-merged`) "
+                                "to trigger it manually."
+                            ),
+                        },
+                        logger=LOGGER,
+                        log_prefix=pr_log_prefix,
+                    )
+                except Exception:
+                    LOGGER.exception(
+                        f"{pr_log_prefix} Failed to fail circuit-broken check run '{check_run.name}' "
+                        f"(id={check_run.id})"
+                    )
+                continue
+
+            LOGGER.warning(
+                f"{pr_log_prefix} Check run '{check_run.name}' (id={check_run.id}) status is {IN_PROGRESS_STR}; "
+                f"marking in place ({IN_PROGRESS_STR}) for automatic startup recovery"
+            )
+            try:
+                github_api_call_sync(
+                    check_run.edit,
+                    status=IN_PROGRESS_STR,
+                    external_id=STARTUP_RECOVERED_EXTERNAL_ID,
+                    output={
+                        "title": f"{check_run.name} restarting after server restart",
+                        "summary": (
+                            f"Webhook server restarted while `{check_run.name}` was in progress; "
+                            "re-executing automatically."
+                        ),
+                    },
+                    logger=LOGGER,
+                    log_prefix=pr_log_prefix,
+                )
+            except Exception:
+                LOGGER.exception(
+                    f"{pr_log_prefix} Failed to mark check run '{check_run.name}' (id={check_run.id}) "
+                    "for startup recovery"
+                )
+                continue
+
+            interrupted_checks.append(InterruptedCheckRun(check_name=check_run.name, check_run_id=check_run.id))
+
+        if not interrupted_checks:
+            return None
+        return InterruptedPullRequest(
+            repository=repository,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            checks=interrupted_checks,
+        )
+
+    LOGGER.info(f"{repository}: Scanning open PRs for interrupted {IN_PROGRESS_STR} check runs")
+    open_pulls = github_api_call_sync(
+        lambda: list(repo.get_pulls(state="open")),
+        logger=LOGGER,
+        log_prefix=log_prefix,
+    )
+
+    pr_futures: list[Future[InterruptedPullRequest | None]] = []
     with ThreadPoolExecutor() as executor:
-        for pull_request in repo.get_pulls(state="open"):
-            futures.append(executor.submit(_set_checkrun_queued, _api=app_api, _pull_request=pull_request))
+        for pull_request in open_pulls:
+            pr_futures.append(executor.submit(_collect_pr_interrupted, pull_request))
 
-    for _ in as_completed(futures):
-        ...
+    interrupted_prs: list[InterruptedPullRequest] = []
+    for pr_future in as_completed(pr_futures):
+        try:
+            pr_item = pr_future.result()
+            if pr_item is not None:
+                interrupted_prs.append(pr_item)
+        except Exception:
+            LOGGER.exception(f"{log_prefix} Failed to scan open PR for interrupted check runs")
 
-    return True, f"[API user {api_user}] - {repository}: Set check run status to {QUEUED_STR} is done", LOGGER.debug
+    return (
+        True,
+        f"{log_prefix} Startup check-run recovery scan complete ({len(interrupted_prs)} PR(s) queued)",
+        LOGGER.info if interrupted_prs else LOGGER.debug,
+        interrupted_prs,
+    )
 
 
 def _create_github_integration(config_: Config, github_app_id: int | None = None) -> GithubIntegration:
