@@ -16,6 +16,7 @@ from github.GithubException import GithubException, UnknownObjectException
 from github.Label import Label
 from github.PullRequest import PullRequest
 from github.Repository import Repository
+from requests.exceptions import RequestException
 
 from webhook_server.libs.config import Config
 from webhook_server.utils.constants import (
@@ -33,6 +34,7 @@ from webhook_server.utils.constants import (
     SECURITY_SUSPICIOUS_PATHS_STR,
     STATIC_LABELS_DICT,
 )
+from webhook_server.utils.github_retry import TRANSIENT_API_ERRORS, github_api_call_sync
 from webhook_server.utils.helpers import (
     get_future_results,
     get_logger_with_params,
@@ -50,6 +52,7 @@ DEFAULT_BRANCH_PROTECTION = {
 }
 
 LOGGER = get_logger_with_params()
+_OPTIONAL_SECURITY_ERRORS: tuple[type[Exception], ...] = (GithubException, RequestException, *TRANSIENT_API_ERRORS)
 _github_app_slug_cache: dict[int, str] = {}
 _github_app_slug_lock = threading.Lock()
 
@@ -98,31 +101,90 @@ def set_branch_protection(
     return True
 
 
+def _format_api_error(ex: Exception) -> str:
+    if not isinstance(ex, GithubException):
+        formatted = f"{type(ex).__name__}: {ex}"
+    else:
+        status = getattr(ex, "status", "")
+        data = ex.data
+        if isinstance(data, dict):
+            body: Any = data.get("message") or data.get("data") or (data if data else "")
+        else:
+            body = data
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", errors="replace")
+        if (body is None or body == "") and ex.message:
+            body = ex.message
+        if body is not None and body != "":
+            formatted = f"HTTP {status}: {body}" if status else str(body)
+        else:
+            formatted = f"HTTP {status} (empty body)" if status else str(ex)
+    return formatted.replace("\r", "\\r").replace("\n", "\\n")
+
+
 def set_repository_settings(repository: Repository, api_user: str) -> None:
+    log_prefix = f"[API user {api_user}] - {repository.name}:"
     LOGGER.info(f"[API user {api_user}] - Set repository {repository.name} settings")
-    repository.edit(delete_branch_on_merge=True, allow_auto_merge=True, allow_update_branch=True)
+    github_api_call_sync(
+        repository.edit,
+        delete_branch_on_merge=True,
+        allow_auto_merge=True,
+        allow_update_branch=True,
+        logger=LOGGER,
+        log_prefix=log_prefix,
+    )
 
     if repository.private:
         LOGGER.warning(f"{repository.name}: Repository is private, skipping setting security settings")
         return
 
     LOGGER.info(f"[API user {api_user}] - Set repository {repository.name} security settings")
-    repository._requester.requestJsonAndCheck(
-        "PATCH",
-        f"{repository.url}/code-scanning/default-setup",
-        input={"state": "not-configured"},
-    )
+    code_scanning_url = f"{repository.url}/code-scanning/default-setup"
+    try:
+        _, default_setup = github_api_call_sync(
+            repository._requester.requestJsonAndCheck,
+            "GET",
+            code_scanning_url,
+            logger=LOGGER,
+            log_prefix=log_prefix,
+        )
+    except _OPTIONAL_SECURITY_ERRORS as ex:
+        LOGGER.warning(
+            f"{log_prefix} Failed to read code-scanning default setup, skipping update ({_format_api_error(ex)})"
+        )
+    else:
+        current_state = default_setup.get("state") if isinstance(default_setup, dict) else None
+        if current_state == "not-configured":
+            LOGGER.debug(f"{log_prefix} code-scanning default setup is already not-configured, skipping PATCH")
+        else:
+            try:
+                github_api_call_sync(
+                    repository._requester.requestJsonAndCheck,
+                    "PATCH",
+                    code_scanning_url,
+                    input={"state": "not-configured"},
+                    logger=LOGGER,
+                    log_prefix=log_prefix,
+                )
+            except _OPTIONAL_SECURITY_ERRORS as ex:
+                LOGGER.warning(f"{log_prefix} Failed to disable code-scanning default setup ({_format_api_error(ex)})")
 
-    repository._requester.requestJsonAndCheck(
-        "PATCH",
-        repository.url,
-        input={
-            "security_and_analysis": {
-                "secret_scanning": {"status": "enabled"},
-                "secret_scanning_push_protection": {"status": "enabled"},
-            }
-        },
-    )
+    try:
+        github_api_call_sync(
+            repository._requester.requestJsonAndCheck,
+            "PATCH",
+            repository.url,
+            input={
+                "security_and_analysis": {
+                    "secret_scanning": {"status": "enabled"},
+                    "secret_scanning_push_protection": {"status": "enabled"},
+                }
+            },
+            logger=LOGGER,
+            log_prefix=log_prefix,
+        )
+    except _OPTIONAL_SECURITY_ERRORS as ex:
+        LOGGER.warning(f"{log_prefix} Failed to update security_and_analysis settings ({_format_api_error(ex)})")
 
 
 def get_security_status_checks(
@@ -478,9 +540,7 @@ def set_repository(
         # the reason here, where both are known: the worker future carries no repository identity,
         # so anything raised past this point is logged without it. The wording stays neutral because
         # this try also covers label and branch setup, not only the settings write.
-        status = getattr(ex, "status", "")
-        github_message = ex.data.get("message", "") if isinstance(ex.data, dict) else ""
-        reason = f"HTTP {status}: {github_message}" if github_message else str(ex)
+        reason = _format_api_error(ex)
         message = f"[API user {api_user}] - {full_repository_name}: Failed to configure repository ({reason})"
         # Logged here so the traceback survives: a returned tuple reaches get_future_results() as an
         # ordinary result and would be logged without any exception context.
