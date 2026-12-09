@@ -39,6 +39,7 @@ from webhook_server.utils.constants import (
     CONVENTIONAL_TITLE_STR,
     DEFAULT_SUSPICIOUS_PATHS,
     GITHUB_WEB_FLOW_LOGIN,
+    LIVE_BASE_REF_PREFIX,
     OTHER_MAIN_BRANCH,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
@@ -137,7 +138,9 @@ class GithubWebhook:
         self.last_committer: str = "unknown"
         self.last_committer_id: int = 0
         self.pr_base_sha: str = ""
+        self.pr_base_ref: str = ""
         self.pr_head_sha: str = ""
+        self.pull_request: PullRequest | None = None
         self._check_run_sha_verified: bool = False
         self.x_github_delivery: str = headers.get("X-GitHub-Delivery", "")
         self.github_event: str = headers["X-GitHub-Event"]
@@ -448,13 +451,21 @@ class GithubWebhook:
                 self.logger.warning(f"{self.log_prefix} Failed to configure git user.email")
 
             # Fetch only what's needed instead of all refs
+            live_base_ref: str = ""
             if pull_request:
-                # Fetch the base branch first (needed for checkout)
+                self.pull_request = pull_request
+                # Fetch the live base branch first (needed for checkout and live base diffing)
                 base_ref = await github_api_call(
                     lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix
                 )
+                self.pr_base_ref = base_ref
+                origin_base_refspec = f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}"
+                live_base_ref = f"{LIVE_BASE_REF_PREFIX}/{base_ref}"
+                live_base_refspec = f"+refs/heads/{base_ref}:{live_base_ref}"
                 rc, _, err = await run_command(
-                    command=f"{git_cmd} fetch origin {base_ref}",
+                    command=(
+                        f"{git_cmd} fetch origin {shlex.quote(origin_base_refspec)} {shlex.quote(live_base_refspec)}"
+                    ),
                     log_prefix=self.log_prefix,
                     mask_sensitive=self.mask_sensitive,
                 )
@@ -526,19 +537,19 @@ class GithubWebhook:
                 if not rc:
                     self.logger.warning(f"{self.log_prefix} Failed to fetch tag {checkout_ref}")
 
-            # Determine checkout target
+            # Determine checkout target and command
             if pull_request:
-                checkout_target = await github_api_call(
-                    lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix
-                )
+                checkout_target = self.pr_base_ref
+                checkout_cmd = f"{git_cmd} checkout -B {shlex.quote(checkout_target)} {shlex.quote(live_base_ref)}"
             else:
                 # For push events (tags only - branch pushes skip cloning)
                 # checkout_ref guaranteed to be non-None by validation at function start
                 checkout_target = checkout_ref.replace("refs/tags/", "")  # type: ignore[union-attr]
+                checkout_cmd = f"{git_cmd} checkout {shlex.quote(checkout_target)}"
 
             # Checkout target branch/tag
             rc, _, err = await run_command(
-                command=f"{git_cmd} checkout {checkout_target}",
+                command=checkout_cmd,
                 log_prefix=self.log_prefix,
                 mask_sensitive=self.mask_sensitive,
             )
@@ -721,6 +732,7 @@ class GithubWebhook:
 
         pull_request = await self.get_pull_request()
         if pull_request:
+            self.pull_request = pull_request
             # Update context with PR info
             if self.ctx:
                 pr_number = await github_api_call(
@@ -810,15 +822,23 @@ class GithubWebhook:
                 f"{self.log_prefix} Last commit: committer='{self.last_committer}' (ID: {self.last_committer_id})"
             )
 
-            # Store PR SHAs: prefer webhook payload (avoids race condition with live API)
-            # For pull_request events, base.sha and head.sha are guaranteed by GitHub webhook spec.
-            # For other events (issue_comment, check_run), fall back to PullRequest API object.
+            # Store PR SHAs and base ref: prefer webhook payload SHAs when the target branch is unchanged
+            # (avoids race condition with live API), but switch pr_base_sha to the live target branch's SHA
+            # if the PR was retargeted so pr_base_ref and pr_base_sha always belong to the same branch.
             if self.github_event == "pull_request":
-                self.pr_base_sha = self.hook_data["pull_request"]["base"]["sha"]
+                payload_base = self.hook_data["pull_request"]["base"]
                 self.pr_head_sha = self.hook_data["pull_request"]["head"]["sha"]
+                live_base_ref, live_base_sha = await github_api_call(
+                    lambda: (pull_request.base.ref, pull_request.base.sha),
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+                self.pr_base_ref = live_base_ref
+                self.pr_base_sha = payload_base["sha"] if payload_base["ref"] == live_base_ref else live_base_sha
             else:
-                self.pr_base_sha, self.pr_head_sha = await asyncio.gather(
+                self.pr_base_sha, self.pr_base_ref, self.pr_head_sha = await asyncio.gather(
                     github_api_call(lambda: pull_request.base.sha, logger=self.logger, log_prefix=self.log_prefix),
+                    github_api_call(lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix),
                     github_api_call(lambda: pull_request.head.sha, logger=self.logger, log_prefix=self.log_prefix),
                 )
 
