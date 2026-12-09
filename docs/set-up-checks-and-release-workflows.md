@@ -97,6 +97,8 @@ Branch protection contexts are only read for public repositories; for private re
 
 `set_repository()` also creates the static labels with their configured colors, enables `delete_branch_on_merge`, `allow_auto_merge`, and `allow_update_branch`, and — for public repositories only — enables secret scanning and secret scanning push protection. Private repositories skip branch protection and security settings entirely.
 
+These startup repository-settings API calls retry transient GitHub 5xx errors with exponential backoff. On public repositories, disabling code-scanning default setup (skipped when already `not-configured`) and enabling secret scanning / push protection are best-effort: failures log a warning and do not block branch protection from being applied.
+
 The required check list written to a branch is:
 
 - the repository's `default-status-checks` list, always plus `can-be-merged`, taken from a deep copy so per-branch exclusions cannot mutate the shared list;
