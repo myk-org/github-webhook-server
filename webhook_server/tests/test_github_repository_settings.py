@@ -27,7 +27,6 @@ from webhook_server.utils.github_repository_and_webhook_settings import (
     repository_and_webhook_settings,
 )
 from webhook_server.utils.github_repository_settings import (
-    DEFAULT_BRANCH_PROTECTION,
     _get_github_repo_api,
     get_branch_sampler,
     get_repo_branch_protection_rules,
@@ -418,6 +417,16 @@ class TestGetRequiredStatusChecks:
         assert "owner/repo: security-checks.mandatory must be boolean" in warnings
 
 
+_EXPECTED_DEFAULT_BRANCH_PROTECTION: dict[str, Any] = {
+    "strict": True,
+    "require_code_owner_reviews": False,
+    "dismiss_stale_reviews": True,
+    "required_approving_review_count": 0,
+    "required_linear_history": True,
+    "required_conversation_resolution": True,
+}
+
+
 class TestUserChecksLabelsAndBranchProtectionRules:
     """Tests for get_user_configures_status_checks, set_repository_labels, and get_repo_branch_protection_rules."""
 
@@ -484,17 +493,17 @@ class TestUserChecksLabelsAndBranchProtectionRules:
     @pytest.mark.parametrize(
         ("global_bp", "repo_bp", "expected"),
         [
-            pytest.param(None, None, DEFAULT_BRANCH_PROTECTION, id="defaults"),
+            pytest.param(None, None, _EXPECTED_DEFAULT_BRANCH_PROTECTION, id="defaults"),
             pytest.param(
                 {"strict": False},
                 None,
-                {**DEFAULT_BRANCH_PROTECTION, "strict": False},
+                {**_EXPECTED_DEFAULT_BRANCH_PROTECTION, "strict": False},
                 id="global-only",
             ),
             pytest.param(
                 {"strict": False, "required_approving_review_count": 2},
                 {"strict": True, "required_approving_review_count": 1},
-                {**DEFAULT_BRANCH_PROTECTION, "strict": True, "required_approving_review_count": 1},
+                {**_EXPECTED_DEFAULT_BRANCH_PROTECTION, "strict": True, "required_approving_review_count": 1},
                 id="repo-overrides-global",
             ),
         ],
