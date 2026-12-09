@@ -16,7 +16,11 @@ from webhook_server.libs.exceptions import RepositoryNotFoundInConfigError
 from webhook_server.libs.github_api import GithubWebhook
 from webhook_server.libs.handlers.owners_files_handler import OwnersFileHandler
 from webhook_server.tests.conftest import TEST_GITHUB_TOKEN
-from webhook_server.utils.constants import SECURITY_COMMITTER_IDENTITY_STR, SECURITY_SUSPICIOUS_PATHS_STR
+from webhook_server.utils.constants import (
+    PR_BASE_REF_NAME,
+    SECURITY_COMMITTER_IDENTITY_STR,
+    SECURITY_SUSPICIOUS_PATHS_STR,
+)
 from webhook_server.utils.context import WebhookContext
 from webhook_server.utils.helpers import TokenProbe
 
@@ -2623,7 +2627,7 @@ class TestGithubWebhook:
                                 command: str, log_prefix: str, **_kwargs: object
                             ) -> tuple[bool, str, str]:
                                 del log_prefix  # unused
-                                if "checkout main" in command:
+                                if f"checkout -B main {PR_BASE_REF_NAME}" in command:
                                     return (False, "", "Branch not found")
                                 return (True, "", "")
 
@@ -3142,14 +3146,25 @@ class TestGithubWebhook:
                                 assert gh._repo_cloned is True
                                 assert gh.pr_base_ref == "release-1.0"
 
-                                # Verify base branch fetch command uses explicit refspec
+                                # Verify base branch fetch command uses both remote-tracking and disjoint pinned refspec
                                 base_refspec = "+refs/heads/release-1.0:refs/remotes/origin/release-1.0"
+                                pinned_base_refspec = f"+refs/heads/release-1.0:{PR_BASE_REF_NAME}"
                                 base_fetch_commands = [
-                                    cmd for cmd in executed_commands if "fetch origin" in cmd and base_refspec in cmd
+                                    cmd
+                                    for cmd in executed_commands
+                                    if "fetch origin" in cmd and base_refspec in cmd and pinned_base_refspec in cmd
                                 ]
                                 assert len(base_fetch_commands) == 1, (
-                                    f"Expected exactly one fetch command with refspec '{base_refspec}', "
-                                    f"got: {base_fetch_commands}"
+                                    f"Expected exactly one fetch command with refspecs '{base_refspec}' and "
+                                    f"'{pinned_base_refspec}', got: {base_fetch_commands}"
+                                )
+
+                                # Verify checkout uses the disjoint pinned ref
+                                expected_checkout = f"checkout -B release-1.0 {PR_BASE_REF_NAME}"
+                                checkout_commands = [cmd for cmd in executed_commands if expected_checkout in cmd]
+                                assert len(checkout_commands) == 1, (
+                                    f"Expected exactly one checkout command containing '{expected_checkout}', "
+                                    f"got: {checkout_commands}"
                                 )
 
                                 # Verify PR ref fetch command contains the expected refspec
@@ -3173,7 +3188,7 @@ class TestGithubWebhook:
                                 )
 
     @pytest.mark.asyncio
-    async def test_clone_repository_preserves_existing_pr_base_ref(
+    async def test_clone_repository_reloads_live_base_ref_on_retarget(
         self,
         minimal_hook_data: dict,
         minimal_headers: Headers,
@@ -3181,7 +3196,7 @@ class TestGithubWebhook:
         get_value_side_effect: Callable[..., object],
         to_thread_sync: Callable[..., Awaitable[object]],
     ) -> None:
-        """Test _clone_repository does not overwrite an already-set pr_base_ref with live API base.ref."""
+        """Test _clone_repository reloads pr_base_ref and pr_base_sha from live PR when retargeted."""
         with (
             patch("webhook_server.libs.github_api.Config") as mock_config,
             patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api,
@@ -3204,20 +3219,36 @@ class TestGithubWebhook:
             mock_get_app_api.return_value = Mock()
 
             gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-            gh.pr_base_ref = "payload-base-ref"
+            gh.pr_base_ref = "old-target"
+            gh.pr_base_sha = "1" * 40
+            gh.pr_head_sha = "2" * 40
 
+            live_base_sha = "3" * 40
             mock_pr = Mock()
-            mock_pr.base = Mock(ref="live-api-base-ref")
+            mock_pr.base = Mock(ref="main", sha=live_base_sha)
             mock_pr.number = 123
 
+            executed_commands: list[str] = []
+
+            async def mock_run_command(command: str, **_kwargs: object) -> tuple[bool, str, str]:
+                executed_commands.append(command)
+                return (True, "", "")
+
             with (
-                patch("webhook_server.libs.github_api.run_command", new=AsyncMock(return_value=(True, "", ""))),
+                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
                 patch("asyncio.to_thread", side_effect=to_thread_sync),
             ):
                 await gh._clone_repository(pull_request=mock_pr)
 
             assert gh._repo_cloned is True
-            assert gh.pr_base_ref == "payload-base-ref"
+            assert gh.pr_base_ref == "main"
+            assert gh.pr_base_sha == live_base_sha
+            assert any(
+                f"+refs/heads/main:refs/remotes/origin/main +refs/heads/main:{PR_BASE_REF_NAME}" in cmd
+                for cmd in executed_commands
+            )
+            assert any(f"checkout -B main {PR_BASE_REF_NAME}" in cmd for cmd in executed_commands)
+            assert all("old-target" not in cmd for cmd in executed_commands)
 
     @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
     @patch("webhook_server.libs.github_api.get_github_repo_api")

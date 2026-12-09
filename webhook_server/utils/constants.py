@@ -58,6 +58,7 @@ COMMAND_REBASE_STR: str = "rebase"
 COMMAND_MERGE_STR: str = "merge"
 AUTOMERGE_LABEL_STR: str = "automerge"
 ROOT_APPROVERS_KEY: str = "root-approvers"
+PR_BASE_REF_NAME: str = "refs/webhook/pr-base"
 
 # Gitlab colors require a '#' prefix; e.g: #
 USER_LABELS_DICT: dict[str, str] = {

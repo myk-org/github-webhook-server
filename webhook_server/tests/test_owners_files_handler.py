@@ -9,7 +9,54 @@ import pytest
 import yaml
 from github.GithubException import GithubException, UnknownObjectException
 
-from webhook_server.libs.handlers.owners_files_handler import OwnersFileHandler
+from webhook_server.libs.handlers.owners_files_handler import GITHUB_PR_FILES_API_LIMIT, OwnersFileHandler
+from webhook_server.utils.constants import PR_BASE_REF_NAME
+
+
+def _run_git(args: list[str], cwd: Path) -> str:
+    """Run a git command in a test repository with deterministic author/committer env."""
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        },
+    )
+    return proc.stdout.strip()
+
+
+def _mock_pr_for_api_fallback(
+    *,
+    head_sha: str = "head456def",
+    base_ref: str = "main",
+    changed_files: int | None = None,
+    filenames: list[str] | None = None,
+) -> Mock:
+    """Build a PullRequest mock configured for _read_pr_snapshot() and get_files()."""
+    pr_files = []
+    for name in filenames or []:
+        pr_file = Mock()
+        pr_file.filename = name
+        pr_files.append(pr_file)
+
+    mock_pr = Mock()
+    mock_pr.head.sha = head_sha
+    mock_pr.base.ref = base_ref
+    mock_pr.changed_files = len(pr_files) if changed_files is None else changed_files
+    mock_pr.update = Mock()
+    mock_pr.get_files.return_value = pr_files
+    return mock_pr
+
+
+async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    return fn(*args, **kwargs)
 
 
 def _named_user(login: str, *, admin: bool = False, maintain: bool = False) -> Mock:
@@ -180,7 +227,7 @@ class TestOwnersFileHandler:
     async def test_list_changed_files_uses_live_base_ref_for_rebased_pr(
         self, owners_file_handler: OwnersFileHandler, tmp_path: Path
     ) -> None:
-        """Test list_changed_files uses refs/remotes/origin/<pr_base_ref> when ref exists and head is not ancestor."""
+        """Test list_changed_files uses refs/webhook/pr-base when ref exists and head is not ancestor."""
         owners_file_handler.github_webhook.pr_base_sha = "stalebase123"
         owners_file_handler.github_webhook.pr_head_sha = "head456def"
         owners_file_handler.github_webhook.pr_base_ref = "main"
@@ -205,23 +252,28 @@ class TestOwnersFileHandler:
         assert result == ["pr_file.py"]
         assert patched_run_command.call_args_list == [
             call(
-                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options refs/remotes/origin/main",
+                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options {PR_BASE_REF_NAME}",
                 log_prefix="[TEST]",
                 verify_stderr=False,
                 mask_sensitive=True,
                 log_error=False,
             ),
             call(
-                command=(
-                    f"git -C {tmp_path} merge-base --is-ancestor --end-of-options head456def refs/remotes/origin/main"
-                ),
+                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options 'head456def^{{commit}}'",
                 log_prefix="[TEST]",
                 verify_stderr=False,
                 mask_sensitive=True,
                 log_error=False,
             ),
             call(
-                command=f"git -C {tmp_path} diff --name-only --end-of-options refs/remotes/origin/main...head456def --",
+                command=(f"git -C {tmp_path} merge-base --is-ancestor --end-of-options head456def {PR_BASE_REF_NAME}"),
+                log_prefix="[TEST]",
+                verify_stderr=False,
+                mask_sensitive=True,
+                log_error=False,
+            ),
+            call(
+                command=f"git -C {tmp_path} diff --name-only --end-of-options {PR_BASE_REF_NAME}...head456def --",
                 log_prefix="[TEST]",
                 verify_stderr=False,
                 mask_sensitive=True,
@@ -236,57 +288,93 @@ class TestOwnersFileHandler:
         origin_dir = tmp_path / "origin.git"
         work_dir = tmp_path / "work"
 
-        def run_git(args: list[str], cwd: Path) -> str:
-            proc = subprocess.run(
-                ["git", *args],
-                cwd=cwd,
-                check=True,
-                capture_output=True,
-                text=True,
-                env={
-                    "GIT_AUTHOR_NAME": "Test User",
-                    "GIT_AUTHOR_EMAIL": "test@example.com",
-                    "GIT_COMMITTER_NAME": "Test User",
-                    "GIT_COMMITTER_EMAIL": "test@example.com",
-                    "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                },
-            )
-            return proc.stdout.strip()
-
         origin_dir.mkdir()
-        run_git(["init", "--bare", "--initial-branch=main"], cwd=origin_dir)
-        run_git(["clone", str(origin_dir), str(work_dir)], cwd=tmp_path)
+        _run_git(["init", "--bare", "--initial-branch=main"], cwd=origin_dir)
+        _run_git(["clone", str(origin_dir), str(work_dir)], cwd=tmp_path)
 
         # Initial commit C0 on main
         (work_dir / "README.md").write_text("initial\n")
-        run_git(["add", "README.md"], cwd=work_dir)
-        run_git(["commit", "-m", "initial commit"], cwd=work_dir)
-        run_git(["push", "-u", "origin", "main"], cwd=work_dir)
-        stale_base_sha = run_git(["rev-parse", "HEAD"], cwd=work_dir)
+        _run_git(["add", "README.md"], cwd=work_dir)
+        _run_git(["commit", "-m", "initial commit"], cwd=work_dir)
+        _run_git(["push", "-u", "origin", "main"], cwd=work_dir)
+        stale_base_sha = _run_git(["rev-parse", "HEAD"], cwd=work_dir)
 
         # PR branch created from C0 modifying only pr_only.py
-        run_git(["checkout", "-b", "feature"], cwd=work_dir)
+        _run_git(["checkout", "-b", "feature"], cwd=work_dir)
         (work_dir / "pr_only.py").write_text("print('pr change')\n")
-        run_git(["add", "pr_only.py"], cwd=work_dir)
-        run_git(["commit", "-m", "pr commit"], cwd=work_dir)
+        _run_git(["add", "pr_only.py"], cwd=work_dir)
+        _run_git(["commit", "-m", "pr commit"], cwd=work_dir)
 
         # Advance main with intermediate commits touching other files and push to origin
-        run_git(["checkout", "main"], cwd=work_dir)
+        _run_git(["checkout", "main"], cwd=work_dir)
         (work_dir / "main_only_1.py").write_text("print('main 1')\n")
         (work_dir / "main_only_2.py").write_text("print('main 2')\n")
-        run_git(["add", "main_only_1.py", "main_only_2.py"], cwd=work_dir)
-        run_git(["commit", "-m", "advance main"], cwd=work_dir)
-        run_git(["push", "origin", "main"], cwd=work_dir)
+        _run_git(["add", "main_only_1.py", "main_only_2.py"], cwd=work_dir)
+        _run_git(["commit", "-m", "advance main"], cwd=work_dir)
+        _run_git(["push", "origin", "main"], cwd=work_dir)
 
         # Rebase feature onto newer main -> head_sha now includes main's commits as ancestors
-        run_git(["checkout", "feature"], cwd=work_dir)
-        run_git(["rebase", "main"], cwd=work_dir)
-        rebased_head_sha = run_git(["rev-parse", "HEAD"], cwd=work_dir)
+        _run_git(["checkout", "feature"], cwd=work_dir)
+        _run_git(["rebase", "main"], cwd=work_dir)
+        rebased_head_sha = _run_git(["rev-parse", "HEAD"], cwd=work_dir)
 
         # Configure handler with stale pr_base_sha (C0) but live pr_base_ref ("main")
         owners_file_handler.github_webhook.pr_base_sha = stale_base_sha
         owners_file_handler.github_webhook.pr_head_sha = rebased_head_sha
         owners_file_handler.github_webhook.pr_base_ref = "main"
+        owners_file_handler.github_webhook.clone_repo_dir = str(work_dir)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        result = await owners_file_handler.list_changed_files()
+
+        assert result == ["pr_only.py"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_real_git_base_branch_named_pr_number(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Real git regression test: base branch named pr/<number> uses refs/webhook/pr-base even when
+        refs/remotes/origin/pr/<number> is overwritten by the PR head ref."""
+        origin_dir = tmp_path / "origin.git"
+        work_dir = tmp_path / "work"
+
+        origin_dir.mkdir()
+        _run_git(["init", "--bare", "--initial-branch=pr/42"], cwd=origin_dir)
+        _run_git(["clone", str(origin_dir), str(work_dir)], cwd=tmp_path)
+
+        # Initial commit C0 on base branch pr/42
+        (work_dir / "README.md").write_text("initial\n")
+        _run_git(["add", "README.md"], cwd=work_dir)
+        _run_git(["commit", "-m", "initial commit"], cwd=work_dir)
+        _run_git(["push", "-u", "origin", "pr/42"], cwd=work_dir)
+        stale_base_sha = _run_git(["rev-parse", "HEAD"], cwd=work_dir)
+
+        # Feature branch from C0 touching only pr_only.py
+        _run_git(["checkout", "-b", "feature"], cwd=work_dir)
+        (work_dir / "pr_only.py").write_text("print('pr change')\n")
+        _run_git(["add", "pr_only.py"], cwd=work_dir)
+        _run_git(["commit", "-m", "pr commit"], cwd=work_dir)
+
+        # Advance pr/42 with another commit and push to origin
+        _run_git(["checkout", "pr/42"], cwd=work_dir)
+        (work_dir / "base_only.py").write_text("print('base change')\n")
+        _run_git(["add", "base_only.py"], cwd=work_dir)
+        _run_git(["commit", "-m", "advance pr/42"], cwd=work_dir)
+        _run_git(["push", "origin", "pr/42"], cwd=work_dir)
+        live_base_sha = _run_git(["rev-parse", "HEAD"], cwd=work_dir)
+
+        # Rebase feature onto advanced pr/42
+        _run_git(["checkout", "feature"], cwd=work_dir)
+        _run_git(["rebase", "pr/42"], cwd=work_dir)
+        rebased_head_sha = _run_git(["rev-parse", "HEAD"], cwd=work_dir)
+
+        # Pin live base at refs/webhook/pr-base and overwrite refs/remotes/origin/pr/42 with PR head
+        _run_git(["update-ref", PR_BASE_REF_NAME, live_base_sha], cwd=work_dir)
+        _run_git(["update-ref", "refs/remotes/origin/pr/42", rebased_head_sha], cwd=work_dir)
+
+        owners_file_handler.github_webhook.pr_base_sha = stale_base_sha
+        owners_file_handler.github_webhook.pr_head_sha = rebased_head_sha
+        owners_file_handler.github_webhook.pr_base_ref = "pr/42"
         owners_file_handler.github_webhook.clone_repo_dir = str(work_dir)
         owners_file_handler.github_webhook.mask_sensitive = True
 
@@ -323,16 +411,21 @@ class TestOwnersFileHandler:
         assert result == ["merged_file.py"]
         assert patched_run_command.call_args_list == [
             call(
-                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options refs/remotes/origin/main",
+                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options {PR_BASE_REF_NAME}",
                 log_prefix="[TEST]",
                 verify_stderr=False,
                 mask_sensitive=True,
                 log_error=False,
             ),
             call(
-                command=(
-                    f"git -C {tmp_path} merge-base --is-ancestor --end-of-options head456def refs/remotes/origin/main"
-                ),
+                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options 'head456def^{{commit}}'",
+                log_prefix="[TEST]",
+                verify_stderr=False,
+                mask_sensitive=True,
+                log_error=False,
+            ),
+            call(
+                command=(f"git -C {tmp_path} merge-base --is-ancestor --end-of-options head456def {PR_BASE_REF_NAME}"),
                 log_prefix="[TEST]",
                 verify_stderr=False,
                 mask_sensitive=True,
@@ -350,7 +443,7 @@ class TestOwnersFileHandler:
     async def test_list_changed_files_missing_live_base_ref_skips_ancestor_check(
         self, owners_file_handler: OwnersFileHandler, tmp_path: Path
     ) -> None:
-        """Test missing live base ref skips merge-base --is-ancestor and diffs pr_base_sha...head_sha."""
+        """Test missing live base ref skips head probe and merge-base --is-ancestor and diffs pr_base_sha...head_sha."""
         owners_file_handler.github_webhook.pr_base_sha = "base123abc"
         owners_file_handler.github_webhook.pr_head_sha = "head456def"
         owners_file_handler.github_webhook.pr_base_ref = "main"
@@ -373,6 +466,13 @@ class TestOwnersFileHandler:
         assert result == ["fallback_file.py"]
         assert patched_run_command.call_args_list == [
             call(
+                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options {PR_BASE_REF_NAME}",
+                log_prefix="[TEST]",
+                verify_stderr=False,
+                mask_sensitive=True,
+                log_error=False,
+            ),
+            call(
                 command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options refs/remotes/origin/main",
                 log_prefix="[TEST]",
                 verify_stderr=False,
@@ -388,6 +488,80 @@ class TestOwnersFileHandler:
         ]
 
     @pytest.mark.asyncio
+    async def test_list_changed_files_missing_head_commit_raises_without_merge_base(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Test missing head commit fails closed on rev-parse probe and never runs merge-base --is-ancestor."""
+        owners_file_handler.github_webhook.pr_base_sha = "base123abc"
+        owners_file_handler.github_webhook.pr_head_sha = "head456def"
+        owners_file_handler.github_webhook.pr_base_ref = "main"
+        owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        async def mock_run_command(command: str, **_kwargs: Any) -> tuple[bool, str, str]:
+            if PR_BASE_REF_NAME in command:
+                return (True, "livebase999\n", "")
+            if "head456def^{commit}" in command:
+                return (False, "", "")
+            return (False, "", f"unexpected command: {command}")
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.owners_files_handler.run_command",
+                side_effect=mock_run_command,
+            ) as patched_run_command,
+            pytest.raises(RuntimeError, match="Head commit head456def not found in local clone"),
+        ):
+            await owners_file_handler.list_changed_files()
+
+        assert patched_run_command.call_args_list == [
+            call(
+                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options {PR_BASE_REF_NAME}",
+                log_prefix="[TEST]",
+                verify_stderr=False,
+                mask_sensitive=True,
+                log_error=False,
+            ),
+            call(
+                command=f"git -C {tmp_path} rev-parse --verify --quiet --end-of-options 'head456def^{{commit}}'",
+                log_prefix="[TEST]",
+                verify_stderr=False,
+                mask_sensitive=True,
+                log_error=False,
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_merge_base_stderr_raises_runtime_error(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Test merge-base --is-ancestor error with stderr logs warning and raises RuntimeError."""
+        owners_file_handler.github_webhook.pr_base_sha = "base123abc"
+        owners_file_handler.github_webhook.pr_head_sha = "head456def"
+        owners_file_handler.github_webhook.pr_base_ref = "main"
+        owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        async def mock_run_command(command: str, **_kwargs: Any) -> tuple[bool, str, str]:
+            if "rev-parse --verify --quiet" in command:
+                return (True, "ok\n", "")
+            if "merge-base --is-ancestor" in command:
+                return (False, "", "fatal: Not a valid object name")
+            return (False, "", f"unexpected command: {command}")
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.owners_files_handler.run_command",
+                side_effect=mock_run_command,
+            ) as patched_run_command,
+            pytest.raises(RuntimeError, match="git merge-base --is-ancestor failed"),
+        ):
+            await owners_file_handler.list_changed_files()
+
+        owners_file_handler.logger.warning.assert_called_once()
+        assert all("diff --name-only" not in c.kwargs["command"] for c in patched_run_command.call_args_list)
+
+    @pytest.mark.asyncio
     async def test_list_changed_files_no_merge_base_falls_back_to_github_api(
         self, owners_file_handler: OwnersFileHandler, tmp_path: Path
     ) -> None:
@@ -398,16 +572,12 @@ class TestOwnersFileHandler:
         owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
         owners_file_handler.github_webhook.mask_sensitive = True
 
-        file1 = Mock()
-        file1.filename = "api_file1.py"
-        file2 = Mock()
-        file2.filename = "api_file2.py"
-        mock_pr = Mock()
-        mock_pr.get_files.return_value = [file1, file2]
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            filenames=["api_file1.py", "api_file2.py"],
+        )
         owners_file_handler.github_webhook.pull_request = mock_pr
-
-        async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
 
         with (
             patch(
@@ -419,6 +589,7 @@ class TestOwnersFileHandler:
             result = await owners_file_handler.list_changed_files()
 
         assert result == ["api_file1.py", "api_file2.py"]
+        assert mock_pr.update.call_count == 2
         mock_pr.get_files.assert_called_once_with()
         # Only the three-dot diff was attempted; never a two-dot diff ("..")
         mock_run_command.assert_called_once_with(
@@ -439,12 +610,9 @@ class TestOwnersFileHandler:
         owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
         owners_file_handler.github_webhook.mask_sensitive = True
 
-        mock_pr = Mock()
+        mock_pr = _mock_pr_for_api_fallback(head_sha="head456def", base_ref="main", changed_files=1)
         mock_pr.get_files.side_effect = GithubException(403, {"message": "API rate limit"}, None)
         owners_file_handler.github_webhook.pull_request = mock_pr
-
-        async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
 
         with (
             patch(
@@ -456,7 +624,150 @@ class TestOwnersFileHandler:
             with pytest.raises(RuntimeError, match="GitHub API fallback") as exc_info:
                 await owners_file_handler.list_changed_files()
 
+        mock_pr.get_files.assert_called_once_with()
         assert "via git diff" not in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_raises_on_incomplete_file_count(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Test API fallback raises RuntimeError when get_files() returns fewer files than changed_files."""
+        owners_file_handler.github_webhook.pr_base_sha = ""
+        owners_file_handler.github_webhook.pr_head_sha = "head456def"
+        owners_file_handler.github_webhook.pr_base_ref = ""
+        owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            changed_files=5,
+            filenames=["file1.py", "file2.py"],
+        )
+        owners_file_handler.github_webhook.pull_request = mock_pr
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            pytest.raises(RuntimeError, match="incomplete/truncated: returned 2 files, expected 5"),
+        ):
+            await owners_file_handler.list_changed_files()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_raises_at_github_file_cap(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Test API fallback fails closed when get_files() returns >= 3000 files (GitHub API cap)."""
+        owners_file_handler.github_webhook.pr_base_sha = ""
+        owners_file_handler.github_webhook.pr_head_sha = "head456def"
+        owners_file_handler.github_webhook.pr_base_ref = ""
+        owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            changed_files=GITHUB_PR_FILES_API_LIMIT,
+            filenames=[f"file_{i}.py" for i in range(GITHUB_PR_FILES_API_LIMIT)],
+        )
+        owners_file_handler.github_webhook.pull_request = mock_pr
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            pytest.raises(RuntimeError, match=f"reached {GITHUB_PR_FILES_API_LIMIT}-file API cap"),
+        ):
+            await owners_file_handler.list_changed_files()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_raises_when_head_changes_during_fetch(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Test API fallback raises RuntimeError when head.sha changes between before and after snapshots."""
+        owners_file_handler.github_webhook.pr_base_sha = ""
+        owners_file_handler.github_webhook.pr_head_sha = "head456def"
+        owners_file_handler.github_webhook.pr_base_ref = ""
+        owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            filenames=["api_file.py"],
+        )
+        update_calls = 0
+
+        def mutate_head_on_second_update() -> None:
+            nonlocal update_calls
+            update_calls += 1
+            if update_calls == 2:
+                mock_pr.head.sha = "newhead789"
+
+        mock_pr.update.side_effect = mutate_head_on_second_update
+        owners_file_handler.github_webhook.pull_request = mock_pr
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            pytest.raises(RuntimeError, match="PR head SHA changed during GitHub API fallback"),
+        ):
+            await owners_file_handler.list_changed_files()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_raises_when_base_ref_mismatches_before_fetch(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Test API fallback raises RuntimeError when live base.ref mismatches expected_base_ref."""
+        owners_file_handler.github_webhook.pr_base_sha = "base123abc"
+        owners_file_handler.github_webhook.pr_head_sha = ""
+        owners_file_handler.github_webhook.pr_base_ref = "old-base"
+        owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            filenames=["api_file.py"],
+        )
+        owners_file_handler.github_webhook.pull_request = mock_pr
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            pytest.raises(RuntimeError, match="PR base ref changed before GitHub API fallback"),
+        ):
+            await owners_file_handler.list_changed_files()
+
+        mock_pr.get_files.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_raises_when_base_ref_changes_during_fetch(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Test API fallback raises RuntimeError when base.ref changes between before and after snapshots."""
+        owners_file_handler.github_webhook.pr_base_sha = "base123abc"
+        owners_file_handler.github_webhook.pr_head_sha = ""
+        owners_file_handler.github_webhook.pr_base_ref = "main"
+        owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
+        owners_file_handler.github_webhook.mask_sensitive = True
+
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            filenames=["api_file.py"],
+        )
+        update_calls = 0
+
+        def mutate_base_on_second_update() -> None:
+            nonlocal update_calls
+            update_calls += 1
+            if update_calls == 2:
+                mock_pr.base.ref = "release-2.0"
+
+        mock_pr.update.side_effect = mutate_base_on_second_update
+        owners_file_handler.github_webhook.pull_request = mock_pr
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            pytest.raises(RuntimeError, match="PR base ref changed during GitHub API fallback"),
+        ):
+            await owners_file_handler.list_changed_files()
 
     @pytest.mark.asyncio
     async def test_list_changed_files_empty_head_sha_falls_back_to_github_api(
@@ -469,14 +780,12 @@ class TestOwnersFileHandler:
         owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
         owners_file_handler.github_webhook.mask_sensitive = True
 
-        file1 = Mock()
-        file1.filename = "api_head_empty.py"
-        mock_pr = Mock()
-        mock_pr.get_files.return_value = [file1]
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            filenames=["api_head_empty.py"],
+        )
         owners_file_handler.github_webhook.pull_request = mock_pr
-
-        async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
 
         with (
             patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
@@ -485,6 +794,7 @@ class TestOwnersFileHandler:
             result = await owners_file_handler.list_changed_files()
 
         assert result == ["api_head_empty.py"]
+        assert mock_pr.update.call_count == 2
         mock_pr.get_files.assert_called_once_with()
         mock_run_command.assert_not_called()
 
@@ -519,14 +829,12 @@ class TestOwnersFileHandler:
         owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
         owners_file_handler.github_webhook.mask_sensitive = True
 
-        file1 = Mock()
-        file1.filename = "api_base_empty.py"
-        mock_pr = Mock()
-        mock_pr.get_files.return_value = [file1]
+        mock_pr = _mock_pr_for_api_fallback(
+            head_sha="head456def",
+            base_ref="main",
+            filenames=["api_base_empty.py"],
+        )
         owners_file_handler.github_webhook.pull_request = mock_pr
-
-        async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-            return fn(*args, **kwargs)
 
         with (
             patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
@@ -535,6 +843,7 @@ class TestOwnersFileHandler:
             result = await owners_file_handler.list_changed_files()
 
         assert result == ["api_base_empty.py"]
+        assert mock_pr.update.call_count == 2
         mock_pr.get_files.assert_called_once_with()
         mock_run_command.assert_not_called()
 

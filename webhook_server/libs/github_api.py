@@ -40,6 +40,7 @@ from webhook_server.utils.constants import (
     DEFAULT_SUSPICIOUS_PATHS,
     GITHUB_WEB_FLOW_LOGIN,
     OTHER_MAIN_BRANCH,
+    PR_BASE_REF_NAME,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
@@ -451,14 +452,29 @@ class GithubWebhook:
 
             # Fetch only what's needed instead of all refs
             if pull_request:
-                # Fetch the base branch first (needed for checkout)
-                base_ref = self.pr_base_ref or await github_api_call(
+                # Always read the live base branch from GitHub so retargeted PRs
+                # use the current target branch's OWNERS rules and diff base.
+                base_ref = await github_api_call(
                     lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix
                 )
-                self.pr_base_ref = base_ref
+                if self.pr_base_ref and self.pr_base_ref != base_ref:
+                    self.logger.warning(
+                        f"{self.log_prefix} PR base branch retargeted from {self.pr_base_ref!r} to {base_ref!r}; "
+                        "updating pr_base_ref and pr_base_sha to match live PR target"
+                    )
+                    self.pr_base_ref = base_ref
+                    self.pr_base_sha = await github_api_call(
+                        lambda: pull_request.base.sha, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                else:
+                    self.pr_base_ref = base_ref
+
+                # Pin the base branch into a disjoint ref before fetching the PR head
+                # so a base branch named pr/<number> cannot be overwritten by the PR fetch.
                 base_refspec = f"+refs/heads/{base_ref}:refs/remotes/origin/{base_ref}"
+                pinned_base_refspec = f"+refs/heads/{base_ref}:{PR_BASE_REF_NAME}"
                 rc, _, err = await run_command(
-                    command=f"{git_cmd} fetch origin {shlex.quote(base_refspec)}",
+                    command=f"{git_cmd} fetch origin {shlex.quote(base_refspec)} {shlex.quote(pinned_base_refspec)}",
                     log_prefix=self.log_prefix,
                     mask_sensitive=self.mask_sensitive,
                 )
@@ -532,15 +548,17 @@ class GithubWebhook:
 
             # Determine checkout target
             if pull_request:
-                checkout_target = self.pr_base_ref
+                checkout_target = base_ref
+                checkout_cmd = f"{git_cmd} checkout -B {shlex.quote(checkout_target)} {shlex.quote(PR_BASE_REF_NAME)}"
             else:
                 # For push events (tags only - branch pushes skip cloning)
                 # checkout_ref guaranteed to be non-None by validation at function start
                 checkout_target = checkout_ref.replace("refs/tags/", "")  # type: ignore[union-attr]
+                checkout_cmd = f"{git_cmd} checkout {shlex.quote(checkout_target)}"
 
             # Checkout target branch/tag
             rc, _, err = await run_command(
-                command=f"{git_cmd} checkout {checkout_target}",
+                command=checkout_cmd,
                 log_prefix=self.log_prefix,
                 mask_sensitive=self.mask_sensitive,
             )

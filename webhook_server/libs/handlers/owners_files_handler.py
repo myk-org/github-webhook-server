@@ -15,12 +15,14 @@ from github.Permissions import Permissions
 from github.PullRequest import PullRequest
 from github.Repository import Repository
 
-from webhook_server.utils.constants import COMMAND_ADD_ALLOWED_USER_STR, ROOT_APPROVERS_KEY
+from webhook_server.utils.constants import COMMAND_ADD_ALLOWED_USER_STR, PR_BASE_REF_NAME, ROOT_APPROVERS_KEY
 from webhook_server.utils.github_retry import github_api_call
 from webhook_server.utils.helpers import run_command
 
 if TYPE_CHECKING:
     from webhook_server.libs.github_api import GithubWebhook
+
+GITHUB_PR_FILES_API_LIMIT: int = 3000
 
 
 class OwnersFileHandler:
@@ -99,18 +101,97 @@ class OwnersFileHandler:
         self.logger.debug(f"{self.log_prefix} ROOT allowed users: {normalized}")
         return normalized
 
-    async def _list_changed_files_from_api(self, pull_request: PullRequest) -> list[str]:
-        """Fetch changed file paths via the GitHub API fallback."""
+    async def _read_pr_snapshot(self, pull_request: PullRequest) -> tuple[str, str, int | None]:
+        """Refresh PR state from GitHub and return ``(head_sha, base_ref, changed_files_count)``."""
+        await github_api_call(
+            pull_request.update,
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+        head_sha, base_ref, changed_files_count = await github_api_call(
+            lambda: (pull_request.head.sha, pull_request.base.ref, pull_request.changed_files),
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+        expected_count = (
+            changed_files_count
+            if isinstance(changed_files_count, int) and not isinstance(changed_files_count, bool)
+            else None
+        )
+        return head_sha, base_ref, expected_count
+
+    async def _list_changed_files_from_api(
+        self,
+        pull_request: PullRequest,
+        expected_head_sha: str,
+        expected_base_ref: str,
+    ) -> list[str]:
+        """Fetch changed file paths via the GitHub API fallback with revision and completeness checks."""
         try:
+            before_head_sha, before_base_ref, before_changed_files = await self._read_pr_snapshot(pull_request)
+
+            if expected_head_sha and before_head_sha != expected_head_sha:
+                error_msg = (
+                    f"PR head SHA changed before GitHub API fallback: "
+                    f"expected {expected_head_sha}, got {before_head_sha}"
+                )
+                self.logger.error(f"{self.log_prefix} {error_msg}")
+                raise RuntimeError(error_msg)
+            if expected_base_ref and before_base_ref != expected_base_ref:
+                error_msg = (
+                    f"PR base ref changed before GitHub API fallback: "
+                    f"expected {expected_base_ref!r}, got {before_base_ref!r}"
+                )
+                self.logger.error(f"{self.log_prefix} {error_msg}")
+                raise RuntimeError(error_msg)
+
             pr_files = await github_api_call(
                 lambda: list(pull_request.get_files()),
                 logger=self.logger,
                 log_prefix=self.log_prefix,
             )
+
+            after_head_sha, after_base_ref, after_changed_files = await self._read_pr_snapshot(pull_request)
+
+            if before_head_sha != after_head_sha:
+                error_msg = f"PR head SHA changed during GitHub API fallback: {before_head_sha} -> {after_head_sha}"
+                self.logger.error(f"{self.log_prefix} {error_msg}")
+                raise RuntimeError(error_msg)
+            if before_base_ref != after_base_ref:
+                error_msg = f"PR base ref changed during GitHub API fallback: {before_base_ref!r} -> {after_base_ref!r}"
+                self.logger.error(f"{self.log_prefix} {error_msg}")
+                raise RuntimeError(error_msg)
+            if before_changed_files != after_changed_files:
+                error_msg = (
+                    f"PR changed_files count changed during GitHub API fallback: "
+                    f"{before_changed_files} -> {after_changed_files}"
+                )
+                self.logger.error(f"{self.log_prefix} {error_msg}")
+                raise RuntimeError(error_msg)
+
             changed_files = [pr_file.filename for pr_file in pr_files]
+
+            expected_count = after_changed_files
+            if expected_count is not None and len(changed_files) != expected_count:
+                error_msg = (
+                    f"GitHub PR files API response is incomplete/truncated: "
+                    f"returned {len(changed_files)} files, expected {expected_count}"
+                )
+                self.logger.error(f"{self.log_prefix} {error_msg}")
+                raise RuntimeError(error_msg)
+            if len(changed_files) >= GITHUB_PR_FILES_API_LIMIT:
+                error_msg = (
+                    f"GitHub PR files API response is incomplete/truncated: "
+                    f"reached {GITHUB_PR_FILES_API_LIMIT}-file API cap ({len(changed_files)} files returned)"
+                )
+                self.logger.error(f"{self.log_prefix} {error_msg}")
+                raise RuntimeError(error_msg)
+
             self.logger.debug(f"{self.log_prefix} Changed files: {changed_files}")
             return changed_files
         except asyncio.CancelledError:
+            raise
+        except RuntimeError:
             raise
         except Exception as ex:
             error_msg = f"Unexpected error getting changed files via GitHub API fallback: {ex}"
@@ -120,21 +201,23 @@ class OwnersFileHandler:
     async def list_changed_files(self) -> list[str]:
         """List changed files in the PR using git diff on cloned repository.
 
-        Uses local git three-dot diff against the live remote base branch ref
-        (``refs/remotes/origin/<base_ref>``) when available and the PR head is not
-        already an ancestor of it (e.g. merged PRs), falling back to ``pr_base_sha``
-        otherwise. When three-dot diff fails with "no merge base" and a PullRequest
-        object is available, falls back to the GitHub API (``pull_request.get_files()``)
-        instead of a two-dot diff. If the head SHA or diff base is unavailable,
-        the GitHub API fallback is used directly when a pull request object is
-        available.
+        Uses local git three-dot diff against the pinned live base branch ref
+        (``refs/webhook/pr-base``, falling back to ``refs/remotes/origin/<base_ref>``)
+        when available and the PR head is not already an ancestor of it (e.g. merged PRs),
+        falling back to ``pr_base_sha`` otherwise. When three-dot diff fails with
+        "no merge base" and a PullRequest object is available, falls back to the
+        GitHub API (``pull_request.get_files()``) with revision and completeness
+        verification instead of a two-dot diff. If the head SHA or diff base is
+        unavailable, the GitHub API fallback is used directly when a pull request
+        object is available.
 
         Returns:
             List of changed file paths relative to repository root
 
         Raises:
             RuntimeError: If git diff command fails without an API fallback,
-                or if the GitHub API fallback itself fails
+                if the head commit is missing or ancestry check errors,
+                or if the GitHub API fallback fails or detects a revision/completeness mismatch
             asyncio.CancelledError: Propagates cancellation (never caught)
         """
         base_sha = self.github_webhook.pr_base_sha
@@ -146,7 +229,11 @@ class OwnersFileHandler:
         if not head_sha:
             if pull_request is not None:
                 self.logger.warning(f"{self.log_prefix} pr_head_sha is empty, falling back to GitHub API")
-                return await self._list_changed_files_from_api(pull_request)
+                return await self._list_changed_files_from_api(
+                    pull_request=pull_request,
+                    expected_head_sha=head_sha,
+                    expected_base_ref=base_ref,
+                )
             raise RuntimeError("Cannot determine changed files: pr_head_sha is empty and no pull_request is available")
 
         quoted_clone_dir = shlex.quote(clone_dir)
@@ -156,18 +243,39 @@ class OwnersFileHandler:
         try:
             # pr_base_ref defaults to "" when no PR base ref was populated
             if base_ref:
-                live_base_ref = f"refs/remotes/origin/{base_ref}"
-                quoted_live_base_ref = shlex.quote(live_base_ref)
-                ref_exists, _, _ = await run_command(
-                    command=(
-                        f"git -C {quoted_clone_dir} rev-parse --verify --quiet --end-of-options {quoted_live_base_ref}"
-                    ),
-                    log_prefix=self.log_prefix,
-                    verify_stderr=False,
-                    mask_sensitive=self.github_webhook.mask_sensitive,
-                    log_error=False,
-                )
-                if ref_exists:
+                live_base_ref: str | None = None
+                for candidate_ref in (PR_BASE_REF_NAME, f"refs/remotes/origin/{base_ref}"):
+                    ref_exists, _, _ = await run_command(
+                        command=(
+                            f"git -C {quoted_clone_dir} rev-parse --verify --quiet --end-of-options "
+                            f"{shlex.quote(candidate_ref)}"
+                        ),
+                        log_prefix=self.log_prefix,
+                        verify_stderr=False,
+                        mask_sensitive=self.github_webhook.mask_sensitive,
+                        log_error=False,
+                    )
+                    if ref_exists:
+                        live_base_ref = candidate_ref
+                        break
+
+                if live_base_ref is not None:
+                    quoted_live_base_ref = shlex.quote(live_base_ref)
+                    head_exists, _, _ = await run_command(
+                        command=(
+                            f"git -C {quoted_clone_dir} rev-parse --verify --quiet --end-of-options "
+                            f"{shlex.quote(f'{head_sha}^{{commit}}')}"
+                        ),
+                        log_prefix=self.log_prefix,
+                        verify_stderr=False,
+                        mask_sensitive=self.github_webhook.mask_sensitive,
+                        log_error=False,
+                    )
+                    if not head_exists:
+                        error_msg = f"Head commit {head_sha} not found in local clone"
+                        self.logger.error(f"{self.log_prefix} {error_msg}")
+                        raise RuntimeError(error_msg)
+
                     is_ancestor, _, ancestor_err = await run_command(
                         command=(
                             f"git -C {quoted_clone_dir} merge-base --is-ancestor --end-of-options "
@@ -180,9 +288,12 @@ class OwnersFileHandler:
                     )
                     if not is_ancestor:
                         if ancestor_err and ancestor_err.strip():
-                            self.logger.debug(
-                                f"{self.log_prefix} git merge-base --is-ancestor stderr: {ancestor_err.strip()}"
+                            error_msg = (
+                                f"git merge-base --is-ancestor failed for {head_sha} against {live_base_ref}: "
+                                f"{ancestor_err.strip()}"
                             )
+                            self.logger.warning(f"{self.log_prefix} {error_msg}")
+                            raise RuntimeError(error_msg)
                         diff_base = live_base_ref
                         diff_base_source = "live_base_ref"
 
@@ -194,7 +305,11 @@ class OwnersFileHandler:
             if not diff_base:
                 if pull_request is not None:
                     self.logger.warning(f"{self.log_prefix} diff_base is empty, falling back to GitHub API")
-                    return await self._list_changed_files_from_api(pull_request)
+                    return await self._list_changed_files_from_api(
+                        pull_request=pull_request,
+                        expected_head_sha=head_sha,
+                        expected_base_ref=base_ref,
+                    )
                 raise RuntimeError(
                     "Cannot determine changed files: diff_base is empty and no pull_request is available"
                 )
@@ -215,7 +330,11 @@ class OwnersFileHandler:
                 self.logger.warning(
                     f"{self.log_prefix} No merge base found for {diff_base}...{head_sha}, falling back to GitHub API"
                 )
-                return await self._list_changed_files_from_api(pull_request)
+                return await self._list_changed_files_from_api(
+                    pull_request=pull_request,
+                    expected_head_sha=head_sha,
+                    expected_base_ref=base_ref,
+                )
 
             # Check success flag - raise if git diff failed
             if not success:
