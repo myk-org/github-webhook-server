@@ -458,13 +458,15 @@ class TestGithubWebhook:
 
     @pytest.mark.asyncio
     async def test_pr_sha_storage_from_webhook_payload(
-        self, pull_request_payload: dict[str, Any], webhook_headers: Headers
+        self,
+        pull_request_payload: dict[str, Any],
+        webhook_headers: Headers,
+        to_thread_sync: Callable[..., Awaitable[object]],
     ) -> None:
-        """Test that pr_base_sha/pr_head_sha are stored from webhook payload for pull_request events."""
-        # Add base SHA to the payload (head SHA already present)
+        """Test pr_base_sha/pr_head_sha use payload SHAs when the target branch is unchanged."""
         pull_request_payload["pull_request"]["base"]["sha"] = "base-sha-from-payload"
         pull_request_payload["pull_request"]["head"]["sha"] = "head-sha-from-payload"
-        pull_request_payload["pull_request"]["base"]["ref"] = "stale-payload-branch"
+        pull_request_payload["pull_request"]["base"]["ref"] = "main"
 
         with (
             patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}),
@@ -489,9 +491,7 @@ class TestGithubWebhook:
             mock_pr = Mock()
             mock_pr.draft = False
             mock_pr.user.login = "testuser"
-            # Live API ref takes priority over payload for retargeted/renamed branches
-            mock_pr.base.ref = "live-target-branch"
-            # SHA values should NOT be used (payload takes priority)
+            mock_pr.base.ref = "main"
             mock_pr.base.sha = "api-base-sha-should-not-be-used"
             mock_pr.head.sha = "api-head-sha-should-not-be-used"
             mock_commit = Mock()
@@ -505,13 +505,71 @@ class TestGithubWebhook:
                     "webhook_server.libs.handlers.pull_request_handler.PullRequestHandler.process_pull_request_webhook_data",
                     new=AsyncMock(return_value=None),
                 ),
+                patch("asyncio.to_thread", side_effect=to_thread_sync),
             ):
                 await webhook.process()
 
-                # SHAs come from the webhook payload; base ref comes from the live API
                 assert webhook.pr_base_sha == "base-sha-from-payload"
                 assert webhook.pr_head_sha == "head-sha-from-payload"
-                assert webhook.pr_base_ref == "live-target-branch"
+                assert webhook.pr_base_ref == "main"
+                assert webhook.pull_request is mock_pr
+
+    @pytest.mark.asyncio
+    async def test_pr_sha_storage_retargeted_pr_uses_live_base_ref_and_sha(
+        self,
+        pull_request_payload: dict[str, Any],
+        webhook_headers: Headers,
+        to_thread_sync: Callable[..., Awaitable[object]],
+    ) -> None:
+        """Retargeted PR: live base ref/sha win over stale payload values; head SHA stays from payload."""
+        pull_request_payload["pull_request"]["base"]["ref"] = "old-target"
+        pull_request_payload["pull_request"]["base"]["sha"] = "old-target-sha"
+        pull_request_payload["pull_request"]["head"]["sha"] = "head-sha-from-payload"
+
+        with (
+            patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}),
+            patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_api_rate_limit,
+            patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_repo_api,
+            patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config") as mock_get_apis,
+            patch("webhook_server.libs.config.Config.repository_local_data") as mock_repo_local_data,
+            patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=()),
+        ):
+            mock_api = Mock()
+            mock_api.rate_limiting = [100, 5000]
+            mock_user = Mock()
+            mock_user.login = "test-user"
+            mock_api.get_user.return_value = mock_user
+            mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
+            mock_repo_api.return_value = Mock()
+            mock_get_apis.return_value = []
+            mock_repo_local_data.return_value = {}
+
+            webhook = GithubWebhook(hook_data=pull_request_payload, headers=webhook_headers, logger=Mock())
+
+            mock_pr = Mock()
+            mock_pr.draft = False
+            mock_pr.user.login = "testuser"
+            mock_pr.base.ref = "new-target"
+            mock_pr.base.sha = "new-target-live-sha"
+            mock_pr.head.sha = "api-head-sha-should-not-be-used"
+            mock_commit = Mock()
+            mock_pr.get_commits.return_value = [mock_commit]
+
+            with (
+                patch.object(webhook, "get_pull_request", return_value=mock_pr),
+                patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
+                patch.object(OwnersFileHandler, "initialize", new=AsyncMock(return_value=None)),
+                patch(
+                    "webhook_server.libs.handlers.pull_request_handler.PullRequestHandler.process_pull_request_webhook_data",
+                    new=AsyncMock(return_value=None),
+                ),
+                patch("asyncio.to_thread", side_effect=to_thread_sync),
+            ):
+                await webhook.process()
+
+                assert webhook.pr_base_ref == "new-target"
+                assert webhook.pr_base_sha == "new-target-live-sha"
+                assert webhook.pr_head_sha == "head-sha-from-payload"
                 assert webhook.pull_request is mock_pr
 
     @pytest.mark.asyncio

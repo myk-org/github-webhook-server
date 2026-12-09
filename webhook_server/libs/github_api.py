@@ -822,14 +822,19 @@ class GithubWebhook:
                 f"{self.log_prefix} Last commit: committer='{self.last_committer}' (ID: {self.last_committer_id})"
             )
 
-            # Store PR SHAs and base ref: prefer webhook payload SHAs (avoids race condition with live API),
-            # but always read base.ref from live pull_request to handle retargeted PRs or renamed base branches.
+            # Store PR SHAs and base ref: prefer webhook payload SHAs when the target branch is unchanged
+            # (avoids race condition with live API), but switch pr_base_sha to the live target branch's SHA
+            # if the PR was retargeted so pr_base_ref and pr_base_sha always belong to the same branch.
             if self.github_event == "pull_request":
-                self.pr_base_sha = self.hook_data["pull_request"]["base"]["sha"]
+                payload_base = self.hook_data["pull_request"]["base"]
                 self.pr_head_sha = self.hook_data["pull_request"]["head"]["sha"]
-                self.pr_base_ref = await github_api_call(
-                    lambda: pull_request.base.ref, logger=self.logger, log_prefix=self.log_prefix
+                live_base_ref, live_base_sha = await github_api_call(
+                    lambda: (pull_request.base.ref, pull_request.base.sha),
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
                 )
+                self.pr_base_ref = live_base_ref
+                self.pr_base_sha = payload_base["sha"] if payload_base["ref"] == live_base_ref else live_base_sha
             else:
                 self.pr_base_sha, self.pr_base_ref, self.pr_head_sha = await asyncio.gather(
                     github_api_call(lambda: pull_request.base.sha, logger=self.logger, log_prefix=self.log_prefix),

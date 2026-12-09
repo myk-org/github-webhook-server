@@ -823,7 +823,8 @@ class TestHelpers:
             assert stdout == ""
             assert stderr == ""
             mock_logger.error.assert_not_called()
-            mock_logger.debug.assert_called()
+            debug_messages = [c.args[0] for c in mock_logger.debug.call_args_list]
+            assert any("Failed to run" in msg and "rc: 1" in msg for msg in debug_messages)
 
     @pytest.mark.asyncio
     async def test_run_command_stderr(self):

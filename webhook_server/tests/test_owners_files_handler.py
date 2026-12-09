@@ -467,6 +467,58 @@ class TestOwnersFileHandler:
         ]
 
     @pytest.mark.asyncio
+    async def test_list_changed_files_empty_base_ref_uses_base_sha(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Empty pr_base_ref skips the merge-base check and diffs straight against pr_base_sha."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = ""
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+
+        with patch(
+            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
+        ) as mock_run_command:
+            mock_run_command.return_value = (True, "file1.py\n", "")
+
+            result = await owners_file_handler.list_changed_files()
+
+        assert result == ["file1.py"]
+        commands = [c.kwargs["command"] for c in mock_run_command.await_args_list]
+        assert commands == [f"git -C {tmp_path} diff --name-only base123abc...head456def"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_empty_base_ref_and_base_sha_falls_back_to_api(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Empty pr_base_ref and pr_base_sha leave no diff base; API fallback reads base.ref from the PR."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = ""
+        webhook.pr_base_sha = ""
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.number = 42
+        pull_request.head.sha = "head456def"
+        pull_request.base.ref = "main"
+        pull_request.get_files.return_value = [_pr_file("file1.py")]
+        webhook.pull_request = pull_request
+        owners_file_handler.repository.get_pull.return_value = _mock_live_pr("head456def", "main", 1)
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
+            result = await owners_file_handler.list_changed_files()
+
+        assert result == ["file1.py"]
+        mock_run_command.assert_not_called()
+        pull_request.get_files.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_list_changed_files_pr_base_ref_collision_with_pr_ref(
         self, owners_file_handler: OwnersFileHandler, tmp_path: Path
     ) -> None:
