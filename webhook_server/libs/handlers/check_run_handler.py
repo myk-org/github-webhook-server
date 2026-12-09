@@ -370,6 +370,22 @@ class CheckRunHandler:
         except (AttributeError, TypeError, ValueError):
             return False
 
+    def latest_server_can_be_merged_conclusion(self) -> str | None:
+        """Return the conclusion of the latest server-run can-be-merged check (plain value).
+
+        Must be called through `github_api_call` so every PyGithub read below is covered
+        by the retry policy. Picks the latest server-owned run by id independent of API
+        ordering.
+        """
+        check_runs = list(self.github_webhook.last_commit.get_check_runs())
+        server_runs = [
+            _check_run
+            for _check_run in check_runs
+            if _check_run.name == CAN_BE_MERGED_STR and self.is_server_check_run(_check_run)
+        ]
+        latest_run = max(server_runs, key=lambda _check_run: _check_run.id, default=None)
+        return latest_run.conclusion if latest_run is not None else None
+
     def server_owned_required_checks(self) -> set[str]:
         """Return the set of mandatory check names produced by this webhook server."""
         checks: set[str] = set()
@@ -456,7 +472,9 @@ class CheckRunHandler:
                         # can-be-merged event from a concurrent evaluation cannot squash-merge
                         # out from under /merge's configured merge method and SHA pin.
                         try:
-                            manual_lock_fd, _ = await self.acquire_manual_merge_lock(pr_number=pull_request.number)
+                            manual_lock_fd, manual_waited = await self.acquire_manual_merge_lock(
+                                pr_number=pull_request.number
+                            )
                         except OSError:
                             self.logger.exception(
                                 f"{self.log_prefix} Failed to acquire manual-merge lock for pull request "
@@ -487,6 +505,51 @@ class CheckRunHandler:
                                 if self.ctx:
                                     self.ctx.complete_step("check_run_handler")
                                 return False
+
+                            if manual_waited:
+                                # State may have changed while waiting for the manual /merge lock:
+                                # revalidate head SHA, automerge label, and latest server verdict.
+                                event_head_sha = _check_run.get("head_sha")
+                                if event_head_sha:
+                                    current_head_sha = await github_api_call(
+                                        lambda: pull_request.head.sha,
+                                        logger=self.logger,
+                                        log_prefix=self.log_prefix,
+                                    )
+                                    if current_head_sha != event_head_sha:
+                                        self.logger.info(
+                                            f"{self.log_prefix} Pull request #{pull_request.number} head moved "
+                                            "while waiting for manual merge lock, skipping auto-merge"
+                                        )
+                                        if self.ctx:
+                                            self.ctx.complete_step("check_run_handler")
+                                        return False
+
+                                if not await self.labels_handler.label_exists_in_pull_request(
+                                    label=AUTOMERGE_LABEL_STR, pull_request=pull_request
+                                ):
+                                    self.logger.info(
+                                        f"{self.log_prefix} {AUTOMERGE_LABEL_STR} label removed while waiting "
+                                        f"for manual merge lock on PR #{pull_request.number}, skipping auto-merge"
+                                    )
+                                    if self.ctx:
+                                        self.ctx.complete_step("check_run_handler")
+                                    return False
+
+                                latest_conclusion = await github_api_call(
+                                    self.latest_server_can_be_merged_conclusion,
+                                    logger=self.logger,
+                                    log_prefix=self.log_prefix,
+                                )
+                                if latest_conclusion != SUCCESS_STR:
+                                    self.logger.info(
+                                        f"{self.log_prefix} Latest server {CAN_BE_MERGED_STR} conclusion is "
+                                        f"{latest_conclusion!r} after waiting for manual merge lock on PR "
+                                        f"#{pull_request.number}, skipping auto-merge"
+                                    )
+                                    if self.ctx:
+                                        self.ctx.complete_step("check_run_handler")
+                                    return False
 
                             merge_status = await github_api_call(
                                 pull_request.merge,

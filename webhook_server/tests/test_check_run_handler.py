@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import Awaitable, Callable, Iterator
@@ -2244,15 +2245,18 @@ class TestCheckRunHandler:
 
         orig_sleep = asyncio.sleep
         wait_observed = asyncio.Event()
+        manual_released = False
 
         async def _fast_sleep(_delay: float) -> None:
             wait_observed.set()
             await orig_sleep(0)
 
         async def _release_after_wait() -> None:
+            nonlocal manual_released
             await wait_observed.wait()
             mock_pull_request.merged = True
             check_run_handler.release_manual_merge_lock(manual_fd)
+            manual_released = True
 
         release_task = asyncio.create_task(_release_after_wait())
         try:
@@ -2264,10 +2268,77 @@ class TestCheckRunHandler:
                     pull_request=mock_pull_request
                 )
         finally:
-            await release_task
+            if not release_task.done():
+                release_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release_task
+            else:
+                await release_task
+            if not manual_released:
+                check_run_handler.release_manual_merge_lock(manual_fd)
 
         assert result is False
         assert wait_observed.is_set()
+        mock_pull_request.merge.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_skips_when_check_failed_during_lock_wait(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge revalidates latest server can-be-merged conclusion after waiting on manual lock."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "head-sha-1"
+        mock_pull_request.head.sha = "head-sha-1"
+        mock_pull_request.merged = False
+
+        failed_run = Mock(spec=CheckRun)
+        failed_run.name = CAN_BE_MERGED_STR
+        failed_run.conclusion = FAILURE_STR
+        failed_run.id = 999
+        failed_run.app = Mock(id=12345)
+        check_run_handler.github_webhook.last_commit.get_check_runs.return_value = [failed_run]
+
+        with (
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            patch.object(
+                check_run_handler,
+                "acquire_manual_merge_lock",
+                new=AsyncMock(return_value=(789, True)),
+            ),
+            patch.object(check_run_handler, "release_manual_merge_lock") as mock_release,
+        ):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_release.assert_called_once_with(789)
+        mock_pull_request.merge.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["head_moved", "automerge_removed"])
+    async def test_process_pull_request_check_run_webhook_data_automerge_skips_on_stale_state_after_wait(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock, reason: str
+    ) -> None:
+        """Auto-merge skips if head SHA moved or automerge label was removed during manual lock wait."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "head-sha-1"
+        mock_pull_request.head.sha = "head-sha-2" if reason == "head_moved" else "head-sha-1"
+        mock_pull_request.merged = False
+        if reason == "automerge_removed":
+            check_run_handler.labels_handler.label_exists_in_pull_request = AsyncMock(side_effect=[True, False])
+
+        with (
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            patch.object(
+                check_run_handler,
+                "acquire_manual_merge_lock",
+                new=AsyncMock(return_value=(790, True)),
+            ),
+            patch.object(check_run_handler, "release_manual_merge_lock") as mock_release,
+        ):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_release.assert_called_once_with(790)
         mock_pull_request.merge.assert_not_called()
 
 
