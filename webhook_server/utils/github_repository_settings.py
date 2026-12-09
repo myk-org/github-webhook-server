@@ -5,6 +5,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import github
@@ -610,6 +611,19 @@ def collect_interrupted_check_runs(
     return interrupted_prs
 
 
+def _completed_run_sort_key(check_run: Any) -> tuple[datetime, int]:
+    """Return a UTC (completed_at, id) key matching GitHub's filter='latest' ordering."""
+    completed_at = getattr(check_run, "completed_at", None)
+    if isinstance(completed_at, datetime):
+        completed_utc = (
+            completed_at.replace(tzinfo=UTC) if completed_at.tzinfo is None else completed_at.astimezone(UTC)
+        )
+    else:
+        completed_utc = datetime.min.replace(tzinfo=UTC)
+    run_id = check_run.id if isinstance(check_run.id, int) else 0
+    return (completed_utc, run_id)
+
+
 def collect_repository_interrupted_check_runs(
     config_: Config,
     data: dict[str, Any],
@@ -711,11 +725,21 @@ def collect_repository_interrupted_check_runs(
             runs.sort(key=lambda cr: cr.id if isinstance(cr.id, int) else 0, reverse=True)
             newest = runs[0]
             newest_is_pending = newest.status in (IN_PROGRESS_STR, QUEUED_STR)
-            older_conclusion = (
-                "skipped"
-                if not newest_is_pending and newest.conclusion in NON_BLOCKING_CHECK_CONCLUSIONS
-                else "cancelled"
-            )
+            if not newest_is_pending:
+                completed_runs = [r for r in runs if r.status not in (IN_PROGRESS_STR, QUEUED_STR)]
+                latest_completed = max(completed_runs, key=_completed_run_sort_key)
+                # GitHub's filter="latest" picks the latest completed_at, so only skip older pending
+                # duplicates when both the highest-ID run and latest-completed run are non-blocking.
+                older_conclusion = (
+                    "skipped"
+                    if (
+                        newest.conclusion in NON_BLOCKING_CHECK_CONCLUSIONS
+                        and latest_completed.conclusion in NON_BLOCKING_CHECK_CONCLUSIONS
+                    )
+                    else "cancelled"
+                )
+            else:
+                older_conclusion = "cancelled"
             older_summary = (
                 "Superseded by a newer check run during startup recovery."
                 if newest_is_pending

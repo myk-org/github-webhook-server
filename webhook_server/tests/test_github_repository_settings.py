@@ -1,6 +1,7 @@
 """Tests for webhook_server.utils.github_repository_settings and github_repository_and_webhook_settings."""
 
 from concurrent.futures import Future
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -32,6 +33,7 @@ from webhook_server.utils.github_repository_and_webhook_settings import (
 from webhook_server.utils.github_repository_settings import (
     InterruptedCheckRun,
     InterruptedPullRequest,
+    _completed_run_sort_key,
     _get_github_repo_api,
     collect_interrupted_check_runs,
     collect_repository_interrupted_check_runs,
@@ -51,6 +53,9 @@ from webhook_server.utils.github_repository_settings import (
 from webhook_server.utils.helpers import TokenProbe
 
 _SCAN_DEFAULT: Any = object()
+_EARLIER_COMPLETED: datetime = datetime(2024, 5, 1, 12, 0, tzinfo=UTC)
+_LATER_COMPLETED_AWARE: datetime = datetime(2024, 5, 2, 12, 0, tzinfo=UTC)
+_LATER_COMPLETED_NAIVE: datetime = datetime(2024, 5, 2, 12, 0)
 
 
 def _make_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
@@ -1039,6 +1044,7 @@ def _make_check_run(
     *,
     app_id: int = 12345,
     conclusion: str | None = None,
+    completed_at: datetime | None = None,
     external_id: str | None = None,
     status: str = IN_PROGRESS_STR,
 ) -> Mock:
@@ -1050,6 +1056,7 @@ def _make_check_run(
     run.conclusion = conclusion
     run.app = Mock(id=app_id)
     run.external_id = external_id
+    run.completed_at = completed_at
     return run
 
 
@@ -1263,6 +1270,59 @@ class TestCollectInterruptedCheckRuns:
             assert concluded_kwargs["output"]["summary"] == (
                 "Superseded by a newer completed check run during startup recovery."
             )
+
+    @pytest.mark.parametrize(
+        ("later_run_conclusion", "later_run_completed_at", "expected_older_conclusion"),
+        [
+            pytest.param(FAILURE_STR, _LATER_COMPLETED_AWARE, "cancelled", id="later-completed-failure-cancels"),
+            pytest.param("success", _LATER_COMPLETED_AWARE, "skipped", id="later-completed-success-skips"),
+            pytest.param(FAILURE_STR, _LATER_COMPLETED_NAIVE, "cancelled", id="naive-completed-at-cancels"),
+        ],
+    )
+    def test_collect_repository_interrupted_check_runs_latest_completed_run_not_masked(
+        self,
+        later_run_conclusion: str,
+        later_run_completed_at: datetime,
+        expected_older_conclusion: str,
+    ) -> None:
+        """A higher-ID run completed as success with an earlier completed_at while a lower-ID run
+        completed with a later completed_at: the older pending duplicate is concluded as
+        `cancelled` (never `skipped`) unless both runs are non-blocking, so the later-completed
+        failure is never masked by the newer success."""
+        older_pending = _make_check_run("tox", 1, status=IN_PROGRESS_STR)
+        later_completed = _make_check_run(
+            "tox",
+            2,
+            status="completed",
+            conclusion=later_run_conclusion,
+            completed_at=later_run_completed_at,
+        )
+        newest_success = _make_check_run(
+            "tox", 3, status="completed", conclusion="success", completed_at=_EARLIER_COMPLETED
+        )
+
+        result = self._scan([older_pending, later_completed, newest_success])
+
+        assert result[0] is True
+        assert result[3] == []  # the highest-ID run is completed: nothing queued for recovery
+        newest_success.edit.assert_not_called()
+        later_completed.edit.assert_not_called()
+        concluded_kwargs = older_pending.edit.call_args.kwargs
+        assert concluded_kwargs["status"] == "completed"
+        assert concluded_kwargs["conclusion"] == expected_older_conclusion
+        assert concluded_kwargs["output"]["title"] == "tox superseded"
+
+    def test_completed_run_sort_key_compares_naive_aware_and_missing_timestamps(self) -> None:
+        """_completed_run_sort_key orders naive, tz-aware and missing completed_at values without TypeError."""
+        naive_run = _make_check_run(
+            "tox", 1, status="completed", conclusion=FAILURE_STR, completed_at=_LATER_COMPLETED_NAIVE
+        )
+        aware_run = _make_check_run("tox", 2, status="completed", conclusion="success", completed_at=_EARLIER_COMPLETED)
+        missing_run = _make_check_run("tox", 3, status="completed", conclusion="success", completed_at=None)
+
+        # Naive timestamps sort as UTC, missing ones sort oldest; no naive/aware mix ever raises
+        assert max([aware_run, naive_run, missing_run], key=_completed_run_sort_key) is naive_run
+        assert max([aware_run, missing_run], key=_completed_run_sort_key) is aware_run
 
     def test_collect_repository_interrupted_check_runs_circuit_breaker(self) -> None:
         """An already-recovered run is failed in place instead of being queued for re-execution."""

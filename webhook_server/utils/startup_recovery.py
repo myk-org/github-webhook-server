@@ -393,6 +393,7 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
             await _fail_unseeded_check_runs(item=item, logger=logger)
             return
 
+        cancelled = False
         try:
             if not getattr(github_webhook, "repository", None) or not getattr(
                 github_webhook, "repository_by_github_app", None
@@ -633,6 +634,7 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
                 await pull_request_handler.check_if_can_be_merged(pull_request=pull_request)
 
         except asyncio.CancelledError:
+            cancelled = True
             raise
         except Exception:
             github_webhook.logger.exception(
@@ -640,16 +642,17 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
             )
         finally:
             try:
-                await _conclude_remaining_check_runs(
-                    github_webhook=github_webhook,
-                    head_sha=item.head_sha,
-                    conclusion=FAILURE_STR,
-                    title="Startup recovery failed",
-                    summary=(
-                        "Automatic startup recovery did not produce a final result for this check run. "
-                        "Run `/retest` (or `/check-can-merge` for `can-be-merged`) to trigger it manually."
-                    ),
-                )
+                if not cancelled:
+                    await _conclude_remaining_check_runs(
+                        github_webhook=github_webhook,
+                        head_sha=item.head_sha,
+                        conclusion=FAILURE_STR,
+                        title="Startup recovery failed",
+                        summary=(
+                            "Automatic startup recovery did not produce a final result for this check run. "
+                            "Run `/retest` (or `/check-can-merge` for `can-be-merged`) to trigger it manually."
+                        ),
+                    )
             finally:
                 await github_webhook.cleanup()
 

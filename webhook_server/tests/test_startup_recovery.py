@@ -673,15 +673,20 @@ class TestRecoverInterruptedPullRequests:
         assert isinstance(exc_info, tuple) and len(exc_info) == 3
         assert exc_info[0] is RuntimeError
 
-    @pytest.mark.parametrize("cancel_point", ["seed", "body"], ids=["cancel-in-seed", "cancel-in-body"])
+    @pytest.mark.parametrize(
+        "cancel_point", ["seed", "clone", "body"], ids=["cancel-in-seed", "cancel-in-clone", "cancel-in-body"]
+    )
     async def test_cancelled_error_still_cleans_up_and_reraises(
         self, stack: dict[str, Mock], cancel_point: str
     ) -> None:
-        """CancelError at any stage concludes surviving runs (body case) and never skips cleanup."""
+        """CancelError at any stage re-raises and never skips cleanup, and the active check runs are
+        left unconcluded (no failure edit) so the restored manifest resumes them on the replacement worker."""
         item = _item([(TOX_STR, 1)])
         wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
         if cancel_point == "seed":
             wh.repository_by_github_app.get_check_run = Mock(side_effect=asyncio.CancelledError)
+        elif cancel_point == "clone":
+            wh._clone_repository = AsyncMock(side_effect=asyncio.CancelledError)
         else:
             stack["owners_file_cls"].return_value.initialize = AsyncMock(side_effect=asyncio.CancelledError)
 
@@ -692,9 +697,9 @@ class TestRecoverInterruptedPullRequests:
         ):
             await recover_interrupted_pull_requests([item])
 
-        if cancel_point == "body":
-            assert check_run_mocks[1].edit.call_args.kwargs["conclusion"] == FAILURE_STR
         wh.cleanup.assert_awaited_once()
+        for run in check_run_mocks.values():
+            run.edit.assert_not_called()
 
     async def test_cancelled_error_is_reraised(self, stack: dict[str, Mock]) -> None:
         item = _item([(TOX_STR, 1)])
