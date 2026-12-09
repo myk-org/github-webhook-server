@@ -228,10 +228,12 @@ Evaluates the merge requirements and reports which ones are still blocking the m
 
 Merges the PR immediately, **without** adding the `automerge` label, if the `can-be-merged` check run on the current
 head commit is green. It is a one-time action: the merge eligibility is evaluated only at the moment the command is
-sent. If `can-be-merged` is not green, the server comments that the PR cannot be merged and does nothing else — no
-label is added and no future merge is armed. Send `/merge` again once the check is green. The merge is pinned to the
-head commit whose `can-be-merged` run was validated — the PR head is re-verified from GitHub at command time, and
-if new commits were pushed, or the base branch advances
+sent. If the latest server `can-be-merged` run is not already green (for example, still in progress, queued, stale,
+missing, or following a same-comment `/approve` and `/merge`), the server re-evaluates `can-be-merged` live before
+deciding. If the live check still does not pass, the server comments that the PR cannot be merged and does nothing
+else — no label is added and no future merge is armed. Send `/merge` again once the check is green. The merge is
+pinned to the head commit whose `can-be-merged` run was validated — the PR head is re-verified from GitHub at command
+time, and if new commits were pushed, or the base branch advances
 before the merge lands, the merge is rejected and the server tells you to re-run `/check-can-merge` and send `/merge`
 again once it is green. Only check runs created by the server's own GitHub App count as the `can-be-merged`
 verdict — a job on the PR branch named `can-be-merged` cannot unlock the merge. Required labels

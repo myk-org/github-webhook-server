@@ -601,12 +601,15 @@ class IssueCommentHandler:
         Allowed only when every OWNERS dir matching the changed files explicitly sets
         `root-approvers: false` and the user is an approver of every one of those dirs —
         a PR touching dirs the user cannot approve is not mergeable by them. The merge is
-        evaluated once, at the moment the command is sent: if the `can-be-merged` check run
-        on the current head SHA is green, the PR is squash-merged immediately; otherwise a
-        comment is posted and nothing else happens — no label is added and no future merge
-        is armed. Never allowed on draft PRs. Opt-in: the command works only when
-        `allow-merge-command` is enabled for the repository (repo level or global). The PR is
-        merged with the method configured via `merge-command-method` (default: squash).
+        evaluated once, at the moment the command is sent: if the latest server `can-be-merged`
+        check run on the current head SHA is already green, the PR is merged immediately;
+        otherwise the server re-evaluates `check_if_can_be_merged` live to handle in-progress,
+        queued, stale, or missing runs (e.g. same-comment `/approve` + `/merge`). If the live
+        check still does not pass, a comment is posted and nothing else happens — no label is
+        added and no future merge is armed. Never allowed on draft PRs. Opt-in: the command
+        works only when `allow-merge-command` is enabled for the repository (repo level or
+        global). The PR is merged with the method configured via `merge-command-method`
+        (default: squash).
         """
         if not self.github_webhook.allow_merge_command:
             msg = (
@@ -716,12 +719,26 @@ class IssueCommentHandler:
             self._latest_server_can_be_merged_conclusion, logger=self.logger, log_prefix=self.log_prefix
         )
         if latest_conclusion != SUCCESS_STR:
-            msg = f"{CAN_BE_MERGED_STR} check is not green for the current head commit, not merging"
-            self.logger.info(f"{self.log_prefix} {msg}")
-            await github_api_call(
-                pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+            self.logger.info(
+                f"{self.log_prefix} Latest server {CAN_BE_MERGED_STR} conclusion is {latest_conclusion!r}, "
+                f"re-evaluating {CAN_BE_MERGED_STR} live"
             )
-            return
+            can_merge = await self.pull_request_handler.check_if_can_be_merged(pull_request=pull_request)
+            if not can_merge:
+                try:
+                    if await github_api_call(pull_request.is_merged, logger=self.logger, log_prefix=self.log_prefix):
+                        self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+                msg = f"{CAN_BE_MERGED_STR} check is not green for the current head commit, not merging"
+                self.logger.info(f"{self.log_prefix} {msg}")
+                await github_api_call(
+                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                )
+                return
 
         try:
             # Pin the merge to the head SHA whose check runs were validated: GitHub rejects

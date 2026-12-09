@@ -2025,9 +2025,9 @@ For more information, please refer to the project documentation or contact the m
                     log_prefix=self.log_prefix,
                 )
 
-    async def check_if_can_be_merged(self, pull_request: PullRequest) -> None:
+    async def check_if_can_be_merged(self, pull_request: PullRequest) -> bool:
         """
-        Check if PR can be merged and set the job for it
+        Check if PR can be merged and set the job for it.
 
         Check the following:
             None of the required status checks in progress.
@@ -2037,6 +2037,10 @@ For more information, please refer to the project documentation or contact the m
             PR status is not 'dirty'.
             PR has no changed requests from approvers.
             PR is not behind its base branch when branch protection requires up-to-date branches.
+
+        Returns:
+            True only when merge eligibility passes and `set_check_success` completes;
+            False otherwise (already merged, failure reasons present, or an error occurred).
         """
         if self.ctx:
             self.ctx.start_step("check_merge_eligibility")
@@ -2045,7 +2049,7 @@ For more information, please refer to the project documentation or contact the m
             self.logger.debug(f"{self.log_prefix} Pull request already merged")
             if self.ctx:
                 self.ctx.complete_step("check_merge_eligibility", can_merge=False, reason="already_merged")
-            return
+            return False
 
         output: CheckRunOutput = {
             "title": "Check if can be merged",
@@ -2156,7 +2160,7 @@ For more information, please refer to the project documentation or contact the m
                 self.logger.info(f"{self.log_prefix} Pull request can be merged")
                 if self.ctx:
                     self.ctx.complete_step("check_merge_eligibility", can_merge=True)
-                return
+                return True
 
             self.logger.debug(f"{self.log_prefix} cannot be merged: {failure_output}")
             output["text"] = failure_output
@@ -2176,6 +2180,8 @@ For more information, please refer to the project documentation or contact the m
             await self.check_run_handler.set_check_failure(name=CAN_BE_MERGED_STR, output=output)
             if self.ctx:
                 self.ctx.fail_step("check_merge_eligibility", ex, traceback.format_exc())
+
+        return False
 
     async def _check_if_pr_approved(self, labels: list[str]) -> str:
         self.logger.info(f"{self.log_prefix} Check if pull request is approved by pull request labels.")
