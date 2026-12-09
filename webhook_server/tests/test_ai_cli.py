@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from webhook_server.libs.ai_cli import get_ai_config
 
 
-class TestGetAiConfig:
-    """Test suite for get_ai_config function."""
-
-    def test_get_ai_config_returns_tuple(self) -> None:
-        result = get_ai_config({"ai-provider": "claude", "ai-model": "sonnet"})
-        assert result == ("claude", "sonnet")
-
-    def test_get_ai_config_returns_none_for_none(self) -> None:
-        assert get_ai_config(None) is None
-
-    def test_get_ai_config_returns_none_for_empty_dict(self) -> None:
-        assert get_ai_config({}) is None
-
-    def test_get_ai_config_partial_missing_model(self) -> None:
-        assert get_ai_config({"ai-provider": "claude"}) is None
-
-    def test_get_ai_config_partial_missing_provider(self) -> None:
-        assert get_ai_config({"ai-model": "sonnet"}) is None
+@pytest.mark.parametrize(
+    ("config_value", "expected"),
+    [
+        pytest.param({"ai-provider": "claude", "ai-model": "sonnet"}, ("claude", "sonnet"), id="complete"),
+        pytest.param(None, None, id="none"),
+        pytest.param({}, None, id="empty"),
+        pytest.param({"ai-provider": "claude"}, None, id="missing-model"),
+        pytest.param({"ai-model": "sonnet"}, None, id="missing-provider"),
+    ],
+)
+def test_get_ai_config(config_value: dict[str, Any] | None, expected: tuple[str, str] | None) -> None:
+    assert get_ai_config(config_value) == expected
