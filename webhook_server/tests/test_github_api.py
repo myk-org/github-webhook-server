@@ -1,24 +1,147 @@
-import asyncio
+import contextlib
 import logging
 import os
 import tempfile
-from collections.abc import Awaitable, Callable, Generator
-from pathlib import Path
+import threading
+from collections.abc import Awaitable, Callable, Generator, Iterator
+from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
-from github.GithubException import GithubException, UnknownObjectException
+from github import GithubException
+from github.GithubException import UnknownObjectException
 from simple_logger.logger import get_logger
 from starlette.datastructures import Headers
 
 from webhook_server.libs.exceptions import RepositoryNotFoundInConfigError
-from webhook_server.libs.github_api import GithubWebhook
+from webhook_server.libs.github_api import CountingRequester, GithubWebhook
 from webhook_server.libs.handlers.owners_files_handler import OwnersFileHandler
 from webhook_server.tests.conftest import TEST_GITHUB_TOKEN
+from webhook_server.utils import helpers as helpers_module
 from webhook_server.utils.constants import SECURITY_COMMITTER_IDENTITY_STR, SECURITY_SUSPICIOUS_PATHS_STR
 from webhook_server.utils.context import WebhookContext
 from webhook_server.utils.helpers import TokenProbe
+
+
+async def _inline_to_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run a to_thread target inline so mocks never reach a real worker thread."""
+    return fn(*args, **kwargs)
+
+
+@dataclass
+class _WebhookDeps:
+    config: Mock
+    github_api: Mock
+    repo: Mock
+    app_api: Mock
+    get_repo_api: Mock
+    get_apis: Mock
+
+
+@contextlib.contextmanager
+def _patched_webhook_deps(
+    *,
+    token: str = "token",
+    probe: TokenProbe | None = None,
+    repo: Mock | None = None,
+    app_api: Mock | None = None,
+    get_value_side_effect: Callable[..., Any] | None = None,
+    data_dir: str | None = None,
+    api_list: list[tuple[Mock, str]] | None = None,
+    github_api: Mock | None = None,
+    patch_color: bool = True,
+) -> Generator[_WebhookDeps]:
+    """Patch GithubWebhook constructor dependencies without nested 6-level with-pyramids."""
+    mock_github_api = github_api if github_api is not None else Mock()
+    if github_api is None:
+        mock_github_api.rate_limiting = [100, 5000]
+        mock_github_api.get_user.return_value = Mock(login="test-user")
+        mock_github_api.get_rate_limit.return_value.rate.remaining = 5000
+    mock_repo = repo if repo is not None else Mock()
+    if repo is None:
+        mock_repo.clone_url = "https://github.com/org/test-repo.git"
+        mock_repo.owner = Mock(login="test-owner")
+        mock_repo.get_git_tree.return_value.tree = []
+    mock_app_api = app_api if app_api is not None else Mock()
+    selected_probe = probe if probe is not None else TokenProbe(login="apiuser", remaining=5000, limit=5000)
+
+    with contextlib.ExitStack() as stack:
+        mock_config_cls = stack.enter_context(patch("webhook_server.libs.github_api.Config"))
+        mock_get_api = stack.enter_context(patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit"))
+        mock_get_repo_api = stack.enter_context(patch("webhook_server.libs.github_api.get_github_repo_api"))
+        mock_get_app_api = stack.enter_context(patch("webhook_server.libs.github_api.get_repository_github_app_api"))
+        if patch_color:
+            stack.enter_context(
+                patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix", return_value="test-repo")
+            )
+        mock_get_apis = stack.enter_context(patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config"))
+
+        cfg = mock_config_cls.return_value
+        cfg.repository = True
+        cfg.repository_local_data.return_value = {}
+        if data_dir is not None:
+            cfg.data_dir = data_dir
+        if get_value_side_effect is not None:
+            cfg.get_value.side_effect = get_value_side_effect
+        mock_get_api.return_value = (mock_github_api, token, selected_probe)
+        mock_get_repo_api.return_value = mock_repo
+        mock_get_app_api.return_value = mock_app_api
+        mock_get_apis.return_value = api_list if api_list is not None else []
+        yield _WebhookDeps(
+            config=cfg,
+            github_api=mock_github_api,
+            repo=mock_repo,
+            app_api=mock_app_api,
+            get_repo_api=mock_get_repo_api,
+            get_apis=mock_get_apis,
+        )
+
+
+def _mock_pr(
+    *,
+    number: int = 42,
+    head_sha: str = "abc123",
+    base_ref: str = "main",
+    base_sha: str = "base123",
+    state: str = "open",
+) -> Mock:
+    pr = Mock()
+    pr.number = number
+    pr.title = "Test PR"
+    pr.draft = False
+    pr.state = state
+    pr.user.login = "testuser"
+    pr.base.ref = base_ref
+    pr.base.sha = base_sha
+    pr.head.sha = head_sha
+    pr.get_commits.return_value = [Mock()]
+    pr.get_files.return_value = []
+    return pr
+
+
+def _manifest_webhook_patches() -> contextlib.AbstractContextManager[Any]:
+    """Context manager for tests using the manifest config fixture directory."""
+    mock_api = Mock()
+    mock_api.rate_limiting = [100, 5000]
+    mock_api.get_user.return_value = Mock(login="test-user")
+    mock_api.get_rate_limit.return_value = Mock(rate=Mock(remaining=4990))
+    mock_repo = Mock()
+    mock_repo.clone_url = "https://github.com/test/repo.git"
+    stack = contextlib.ExitStack()
+    stack.enter_context(patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}))
+    stack.enter_context(patch("webhook_server.libs.github_api.get_github_repo_api", return_value=mock_repo))
+    stack.enter_context(patch("webhook_server.libs.github_api.get_repository_github_app_api", return_value=Mock()))
+    stack.enter_context(
+        patch(
+            "webhook_server.libs.github_api.get_api_with_highest_rate_limit",
+            return_value=(mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000)),
+        )
+    )
+    stack.enter_context(patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config", return_value=[]))
+    stack.enter_context(patch("webhook_server.libs.config.Config.repository_local_data", return_value={}))
+    stack.enter_context(patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=()))
+    return stack
 
 
 class TestGithubWebhook:
@@ -26,7 +149,6 @@ class TestGithubWebhook:
 
     @pytest.fixture
     def webhook_headers(self) -> Headers:
-        """Standard webhook headers for testing."""
         return Headers({
             "X-GitHub-Event": "pull_request",
             "X-GitHub-Delivery": "test-delivery-123",
@@ -35,7 +157,6 @@ class TestGithubWebhook:
 
     @pytest.fixture
     def pull_request_payload(self) -> dict[str, Any]:
-        """Pull request webhook payload."""
         return {
             "action": "opened",
             "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
@@ -49,17 +170,7 @@ class TestGithubWebhook:
         }
 
     @pytest.fixture
-    def push_payload(self) -> dict[str, Any]:
-        """Push webhook payload for tag push (the only push type that triggers cloning)."""
-        return {
-            "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
-            "ref": "refs/tags/v1.0.0",
-            "commits": [{"id": "abc123", "message": "Test commit", "author": {"name": "Test User"}}],
-        }
-
-    @pytest.fixture
     def issue_comment_payload(self) -> dict[str, Any]:
-        """Issue comment webhook payload."""
         return {
             "action": "created",
             "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
@@ -69,1356 +180,437 @@ class TestGithubWebhook:
 
     @pytest.fixture
     def minimal_hook_data(self) -> dict[str, Any]:
-        return {
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-            "number": 1,
-        }
+        return {"repository": {"name": "test-repo", "full_name": "org/test-repo"}, "number": 1}
 
     @pytest.fixture
     def minimal_headers(self) -> Headers:
         return Headers({"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "abc"})
 
     @pytest.fixture
-    def logger(self):
+    def logger(self) -> logging.Logger:
         return get_logger(name="test")
 
     @pytest.fixture
-    def to_thread_sync(self) -> Callable[..., Awaitable[object]]:
-        """Async helper to make asyncio.to_thread awaitable while executing inline."""
-
-        async def _to_thread_sync(fn: Callable[..., object], *args: object, **kwargs: object) -> object:
-            return fn(*args, **kwargs)
-
-        return _to_thread_sync
-
-    @pytest.fixture
     def get_value_side_effect(self) -> Callable[..., object]:
-        """Side effect function for Config.get_value mock in clone tests."""
+        defaults: dict[str, Any] = {
+            "mask-sensitive-data": True,
+            "container": {},
+            "pypi": {},
+            "tox": {},
+            "verified-job": True,
+            "custom-check-runs": [],
+        }
 
-        def _get_value_side_effect(value: str, *_args: object, **_kwargs: object) -> bool | dict[str, object] | None:
-            if value == "mask-sensitive-data":
-                return True
-            if value == "container":
-                return {}
-            if value == "pypi":
-                return {}
-            if value == "tox":
-                return {}
-            if value == "verified-job":
-                return True
-            if value == "custom-check-runs":
-                return []
-            return None
+        def _get_value_side_effect(value: str, *_args: object, **_kwargs: object) -> Any:
+            return defaults.get(value)
 
         return _get_value_side_effect
 
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_init_success(
-        self,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ):
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock(name="repo_api")
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+    def test_init_success_populates_attributes_and_apis(
+        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers, logger: logging.Logger
+    ) -> None:
+        probe = TokenProbe(login="apiuser", remaining=5000, limit=5000, user_id=123456)
+        with _patched_webhook_deps(probe=probe) as deps:
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+
         assert gh.repository_name == "test-repo"
         assert gh.repository_full_name == "org/test-repo"
-        assert hasattr(gh, "repository")
-        assert hasattr(gh, "repository_by_github_app")
+        assert gh.github_event == "pull_request"
+        assert gh.x_github_delivery == "abc"
+        assert gh.api_user == "apiuser"
+        assert gh.api_user_id == 123456
+        assert gh.token == "token"
         assert gh.log_prefix
+        assert deps.get_repo_api.call_count == 2
+        assert gh.repository is deps.repo
+        assert gh.repository_by_github_app is deps.repo
 
     @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_init_sets_api_user_id_from_probe(
+    def test_init_missing_repo_raises(
         self,
-        mock_color: Mock,
-        mock_get_app_api: Mock,
-        mock_get_repo_api: Mock,
-        mock_get_api: Mock,
         mock_config: Mock,
         minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
         logger: logging.Logger,
     ) -> None:
-        """Test that GithubWebhook.__init__ sets api_user_id from selected_probe.user_id."""
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (
-            Mock(),
-            "token",
-            TokenProbe(login="apiuser", remaining=5000, limit=5000, user_id=123456),
-        )
-        mock_get_repo_api.return_value = Mock(name="repo_api")
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-        assert gh.api_user == "apiuser"
-        assert gh.api_user_id == 123456
-
-    @patch("webhook_server.libs.github_api.Config")
-    def test_init_missing_repo(self, mock_config, minimal_hook_data, minimal_headers, logger):
         mock_config.return_value.repository = "repo"
         mock_config.return_value.repository_data = {}
         with pytest.raises(RepositoryNotFoundInConfigError):
             GithubWebhook(minimal_hook_data, minimal_headers, logger)
 
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_init_no_api_token(self, mock_color, mock_get_api, mock_config, minimal_hook_data, minimal_headers, logger):
-        mock_config.return_value.repository = True
-        mock_get_api.return_value = (None, None, None)
-        mock_color.return_value = "test-repo"
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-        assert not hasattr(gh, "repository")
-
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_init_no_github_app_api(
-        self, mock_color, mock_get_repo_api, mock_get_api, mock_config, minimal_hook_data, minimal_headers, logger
-    ):
-        mock_config.return_value.repository = True
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-        with patch("webhook_server.libs.github_api.get_repository_github_app_api", return_value=None):
-            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-            assert hasattr(gh, "repository")
-            assert not hasattr(gh, "repository_by_github_app")
-
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_init_no_repository_objects(
-        self,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ):
-        mock_config.return_value.repository = True
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = None
-        mock_get_app_api.return_value = None
-        mock_color.return_value = "test-repo"
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-        assert not hasattr(gh, "repository_by_github_app")
-
-    @patch("webhook_server.libs.github_api.PullRequest")
-    @patch("webhook_server.libs.github_api.PushHandler")
-    @patch("webhook_server.libs.github_api.IssueCommentHandler")
-    @patch("webhook_server.libs.github_api.PullRequestHandler")
-    @patch("webhook_server.libs.github_api.PullRequestReviewHandler")
-    @patch("webhook_server.libs.github_api.CheckRunHandler")
-    @patch("webhook_server.libs.github_api.OwnersFileHandler")
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_process_ping_event(
-        self,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        mock_owners,
-        mock_checkrun,
-        mock_review,
-        mock_pr_handler,
-        mock_issue,
-        mock_push,
-        mock_pr,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ):
-        mock_config.return_value.repository = True
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-        headers = Headers({"X-GitHub-Event": "ping", "X-GitHub-Delivery": "abc"})
-        gh = GithubWebhook(minimal_hook_data, headers, logger)
-        result = asyncio.run(gh.process())
-        assert result is None
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.handlers.pull_request_handler.PullRequestHandler.process_pull_request_webhook_data")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=())
-    async def test_process_pull_request_event(
-        self,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_process_pr: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_api: Mock,
-        pull_request_payload: dict[str, Any],
-        webhook_headers: Headers,
-    ) -> None:
-        """Test processing pull_request event."""
-        # Mock GitHub API to prevent network calls
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-        mock_repo_local_data.return_value = {}
-        mock_process_pr.return_value = None
-
-        webhook = GithubWebhook(hook_data=pull_request_payload, headers=webhook_headers, logger=Mock())
-
-        # Mock get_pull_request to return a valid pull request object
-        mock_pr = Mock()
-        mock_pr.draft = False  # Not a draft, so processing should continue
-        mock_pr.user.login = "testuser"  # Mock PR user
-        mock_pr.base.ref = "main"  # Mock base reference
-        mock_commit = Mock()  # Mock commit object
-        mock_pr.get_commits.return_value = [mock_commit]  # Return iterable list
-        mock_file = Mock()
-        mock_file.filename = "test_file.py"
-        mock_pr.get_files.return_value = [mock_file]  # Return iterable list of files
-
-        # Mock the repository git tree operations for owners file handler
-        mock_tree = Mock()
-        mock_tree_element = Mock()
-        mock_tree_element.path = "OWNERS"
-        mock_tree_element.type = "blob"
-        mock_tree.tree = [mock_tree_element]  # Make tree.tree iterable
-
-        with (
-            patch.object(webhook, "get_pull_request", return_value=mock_pr),
-            patch.object(webhook.repository, "get_git_tree", return_value=mock_tree),
-            patch.object(
-                webhook.repository,
-                "get_contents",
-                return_value=Mock(decoded_content=b"approvers:\n  - user1\nreviewers:\n  - user2"),
+    @pytest.mark.parametrize(
+        ("api_tuple", "repo_obj", "app_api", "has_repo", "repo_is_none", "has_app_repo"),
+        [
+            pytest.param((None, None, None), Mock(), Mock(), False, False, False, id="no-api-token"),
+            pytest.param(
+                (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000)),
+                Mock(),
+                None,
+                True,
+                False,
+                False,
+                id="no-github-app-api",
             ),
-            patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
-            patch.object(
-                OwnersFileHandler,
-                "initialize",
-                new=AsyncMock(return_value=None),
+            pytest.param(
+                (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000)),
+                None,
+                None,
+                True,
+                True,
+                False,
+                id="no-repository-objects",
             ),
-        ):
-            await webhook.process()
-            mock_process_pr.assert_called_once()
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.handlers.push_handler.PushHandler.process_push_webhook_data")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=())
-    async def test_process_push_event(
+        ],
+    )
+    def test_init_missing_api_or_repo_objects(
         self,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_process_push: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_api: Mock,
-        mock_get_repo: Mock,
-        push_payload: dict[str, Any],
+        minimal_hook_data: dict[str, Any],
+        minimal_headers: Headers,
+        logger: logging.Logger,
+        api_tuple: tuple[Any, Any, Any],
+        repo_obj: Mock | None,
+        app_api: Mock | None,
+        has_repo: bool,
+        repo_is_none: bool,
+        has_app_repo: bool,
     ) -> None:
-        """Test processing tag push event triggers cloning and PushHandler."""
-        # Mock GitHub API to prevent network calls
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        # Mock repository with proper clone_url
-        mock_repository = Mock()
-        mock_repository.clone_url = "https://github.com/test/repo.git"
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_get_repo.return_value = mock_repository
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-        mock_repo_local_data.return_value = {}
-        mock_process_push.return_value = None
-
-        headers = Headers({"X-GitHub-Event": "push"})
-        webhook = GithubWebhook(hook_data=push_payload, headers=headers, logger=Mock())
-
-        with patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)):
-            await webhook.process()
-        mock_process_push.assert_called_once()
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.handlers.issue_comment_handler.IssueCommentHandler.process_comment_webhook_data")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=())
-    async def test_process_issue_comment_event(
-        self,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_process_comment: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_api: Mock,
-        issue_comment_payload: dict[str, Any],
-    ) -> None:
-        """Test processing issue_comment event."""
-        # Mock GitHub API to prevent network calls
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-        mock_repo_local_data.return_value = {}
-        mock_process_comment.return_value = None
-
-        headers = Headers({"X-GitHub-Event": "issue_comment"})
-        webhook = GithubWebhook(hook_data=issue_comment_payload, headers=headers, logger=Mock())
-
-        # Mock get_pull_request to return a valid pull request object
-        mock_pr = Mock()
-        mock_pr.draft = False  # Not a draft, so processing should continue
-        mock_pr.user.login = "testuser"  # Mock PR user
-        mock_pr.base.ref = "main"  # Mock base reference
-        mock_commit = Mock()  # Mock commit object
-        mock_pr.get_commits.return_value = [mock_commit]  # Return iterable list
-        mock_file = Mock()
-        mock_file.filename = "test_file.py"
-        mock_pr.get_files.return_value = [mock_file]  # Return iterable list of files
-
-        # Mock the repository git tree operations for owners file handler
-        mock_tree = Mock()
-        mock_tree_element = Mock()
-        mock_tree_element.path = "OWNERS"
-        mock_tree_element.type = "blob"
-        mock_tree.tree = [mock_tree_element]  # Make tree.tree iterable
-
         with (
-            patch.object(webhook, "get_pull_request", return_value=mock_pr),
-            patch.object(webhook.repository, "get_git_tree", return_value=mock_tree),
-            patch.object(
-                webhook.repository,
-                "get_contents",
-                return_value=Mock(decoded_content=b"approvers:\n  - user1\nreviewers:\n  - user2"),
-            ),
-            patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
-            patch.object(
-                OwnersFileHandler,
-                "initialize",
-                new=AsyncMock(return_value=None),
-            ),
+            patch("webhook_server.libs.github_api.Config") as mock_config,
+            patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit", return_value=api_tuple),
+            patch("webhook_server.libs.github_api.get_github_repo_api", return_value=repo_obj),
+            patch("webhook_server.libs.github_api.get_repository_github_app_api", return_value=app_api),
+            patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix", return_value="test-repo"),
         ):
-            await webhook.process()
-            mock_process_comment.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_pr_sha_storage_from_webhook_payload(
-        self,
-        pull_request_payload: dict[str, Any],
-        webhook_headers: Headers,
-        to_thread_sync: Callable[..., Awaitable[object]],
-    ) -> None:
-        """Test pr_base_sha/pr_head_sha use payload SHAs when the target branch is unchanged."""
-        pull_request_payload["pull_request"]["base"]["sha"] = "base-sha-from-payload"
-        pull_request_payload["pull_request"]["head"]["sha"] = "head-sha-from-payload"
-        pull_request_payload["pull_request"]["base"]["ref"] = "main"
-
-        with (
-            patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}),
-            patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_api_rate_limit,
-            patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_repo_api,
-            patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config") as mock_get_apis,
-            patch("webhook_server.libs.config.Config.repository_local_data") as mock_repo_local_data,
-            patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=()),
-        ):
-            mock_api = Mock()
-            mock_api.rate_limiting = [100, 5000]
-            mock_user = Mock()
-            mock_user.login = "test-user"
-            mock_api.get_user.return_value = mock_user
-            mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-            mock_repo_api.return_value = Mock()
-            mock_get_apis.return_value = []
-            mock_repo_local_data.return_value = {}
-
-            webhook = GithubWebhook(hook_data=pull_request_payload, headers=webhook_headers, logger=Mock())
-
-            mock_pr = Mock()
-            mock_pr.draft = False
-            mock_pr.user.login = "testuser"
-            mock_pr.base.ref = "main"
-            mock_pr.base.sha = "api-base-sha-should-not-be-used"
-            mock_pr.head.sha = "api-head-sha-should-not-be-used"
-            mock_commit = Mock()
-            mock_pr.get_commits.return_value = [mock_commit]
-
-            with (
-                patch.object(webhook, "get_pull_request", return_value=mock_pr),
-                patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
-                patch.object(OwnersFileHandler, "initialize", new=AsyncMock(return_value=None)),
-                patch(
-                    "webhook_server.libs.handlers.pull_request_handler.PullRequestHandler.process_pull_request_webhook_data",
-                    new=AsyncMock(return_value=None),
-                ),
-                patch("asyncio.to_thread", side_effect=to_thread_sync),
-            ):
-                await webhook.process()
-
-                assert webhook.pr_base_sha == "base-sha-from-payload"
-                assert webhook.pr_head_sha == "head-sha-from-payload"
-                assert webhook.pr_base_ref == "main"
-                assert webhook.pull_request is mock_pr
-
-    @pytest.mark.asyncio
-    async def test_pr_sha_storage_retargeted_pr_uses_live_base_ref_and_sha(
-        self,
-        pull_request_payload: dict[str, Any],
-        webhook_headers: Headers,
-        to_thread_sync: Callable[..., Awaitable[object]],
-    ) -> None:
-        """Retargeted PR: live base ref/sha win over stale payload values; head SHA stays from payload."""
-        pull_request_payload["pull_request"]["base"]["ref"] = "old-target"
-        pull_request_payload["pull_request"]["base"]["sha"] = "old-target-sha"
-        pull_request_payload["pull_request"]["head"]["sha"] = "head-sha-from-payload"
-
-        with (
-            patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}),
-            patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_api_rate_limit,
-            patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_repo_api,
-            patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config") as mock_get_apis,
-            patch("webhook_server.libs.config.Config.repository_local_data") as mock_repo_local_data,
-            patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=()),
-        ):
-            mock_api = Mock()
-            mock_api.rate_limiting = [100, 5000]
-            mock_user = Mock()
-            mock_user.login = "test-user"
-            mock_api.get_user.return_value = mock_user
-            mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-            mock_repo_api.return_value = Mock()
-            mock_get_apis.return_value = []
-            mock_repo_local_data.return_value = {}
-
-            webhook = GithubWebhook(hook_data=pull_request_payload, headers=webhook_headers, logger=Mock())
-
-            mock_pr = Mock()
-            mock_pr.draft = False
-            mock_pr.user.login = "testuser"
-            mock_pr.base.ref = "new-target"
-            mock_pr.base.sha = "new-target-live-sha"
-            mock_pr.head.sha = "api-head-sha-should-not-be-used"
-            mock_commit = Mock()
-            mock_pr.get_commits.return_value = [mock_commit]
-
-            with (
-                patch.object(webhook, "get_pull_request", return_value=mock_pr),
-                patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
-                patch.object(OwnersFileHandler, "initialize", new=AsyncMock(return_value=None)),
-                patch(
-                    "webhook_server.libs.handlers.pull_request_handler.PullRequestHandler.process_pull_request_webhook_data",
-                    new=AsyncMock(return_value=None),
-                ),
-                patch("asyncio.to_thread", side_effect=to_thread_sync),
-            ):
-                await webhook.process()
-
-                assert webhook.pr_base_ref == "new-target"
-                assert webhook.pr_base_sha == "new-target-live-sha"
-                assert webhook.pr_head_sha == "head-sha-from-payload"
-                assert webhook.pull_request is mock_pr
-
-    @pytest.mark.asyncio
-    async def test_pr_sha_storage_fallback_for_non_pr_events(self, issue_comment_payload: dict[str, Any]) -> None:
-        """Test that pr_base_sha/pr_head_sha fall back to API for non-pull_request events.
-
-        issue_comment payloads have no top-level 'pull_request' dict with SHAs,
-        so the code must fall back to the PullRequest object's base.sha/head.sha.
-        """
-        with (
-            patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}),
-            patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_api_rate_limit,
-            patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_repo_api,
-            patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config") as mock_get_apis,
-            patch("webhook_server.libs.config.Config.repository_local_data") as mock_repo_local_data,
-            patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=()),
-        ):
-            mock_api = Mock()
-            mock_api.rate_limiting = [100, 5000]
-            mock_user = Mock()
-            mock_user.login = "test-user"
-            mock_api.get_user.return_value = mock_user
-            mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-            mock_repo_api.return_value = Mock()
-            mock_get_apis.return_value = []
-            mock_repo_local_data.return_value = {}
-
-            headers = Headers({"X-GitHub-Event": "issue_comment"})
-            webhook = GithubWebhook(hook_data=issue_comment_payload, headers=headers, logger=Mock())
-
-            mock_pr = Mock()
-            mock_pr.draft = False
-            mock_pr.user.login = "testuser"
-            # These API values SHOULD be used (no payload values for issue_comment)
-            mock_pr.base.ref = "api-base-ref-fallback"
-            mock_pr.base.sha = "api-base-sha-fallback"
-            mock_pr.head.sha = "api-head-sha-fallback"
-            mock_commit = Mock()
-            mock_pr.get_commits.return_value = [mock_commit]
-
-            with (
-                patch.object(webhook, "get_pull_request", return_value=mock_pr),
-                patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
-                patch.object(OwnersFileHandler, "initialize", new=AsyncMock(return_value=None)),
-                patch(
-                    "webhook_server.libs.handlers.issue_comment_handler.IssueCommentHandler.process_comment_webhook_data",
-                    new=AsyncMock(return_value=None),
-                ),
-            ):
-                await webhook.process()
-
-                # Verify SHAs and base ref came from API fallback (no payload values for issue_comment)
-                assert webhook.pr_base_sha == "api-base-sha-fallback"
-                assert webhook.pr_head_sha == "api-head-sha-fallback"
-                assert webhook.pr_base_ref == "api-base-ref-fallback"
-                assert webhook.pull_request is mock_pr
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=())
-    async def test_process_unsupported_event(
-        self,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_api: Mock,
-        pull_request_payload: dict[str, Any],
-    ) -> None:
-        """Test processing of unsupported event types."""
-        # Mock GitHub API to prevent network calls
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-        mock_repo_local_data.return_value = {}
-
-        headers = Headers({"X-GitHub-Event": "unsupported_event"})
-        webhook = GithubWebhook(hook_data=pull_request_payload, headers=headers, logger=Mock())
-
-        # Should not raise an exception, just skip processing
-        await webhook.process()
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=[])
-    @patch("webhook_server.libs.github_api.get_github_app_slug", return_value="manage-repositories-app")
-    async def test_process_initializes_app_bot_login_from_slug(
-        self,
-        mock_get_slug: Mock,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_github_app_api: Mock,
-        mock_repo_api: Mock,
-        pull_request_payload: dict[str, Any],
-    ) -> None:
-        """Test app_bot_login is initialized from get_github_app_slug."""
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_repo_github_app_api.return_value = Mock()
-        mock_get_apis.return_value = []
-        mock_repo_local_data.return_value = {}
-
-        headers = Headers({"X-GitHub-Event": "unsupported_event"})
-        webhook = GithubWebhook(hook_data=pull_request_payload, headers=headers, logger=Mock())
-        webhook.app_bot_login = ""
-
-        await webhook.process()
-        assert webhook.app_bot_login == "manage-repositories-app[bot]"
-        mock_api.get_user.assert_not_called()
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=[])
-    @patch("webhook_server.libs.github_api.get_github_app_slug", return_value="other-app")
-    async def test_process_app_bot_login_skips_when_already_set(
-        self,
-        mock_get_slug: Mock,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_github_app_api: Mock,
-        mock_repo_api: Mock,
-        pull_request_payload: dict[str, Any],
-    ) -> None:
-        """Test app_bot_login is not overwritten when already set."""
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_repo_github_app_api.return_value = Mock()
-        mock_get_apis.return_value = []
-        mock_repo_local_data.return_value = {}
-
-        headers = Headers({"X-GitHub-Event": "unsupported_event"})
-        webhook = GithubWebhook(hook_data=pull_request_payload, headers=headers, logger=Mock())
-        webhook.app_bot_login = "existing-app[bot]"
-
-        await webhook.process()
-        assert webhook.app_bot_login == "existing-app[bot]"
-        mock_get_slug.assert_not_called()
-        mock_api.get_user.assert_not_called()
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=[])
-    @patch("webhook_server.libs.github_api.get_github_app_slug", side_effect=Exception("PEM not found"))
-    async def test_process_app_bot_login_handles_slug_failure(
-        self,
-        mock_get_slug: Mock,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_github_app_api: Mock,
-        mock_repo_api: Mock,
-        pull_request_payload: dict[str, Any],
-    ) -> None:
-        """Test app_bot_login handles slug retrieval failure gracefully."""
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_repo_github_app_api.return_value = Mock()
-        mock_get_apis.return_value = []
-        mock_repo_local_data.return_value = {}
-
-        headers = Headers({"X-GitHub-Event": "unsupported_event"})
-        mock_logger = Mock()
-        webhook = GithubWebhook(hook_data=pull_request_payload, headers=headers, logger=mock_logger)
-        webhook.app_bot_login = ""
-
-        await webhook.process()
-        assert webhook.app_bot_login == ""
-        mock_logger.exception.assert_called_once()
-        mock_api.get_user.assert_not_called()
-
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    @patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config")
-    def test_event_filtering_by_configuration(
-        self,
-        mock_get_apis,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ) -> None:
-        """Test that events are filtered based on repository configuration."""
-        # Mock GitHub API to prevent network calls
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-
-        webhook = GithubWebhook(hook_data=minimal_hook_data, headers=minimal_headers, logger=Mock())
-
-        # The test config includes pull_request in events list, so should be processed
-        assert webhook.repository_name == "test-repo"
-
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    @patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config")
-    def test_webhook_data_extraction(
-        self,
-        mock_get_apis,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ) -> None:
-        """Test that webhook data is properly extracted."""
-        # Mock GitHub API to prevent network calls
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-
-        webhook = GithubWebhook(hook_data=minimal_hook_data, headers=minimal_headers, logger=Mock())
-
-        # Verify data extraction
-        assert webhook.repository_name == "test-repo"
-        assert webhook.repository_full_name == "org/test-repo"
-        assert webhook.github_event == "pull_request"
-        assert webhook.x_github_delivery == "abc"
-
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    @patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config")
-    def test_api_rate_limit_selection(
-        self,
-        mock_get_apis,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ) -> None:
-        """Test that API with highest rate limit is selected."""
-        # Mock GitHub API to prevent network calls
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-
-        webhook = GithubWebhook(hook_data=minimal_hook_data, headers=minimal_headers, logger=Mock())
-
-        # Verify API selection
-        assert webhook.api_user == "apiuser"
-        assert webhook.token == "token"
-
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    @patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config")
-    def test_repository_api_initialization(
-        self,
-        mock_get_apis,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ) -> None:
-        """Test that repository API is properly initialized."""
-        # Mock GitHub API to prevent network calls
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-
-        webhook = GithubWebhook(hook_data=minimal_hook_data, headers=minimal_headers, logger=Mock())
-
-        # Should be called twice: once for main repo, once for github app repo
-        assert mock_get_repo_api.call_count == 2
-        assert webhook.repository_by_github_app == mock_get_repo_api.return_value
-
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    @patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config")
-    def test_init_failed_repository_objects(
-        self,
-        mock_get_apis,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ) -> None:
-        """Test initialization when both repository objects fail to be created."""
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = None
-        mock_get_app_api.return_value = None
-        mock_color.return_value = "test-repo"
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-        # Should have repository attribute but not repository_by_github_app
-        assert gh.repository is None
-        assert not hasattr(gh, "repository_by_github_app")
-
-    @pytest.mark.asyncio
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    @patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config")
-    async def test_get_api_users(
-        self,
-        mock_get_apis,
-        mock_color,
-        mock_get_app_api,
-        mock_get_repo_api,
-        mock_get_api,
-        mock_config,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ) -> None:
-        """Test the get_api_users method."""
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-
-        def get_value_side_effect(value, *args, **kwargs):
-            if value == "auto-verified-and-merged-users":
-                return []
-            if value == "container":
-                return {}
-            if value == "can-be-merged-required-labels":
-                return []
-            if value == "set-auto-merge-prs":
-                return []
-            if value == "minimum-lgtm":
-                return 0
-            if value == "create-issue-for-new-pr":
-                return True
-            if value == "pypi":
-                return {}
-            if value == "tox":
-                return {}
-            if value == "slack-webhook-url":
-                return ""
-            if value == "conventional-title":
-                return ""
-            if value == "tox-python-version":
-                return ""
-            if value == "verified-job":
-                return True
-            if value == "pre-commit":
-                return False
-            if value == "github-app-id":
-                return ""
-            if value == "custom-check-runs":
-                return []
-            return None
-
-        mock_config.return_value.get_value.side_effect = get_value_side_effect
-        # Use a valid rate limit (not 60)
-        mock_api = Mock()
-        mock_api.rate_limiting = [5000, 5000]  # Valid rate limit
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-        mock_get_apis.return_value = [(mock_api, TEST_GITHUB_TOKEN)]
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-        api_users = await gh.get_api_users()
-        gh.auto_verified_and_merged_users.extend(user for user in api_users if user is not None)
-        assert "test-user" in gh.auto_verified_and_merged_users
-
-    @patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.Config")
-    def test_prepare_log_prefix_with_color_file(
-        self,
-        mock_config,
-        mock_get_api,
-        mock_get_repo_api,
-        mock_get_app_api,
-        mock_get_apis,
-        minimal_hook_data,
-        minimal_headers,
-        logger,
-    ) -> None:
-        """Test prepare_log_prefix with repository color functionality."""
-        with tempfile.TemporaryDirectory() as temp_dir:
             mock_config.return_value.repository = True
             mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.data_dir = temp_dir
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
 
-            mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-            mock_get_repo_api.return_value = Mock()
-            mock_get_app_api.return_value = Mock()
+        assert hasattr(gh, "repository") is has_repo
+        if has_repo:
+            assert (gh.repository is None) is repo_is_none
+        assert hasattr(gh, "repository_by_github_app") is has_app_repo
 
-            # Create proper mock API objects
-            mock_api1 = Mock()
-            mock_api1.rate_limiting = [0, 5000]
-            mock_api1.get_user.return_value.login = "user1"
-            mock_api2 = Mock()
-            mock_api2.rate_limiting = [0, 5000]
-            mock_api2.get_user.return_value.login = "user2"
-            mock_get_apis.return_value = [(mock_api1, "token1"), (mock_api2, "token2")]
+    @pytest.mark.parametrize("event_name", ["ping", "unsupported_event"])
+    @pytest.mark.asyncio
+    async def test_process_ignored_events(
+        self, minimal_hook_data: dict[str, Any], logger: logging.Logger, event_name: str
+    ) -> None:
+        with _patched_webhook_deps():
+            headers = Headers({"X-GitHub-Event": event_name, "X-GitHub-Delivery": "abc"})
+            gh = GithubWebhook(minimal_hook_data, headers, logger)
+            assert await gh.process() is None
 
-            # Use a minimal_hook_data with repo name matching the test
+    @pytest.mark.parametrize(
+        ("event_name", "handler_target"),
+        [
+            pytest.param(
+                "pull_request",
+                "webhook_server.libs.handlers.pull_request_handler.PullRequestHandler.process_pull_request_webhook_data",
+                id="pull-request",
+            ),
+            pytest.param(
+                "issue_comment",
+                "webhook_server.libs.handlers.issue_comment_handler.IssueCommentHandler.process_comment_webhook_data",
+                id="issue-comment",
+            ),
+            pytest.param(
+                "pull_request_review",
+                "webhook_server.libs.handlers.pull_request_review_handler.PullRequestReviewHandler.process_pull_request_review_webhook_data",
+                id="pull-request-review",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_process_routes_pr_events_to_handler(
+        self,
+        pull_request_payload: dict[str, Any],
+        issue_comment_payload: dict[str, Any],
+        event_name: str,
+        handler_target: str,
+    ) -> None:
+        payloads: dict[str, dict[str, Any]] = {
+            "pull_request": pull_request_payload,
+            "issue_comment": issue_comment_payload,
+            "pull_request_review": {
+                **pull_request_payload,
+                "action": "submitted",
+                "review": {"user": {"login": "reviewer1"}, "state": "approved", "body": "LGTM"},
+            },
+        }
+        mock_pr = _mock_pr(number=123)
+
+        with (
+            _manifest_webhook_patches(),
+            patch(handler_target, new=AsyncMock(return_value=None)) as mock_handler,
+        ):
+            headers = Headers({"X-GitHub-Event": event_name, "X-GitHub-Delivery": "abc"})
+            webhook = GithubWebhook(hook_data=payloads[event_name], headers=headers, logger=Mock())
+            with (
+                patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
+                patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
+                patch.object(OwnersFileHandler, "initialize", new=AsyncMock(return_value=None)),
+            ):
+                await webhook.process()
+
+        mock_handler.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("event_name", "payload_base_ref", "payload_base_sha", "live_base_ref", "live_base_sha", "expected"),
+        [
+            pytest.param(
+                "pull_request",
+                "main",
+                "base-sha-from-payload",
+                "main",
+                "api-base-sha-unused",
+                ("main", "base-sha-from-payload", "head-sha-from-payload"),
+                id="same-target-uses-payload-shas",
+            ),
+            pytest.param(
+                "pull_request",
+                "old-target",
+                "old-target-sha",
+                "new-target",
+                "new-target-live-sha",
+                ("new-target", "new-target-live-sha", "head-sha-from-payload"),
+                id="retargeted-pr-uses-live-base",
+            ),
+            pytest.param(
+                "issue_comment",
+                None,
+                None,
+                "api-base-ref-fallback",
+                "api-base-sha-fallback",
+                ("api-base-ref-fallback", "api-base-sha-fallback", "api-head-sha-fallback"),
+                id="non-pr-event-falls-back-to-api",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_pr_sha_storage(
+        self,
+        pull_request_payload: dict[str, Any],
+        issue_comment_payload: dict[str, Any],
+        event_name: str,
+        payload_base_ref: str | None,
+        payload_base_sha: str | None,
+        live_base_ref: str,
+        live_base_sha: str,
+        expected: tuple[str, str, str],
+    ) -> None:
+        if event_name == "pull_request":
+            payload = pull_request_payload
+            payload["pull_request"]["base"]["ref"] = payload_base_ref
+            payload["pull_request"]["base"]["sha"] = payload_base_sha
+            payload["pull_request"]["head"]["sha"] = "head-sha-from-payload"
+            handler_path = (
+                "webhook_server.libs.handlers.pull_request_handler.PullRequestHandler.process_pull_request_webhook_data"
+            )
+        else:
+            payload = issue_comment_payload
+            handler_path = (
+                "webhook_server.libs.handlers.issue_comment_handler.IssueCommentHandler.process_comment_webhook_data"
+            )
+
+        mock_pr = _mock_pr(base_ref=live_base_ref, base_sha=live_base_sha, head_sha="api-head-sha-fallback")
+
+        with (
+            _manifest_webhook_patches(),
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            patch(handler_path, new=AsyncMock(return_value=None)),
+        ):
+            webhook = GithubWebhook(hook_data=payload, headers=Headers({"X-GitHub-Event": event_name}), logger=Mock())
+            with (
+                patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
+                patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
+                patch.object(OwnersFileHandler, "initialize", new=AsyncMock(return_value=None)),
+            ):
+                await webhook.process()
+
+        assert (webhook.pr_base_ref, webhook.pr_base_sha, webhook.pr_head_sha) == expected
+        assert webhook.pull_request is mock_pr
+
+    @pytest.mark.parametrize(
+        ("initial_login", "slug_effect", "expected_login", "expect_slug_call", "expect_exception_log"),
+        [
+            pytest.param("", "manage-repositories-app", "manage-repositories-app[bot]", True, False, id="from-slug"),
+            pytest.param("existing-app[bot]", "other-app", "existing-app[bot]", False, False, id="already-set"),
+            pytest.param("", Exception("PEM not found"), "", True, True, id="slug-failure"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_process_app_bot_login_resolution(
+        self,
+        pull_request_payload: dict[str, Any],
+        initial_login: str,
+        slug_effect: Any,
+        expected_login: str,
+        expect_slug_call: bool,
+        expect_exception_log: bool,
+    ) -> None:
+        slug_patch = (
+            patch("webhook_server.libs.github_api.get_github_app_slug", side_effect=slug_effect)
+            if isinstance(slug_effect, Exception)
+            else patch("webhook_server.libs.github_api.get_github_app_slug", return_value=slug_effect)
+        )
+        mock_logger = Mock()
+        with _manifest_webhook_patches(), slug_patch as mock_get_slug:
+            webhook = GithubWebhook(
+                hook_data=pull_request_payload,
+                headers=Headers({"X-GitHub-Event": "unsupported_event"}),
+                logger=mock_logger,
+            )
+            webhook.app_bot_login = initial_login
+            await webhook.process()
+
+        assert webhook.app_bot_login == expected_login
+        assert mock_get_slug.called is expect_slug_call
+        assert mock_logger.exception.called is expect_exception_log
+
+    def test_prepare_log_prefix_with_color_file(self, minimal_headers: Headers, logger: logging.Logger) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, _patched_webhook_deps(data_dir=temp_dir, patch_color=False):
             hook_data = {"repository": {"name": "test-repo", "full_name": "test-repo"}}
             webhook = GithubWebhook(hook_data, minimal_headers, logger)
-            result = webhook.prepare_log_prefix()
-            # Call again to ensure file is read after being created
+            result1 = webhook.prepare_log_prefix()
             result2 = webhook.prepare_log_prefix()
-
-            # Check that a color file was created
-            color_file = os.path.join(temp_dir, "log-colors.json")
-            assert os.path.exists(color_file)
-            assert result is not None
+            assert os.path.exists(os.path.join(temp_dir, "log-colors.json"))
+            assert result1 is not None
             assert result2 is not None
 
     @pytest.mark.asyncio
-    async def test_process_check_run_event(self) -> None:
-        """Test processing check run event."""
-        logger = Mock()
+    async def test_process_check_run_event_and_no_pr_found(self) -> None:
+        headers = Headers({"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "abc"})
         check_run_data = {
             "action": "completed",
             "repository": {"name": "test-repo", "full_name": "org/test-repo"},
             "check_run": {"name": "test-check", "head_sha": "abc123", "status": "completed", "conclusion": "success"},
         }
-        headers = Headers({"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "abc"})
+        mock_pr = _mock_pr(head_sha="abc123")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        with tempfile.TemporaryDirectory() as temp_dir, _patched_webhook_deps(data_dir=temp_dir) as deps:
+            deps.repo.get_pulls.return_value = [mock_pr]
+            deps.repo.get_pull.return_value = mock_pr
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+            async def _immediate_schedule(
+                repo_full_name: str,
+                pr_number: int,
+                callback: Callable[[], Awaitable[None]],
+                logger: logging.Logger,
+                log_prefix: str,
+            ) -> None:
+                await callback()
 
-                    # Mock repository and get_pulls to return a PR with matching head.sha
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "abc123"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    mock_pr.draft = False
-                    mock_pr.user.login = "testuser"
-                    mock_pr.base.ref = "main"
-                    mock_pr.get_commits.return_value = [Mock()]
-                    mock_pr.get_files.return_value = []
-                    mock_repo.get_pulls.return_value = [mock_pr]
-                    mock_repo.get_pull.return_value = mock_pr
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
+            with (
+                patch("webhook_server.libs.github_api.CheckRunHandler") as mock_check_handler,
+                patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler,
+                patch("webhook_server.libs.github_api.is_stale_for_pr", new_callable=AsyncMock, return_value=False),
+                patch("webhook_server.libs.github_api._merge_check_debouncer") as mock_debouncer,
+            ):
+                mock_check_handler.return_value.process_pull_request_check_run_webhook_data = AsyncMock(
+                    return_value=True
+                )
+                mock_pr_handler.return_value.check_if_can_be_merged = AsyncMock(return_value=None)
+                mock_debouncer.schedule = AsyncMock(side_effect=_immediate_schedule)
 
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
+                webhook = GithubWebhook(check_run_data, headers, Mock())
+                with (
+                    patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
+                    patch.object(OwnersFileHandler, "initialize", new=AsyncMock(return_value=None)),
+                ):
+                    await webhook.process()
 
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                # Create proper mock API objects
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_api2 = Mock()
-                                mock_api2.rate_limiting = [0, 5000]
-                                mock_api2.get_user.return_value.login = "user2"
-                                mock_get_apis.return_value = [(mock_api1, "token1"), (mock_api2, "token2")]
+                mock_check_handler.return_value.process_pull_request_check_run_webhook_data.assert_awaited_once()
+                mock_pr_handler.return_value.check_if_can_be_merged.assert_awaited_once()
 
-                                with (
-                                    patch("webhook_server.libs.github_api.CheckRunHandler") as mock_check_handler,
-                                    patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler,
-                                    patch(
-                                        "webhook_server.libs.github_api.is_stale_for_pr",
-                                        new_callable=AsyncMock,
-                                        return_value=False,
-                                    ),
-                                    patch("webhook_server.libs.github_api._merge_check_debouncer") as mock_debouncer,
-                                ):
-                                    mock_check_handler.return_value.process_pull_request_check_run_webhook_data = (
-                                        AsyncMock(return_value=True)
-                                    )
-                                    mock_pr_handler.return_value.check_if_can_be_merged = AsyncMock(return_value=None)
+            # No open PRs -> returns None cleanly
+            deps.repo.get_pulls.return_value = []
+            orphan_data = {
+                **check_run_data,
+                "check_run": {**check_run_data["check_run"], "head_sha": "orphan_sha", "pull_requests": []},
+            }
+            assert await GithubWebhook(orphan_data, headers, Mock()).process() is None
 
-                                    async def immediate_schedule(
-                                        repo_full_name: str,
-                                        pr_number: int,
-                                        callback: Callable[[], Awaitable[None]],
-                                        logger: logging.Logger,
-                                        log_prefix: str,
-                                    ) -> None:
-                                        await callback()
-
-                                    mock_debouncer.schedule = AsyncMock(side_effect=immediate_schedule)
-
-                                    webhook = GithubWebhook(check_run_data, headers, logger)
-                                    with (
-                                        patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)),
-                                        patch.object(
-                                            OwnersFileHandler,
-                                            "initialize",
-                                            new=AsyncMock(return_value=None),
-                                        ),
-                                    ):
-                                        await webhook.process()
-
-                                    mock_check_handler.return_value.process_pull_request_check_run_webhook_data.assert_awaited_once()
-                                    mock_pr_handler.return_value.check_if_can_be_merged.assert_awaited_once()
-
+    @pytest.mark.parametrize(
+        ("event_name", "payload"),
+        [
+            pytest.param(
+                "check_run",
+                {
+                    "action": "completed",
+                    "repository": {"name": "test-repo", "full_name": "org/test-repo"},
+                    "check_run": {
+                        "name": "test-check",
+                        "head_sha": "old_sha",
+                        "status": "completed",
+                        "conclusion": "success",
+                    },
+                },
+                id="stale-check-run",
+            ),
+            pytest.param(
+                "pull_request",
+                {
+                    "action": "synchronize",
+                    "before": "old_before",
+                    "after": "old_after",
+                    "repository": {"name": "test-repo", "full_name": "org/test-repo"},
+                    "pull_request": {
+                        "number": 42,
+                        "title": "Test PR",
+                        "user": {"login": "testuser"},
+                        "base": {"ref": "main", "sha": "base123"},
+                        "head": {"sha": "old_after"},
+                    },
+                },
+                id="stale-synchronize",
+            ),
+            pytest.param(
+                "status",
+                {
+                    "state": "success",
+                    "context": "pre-commit.ci",
+                    "sha": "old_sha",
+                    "repository": {"name": "test-repo", "full_name": "org/test-repo"},
+                },
+                id="stale-status",
+            ),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_process_check_run_stale_skips_processing(self) -> None:
-        """Test that stale check_run events are skipped before cloning."""
-        logger = Mock()
-        check_run_data = {
-            "action": "completed",
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-            "check_run": {
-                "name": "test-check",
-                "head_sha": "old_sha_0000000000000000000000000000000000",
-                "status": "completed",
-                "conclusion": "success",
-            },
-        }
-        headers = Headers({"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "abc"})
+    async def test_process_stale_events_skip_clone_and_handlers(self, event_name: str, payload: dict[str, Any]) -> None:
+        headers = Headers({"X-GitHub-Event": event_name, "X-GitHub-Delivery": "abc"})
+        mock_pr = _mock_pr(head_sha="new_sha")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            _patched_webhook_deps(data_dir=temp_dir),
+            patch("webhook_server.libs.github_api.is_stale_for_pr", new_callable=AsyncMock, return_value=True),
+            patch("webhook_server.libs.github_api.CheckRunHandler") as mock_check_handler,
+            patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler,
+        ):
+            webhook = GithubWebhook(payload, headers, Mock())
+            with (
+                patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)) as mock_clone,
+                patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
+            ):
+                await webhook.process()
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+            mock_clone.assert_not_awaited()
+            mock_check_handler.assert_not_called()
+            mock_pr_handler.assert_not_called()
 
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "new_sha_0000000000000000000000000000000000"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    mock_pr.draft = False
-                    mock_pr.user.login = "testuser"
-                    mock_pr.base.ref = "main"
-                    mock_pr.get_commits.return_value = [Mock()]
-                    mock_pr.get_files.return_value = []
-                    mock_repo.get_pulls.return_value = [mock_pr]
-                    mock_repo.get_pull.return_value = mock_pr
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_get_apis.return_value = [(mock_api1, "token1")]
-
-                                with (
-                                    patch(
-                                        "webhook_server.libs.github_api.is_stale_for_pr",
-                                        new_callable=AsyncMock,
-                                        return_value=True,
-                                    ),
-                                    patch("webhook_server.libs.github_api.CheckRunHandler") as mock_check_handler,
-                                ):
-                                    webhook = GithubWebhook(check_run_data, headers, logger)
-                                    with (
-                                        patch.object(
-                                            webhook, "_clone_repository", new=AsyncMock(return_value=None)
-                                        ) as mock_clone,
-                                        patch.object(
-                                            webhook,
-                                            "get_pull_request",
-                                            new=AsyncMock(return_value=mock_pr),
-                                        ),
-                                    ):
-                                        await webhook.process()
-
-                                    # Clone should NOT be called for stale events
-                                    mock_clone.assert_not_called()
-                                    # Handler should NOT be called
-                                    mock_check_handler.return_value.process_pull_request_check_run_webhook_data.assert_not_called()
-
+    @pytest.mark.parametrize(
+        ("mode", "expected_found", "expected_verified"),
+        [
+            pytest.param("match", True, True, id="fast-path-match"),
+            pytest.param("stale", False, False, id="fast-path-stale"),
+            pytest.param("fallback", True, False, id="fast-path-exception-fallback"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_process_synchronize_stale_skips_clone(self) -> None:
-        """Test that stale synchronize events are skipped before cloning."""
-        logger = Mock()
-        sync_data = {
-            "action": "synchronize",
-            "before": "old_before_sha_0000000000000000000000000000",
-            "after": "old_after_sha_00000000000000000000000000000",
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-            "pull_request": {
-                "number": 42,
-                "title": "Test PR",
-                "user": {"login": "testuser"},
-                "base": {"ref": "main", "sha": "base123"},
-                "head": {"sha": "old_after_sha_00000000000000000000000000000"},
-            },
-        }
-        headers = Headers({"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "new_sha_0000000000000000000000000000000000"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    mock_pr.draft = False
-                    mock_pr.user.login = "testuser"
-                    mock_pr.base.ref = "main"
-                    mock_pr.base.sha = "base123"
-                    mock_pr.get_commits.return_value = [Mock()]
-                    mock_pr.get_files.return_value = []
-                    mock_repo.get_pull.return_value = mock_pr
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_get_apis.return_value = [(mock_api1, "token1")]
-
-                                with (
-                                    patch(
-                                        "webhook_server.libs.github_api.is_stale_for_pr",
-                                        new_callable=AsyncMock,
-                                        return_value=True,
-                                    ),
-                                    patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler,
-                                ):
-                                    webhook = GithubWebhook(sync_data, headers, logger)
-                                    with (
-                                        patch.object(
-                                            webhook, "_clone_repository", new=AsyncMock(return_value=None)
-                                        ) as mock_clone,
-                                        patch.object(
-                                            webhook,
-                                            "get_pull_request",
-                                            new=AsyncMock(return_value=mock_pr),
-                                        ),
-                                    ):
-                                        await webhook.process()
-
-                                    # Clone should NOT be called for stale synchronize
-                                    mock_clone.assert_not_called()
-                                    # PR handler should NOT be called
-                                    mock_pr_handler.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_process_status_stale_skips_processing(self) -> None:
-        """Test that stale status events are skipped before merge check."""
-        logger = Mock()
-        status_data = {
-            "state": "success",
-            "context": "pre-commit.ci",
-            "sha": "old_sha_0000000000000000000000000000000000",
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-        }
-        headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "new_sha_0000000000000000000000000000000000"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    mock_pr.draft = False
-                    mock_pr.user.login = "testuser"
-                    mock_pr.base.ref = "main"
-                    mock_pr.get_commits.return_value = [Mock()]
-                    mock_pr.get_files.return_value = []
-                    mock_repo.get_pulls.return_value = [mock_pr]
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_get_apis.return_value = [(mock_api1, "token1")]
-
-                                with (
-                                    patch(
-                                        "webhook_server.libs.github_api.is_stale_for_pr",
-                                        new_callable=AsyncMock,
-                                        return_value=True,
-                                    ),
-                                    patch.object(
-                                        GithubWebhook, "_clone_repository", new_callable=AsyncMock
-                                    ) as mock_clone,
-                                ):
-                                    webhook = GithubWebhook(status_data, headers, logger)
-                                    with patch.object(
-                                        webhook,
-                                        "get_api_users",
-                                        new_callable=AsyncMock,
-                                        return_value=(),
-                                    ):
-                                        with patch.object(
-                                            webhook,
-                                            "get_pull_request",
-                                            new_callable=AsyncMock,
-                                        ) as mock_get_pr:
-                                            mock_get_pr.return_value = mock_pr
-                                            await webhook.process()
-
-                                    # Clone should NOT be called for stale status
-                                    mock_clone.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_check_run_fast_path_match(self) -> None:
-        """Test check_run fast-path finds PR via payload pull_requests array."""
-        logger = Mock()
+    async def test_get_pull_request_check_run_fast_path(
+        self, mode: str, expected_found: bool, expected_verified: bool
+    ) -> None:
         check_run_data = {
             "repository": {"name": "test-repo", "full_name": "org/test-repo"},
             "check_run": {
@@ -1428,369 +620,58 @@ class TestGithubWebhook:
             },
         }
         headers = Headers({"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "abc"})
+        mock_pr = _mock_pr(head_sha="abc123" if mode != "stale" else "new_sha")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        with tempfile.TemporaryDirectory() as temp_dir, _patched_webhook_deps(data_dir=temp_dir) as deps:
+            if mode == "match":
+                deps.repo.get_pull.return_value = mock_pr
+                deps.repo.get_pulls = Mock(side_effect=AssertionError("should not be called"))
+            elif mode == "stale":
+                deps.repo.get_pull.return_value = mock_pr
+            else:
+                deps.repo.get_pull.side_effect = Exception("API error")
+                deps.repo.get_pulls.return_value = [mock_pr]
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+            webhook = GithubWebhook(check_run_data, headers, Mock())
+            with patch("asyncio.to_thread", side_effect=_inline_to_thread):
+                result = await webhook.get_pull_request()
 
-                    mock_repo = Mock()
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "abc123"  # pragma: allowlist secret
-                    mock_pr.number = 42
-                    mock_pr.title = "Test PR"
-                    mock_repo.get_pull.return_value = mock_pr
-                    # get_pulls should NOT be called (fast-path avoids it)
-                    mock_repo.get_pulls = Mock(side_effect=AssertionError("should not be called"))
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            webhook = GithubWebhook(check_run_data, headers, logger)
-
-                            async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_to_thread_inline):
-                                result = await webhook.get_pull_request()
-
-                            assert result == mock_pr
-                            assert webhook._check_run_sha_verified is True
-                            mock_repo.get_pull.assert_called_once_with(42)
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_check_run_fast_path_stale(self) -> None:
-        """Test check_run fast-path returns None when SHA is stale."""
-        logger = Mock()
-        check_run_data = {
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-            "check_run": {
-                "name": "test-check",
-                "head_sha": "old_sha_0000000000000000000000000000000000",
-                "pull_requests": [{"number": 42}],
-            },
-        }
-        headers = Headers({"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "new_sha_0000000000000000000000000000000000"
-                    mock_pr.number = 42
-                    mock_repo.get_pull.return_value = mock_pr
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            webhook = GithubWebhook(check_run_data, headers, logger)
-
-                            async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_to_thread_inline):
-                                result = await webhook.get_pull_request()
-
-                            # Should return None since SHA doesn't match
-                            assert result is None
-                            assert webhook._check_run_sha_verified is False
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_check_run_fast_path_fallback(self) -> None:
-        """Test check_run fast-path falls back to slow path on exception."""
-        logger = Mock()
-        check_run_data = {
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-            "check_run": {
-                "name": "test-check",
-                "head_sha": "abc123",  # pragma: allowlist secret
-                "pull_requests": [{"number": 99}],
-            },
-        }
-        headers = Headers({"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    # Fast-path get_pull raises exception
-                    mock_repo.get_pull.side_effect = Exception("API error")
-                    # Slow-path should find the PR
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "abc123"  # pragma: allowlist secret
-                    mock_pr.number = 42
-                    mock_pr.title = "Test PR"
-                    mock_repo.get_pulls.return_value = [mock_pr]
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            webhook = GithubWebhook(check_run_data, headers, logger)
-
-                            async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_to_thread_inline):
-                                result = await webhook.get_pull_request()
-
-                            # Should fall back to slow path and find the PR
-                            assert result == mock_pr
-                            assert webhook._check_run_sha_verified is False
+        assert result == (mock_pr if expected_found else None)
+        assert webhook._check_run_sha_verified is expected_verified
 
     @pytest.mark.asyncio
     async def test_recheck_merge_eligibility_debounced(self) -> None:
-        """Test _recheck_merge_eligibility_debounced delegates to debouncer."""
-        logger = Mock()
-        hook_data = {
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-        }
+        hook_data = {"repository": {"name": "test-repo", "full_name": "org/test-repo"}}
         headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        async def _immediate_schedule(
+            repo_full_name: str,
+            pr_number: int,
+            callback: Callable[[], Awaitable[None]],
+            logger: logging.Logger,
+            log_prefix: str,
+        ) -> None:
+            await callback()
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            _patched_webhook_deps(data_dir=temp_dir),
+            patch("webhook_server.libs.github_api._merge_check_debouncer") as mock_debouncer,
+        ):
+            mock_debouncer.schedule = AsyncMock(side_effect=_immediate_schedule)
+            webhook = GithubWebhook(hook_data, headers, Mock())
+            with patch.object(webhook, "_recheck_merge_eligibility", new=AsyncMock()) as mock_recheck:
+                await webhook._recheck_merge_eligibility_debounced(_mock_pr())
 
-                    mock_repo = Mock()
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            with patch("webhook_server.libs.github_api._merge_check_debouncer") as mock_debouncer:
-
-                                async def immediate_schedule(
-                                    repo_full_name: str,
-                                    pr_number: int,
-                                    callback: Callable[[], Awaitable[None]],
-                                    logger: logging.Logger,
-                                    log_prefix: str,
-                                ) -> None:
-                                    await callback()
-
-                                mock_debouncer.schedule = AsyncMock(side_effect=immediate_schedule)
-
-                                webhook = GithubWebhook(hook_data, headers, logger)
-
-                                mock_pr = Mock()
-                                mock_pr.number = 42
-
-                                with (
-                                    patch.object(
-                                        webhook, "_recheck_merge_eligibility", new=AsyncMock()
-                                    ) as mock_recheck,
-                                ):
-                                    await webhook._recheck_merge_eligibility_debounced(mock_pr)
-
-                                    mock_debouncer.schedule.assert_called_once()
-                                    mock_recheck.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_process_check_run_no_pr_found(self) -> None:
-        """Test check_run event when no PR is found (stale commit, no open PRs)."""
-        logger = Mock()
-        check_run_data = {
-            "action": "completed",
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-            "check_run": {
-                "name": "test-check",
-                "head_sha": "orphan_sha_000000000000000000000000000000",
-                "status": "completed",
-                "conclusion": "success",
-                "pull_requests": [],
-            },
-        }
-        headers = Headers({"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    # No open PRs
-                    mock_repo.get_pulls.return_value = []
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_get_apis.return_value = [(mock_api1, "token1")]
-
-                                webhook = GithubWebhook(check_run_data, headers, logger)
-                                result = await webhook.process()
-
-                                # Should log "No pull request found" and return None
-                                assert result is None
-
-    @pytest.mark.asyncio
-    async def test_process_pull_request_review_event(self) -> None:
-        """Test processing pull_request_review event reaches the handler."""
-        logger = Mock()
-        review_data = {
-            "action": "submitted",
-            "review": {
-                "user": {"login": "reviewer1"},
-                "state": "approved",
-                "body": "LGTM",
-            },
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-            "pull_request": {
-                "number": 42,
-                "title": "Test PR",
-                "user": {"login": "testuser"},
-                "base": {"ref": "main", "sha": "base123"},
-                "head": {"sha": "head456"},
-            },
-        }
-        headers = Headers({"X-GitHub-Event": "pull_request_review", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "head456"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    mock_pr.draft = False
-                    mock_pr.user.login = "testuser"
-                    mock_pr.base.ref = "main"
-                    mock_pr.get_commits.return_value = [Mock()]
-                    mock_pr.get_files.return_value = []
-                    mock_repo.get_pull.return_value = mock_pr
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_get_apis.return_value = [(mock_api1, "token1")]
-
-                                with patch(
-                                    "webhook_server.libs.github_api.PullRequestReviewHandler"
-                                ) as mock_review_handler:
-                                    mock_review_handler.return_value.process_pull_request_review_webhook_data = (
-                                        AsyncMock(return_value=None)
-                                    )
-
-                                    with patch(
-                                        "webhook_server.libs.github_api.OwnersFileHandler"
-                                    ) as mock_owners_handler:
-                                        mock_owners_instance = Mock()
-                                        mock_owners_instance.initialize = AsyncMock(return_value=mock_owners_instance)
-                                        mock_owners_handler.return_value = mock_owners_instance
-
-                                        webhook = GithubWebhook(review_data, headers, logger)
-
-                                        with patch.object(
-                                            webhook, "_clone_repository", new=AsyncMock(return_value=None)
-                                        ):
-                                            with patch.object(
-                                                webhook,
-                                                "get_pull_request",
-                                                new=AsyncMock(return_value=mock_pr),
-                                            ):
-                                                result = await webhook.process()
-
-                                        assert result is None
-                                        mock_review_handler.return_value.process_pull_request_review_webhook_data.assert_awaited_once()
+        mock_debouncer.schedule.assert_called_once()
+        mock_recheck.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("state", "should_recheck"),
-        [
-            ("success", True),
-            ("pending", False),
-            ("failure", True),
-            ("error", True),
-        ],
+        [("success", True), ("pending", False), ("failure", True), ("error", True)],
     )
     async def test_process_status_event(self, state: str, should_recheck: bool) -> None:
-        """Test processing status event with various states."""
-        logger = Mock()
         status_data = {
             "state": state,
             "context": "pre-commit.ci",
@@ -1798,997 +679,346 @@ class TestGithubWebhook:
             "repository": {"name": "test-repo", "full_name": "org/test-repo"},
         }
         headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
+        mock_pr = _mock_pr(head_sha="abc123")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            _patched_webhook_deps(data_dir=temp_dir),
+            patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler,
+            patch("webhook_server.libs.github_api.is_stale_for_pr", new_callable=AsyncMock, return_value=False),
+            patch("webhook_server.libs.github_api.OwnersFileHandler") as mock_owners_handler,
+            patch.object(GithubWebhook, "_clone_repository", new_callable=AsyncMock) as mock_clone,
+        ):
+            mock_pr_handler.return_value.check_if_can_be_merged = AsyncMock(return_value=None)
+            mock_owners_instance = Mock()
+            mock_owners_instance.initialize = AsyncMock(return_value=mock_owners_instance)
+            mock_owners_handler.return_value = mock_owners_instance
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+            webhook = GithubWebhook(status_data, headers, Mock())
+            webhook._recheck_merge_eligibility_debounced = webhook._recheck_merge_eligibility
 
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "abc123"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    mock_pr.draft = False
-                    mock_pr.user.login = "testuser"
-                    mock_pr.base.ref = "main"
-                    mock_pr.get_commits.return_value = [Mock()]
-                    mock_pr.get_files.return_value = []
-                    mock_repo.get_pulls.return_value = [mock_pr]
-                    mock_repo.get_pull.return_value = mock_pr
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
+            with (
+                patch.object(webhook, "get_api_users", new_callable=AsyncMock, return_value=()) as mock_add_api_users,
+                patch.object(webhook, "get_pull_request", new_callable=AsyncMock, return_value=mock_pr) as mock_get_pr,
+            ):
+                await webhook.process()
 
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
+            if should_recheck:
+                mock_add_api_users.assert_awaited_once()
+                mock_get_pr.assert_awaited()
+                mock_clone.assert_awaited_once()
+                mock_pr_handler.return_value.check_if_can_be_merged.assert_awaited_once()
+            else:
+                mock_add_api_users.assert_not_awaited()
+                mock_get_pr.assert_not_awaited()
+                mock_clone.assert_not_awaited()
+                mock_pr_handler.assert_not_called()
 
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_get_apis.return_value = [(mock_api1, "token1")]
-
-                                with (
-                                    patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler,
-                                    patch(
-                                        "webhook_server.libs.github_api.is_stale_for_pr",
-                                        new_callable=AsyncMock,
-                                        return_value=False,
-                                    ),
-                                ):
-                                    mock_pr_handler.return_value.check_if_can_be_merged = AsyncMock(return_value=None)
-
-                                    with patch(
-                                        "webhook_server.libs.github_api.OwnersFileHandler"
-                                    ) as mock_owners_handler:
-                                        mock_owners_instance = Mock()
-                                        mock_owners_instance.initialize = AsyncMock(return_value=mock_owners_instance)
-                                        mock_owners_handler.return_value = mock_owners_instance
-
-                                        with patch.object(
-                                            GithubWebhook, "_clone_repository", new_callable=AsyncMock
-                                        ) as mock_clone:
-                                            webhook = GithubWebhook(status_data, headers, logger)
-                                            webhook._recheck_merge_eligibility_debounced = (
-                                                webhook._recheck_merge_eligibility
-                                            )
-
-                                            with patch.object(
-                                                webhook,
-                                                "get_api_users",
-                                                new_callable=AsyncMock,
-                                                return_value=(),
-                                            ) as mock_add_api_users:
-                                                with patch.object(
-                                                    webhook,
-                                                    "get_pull_request",
-                                                    new_callable=AsyncMock,
-                                                ) as mock_get_pr:
-                                                    mock_get_pr.return_value = mock_pr
-                                                    await webhook.process()
-
-                                                    if should_recheck:
-                                                        mock_add_api_users.assert_awaited_once()
-                                                        mock_get_pr.assert_awaited()
-                                                        mock_clone.assert_awaited_once()
-                                                        mock_owners_instance.initialize.assert_awaited_once()
-                                                        mock_pr_handler.assert_called_once_with(
-                                                            github_webhook=webhook,
-                                                            owners_file_handler=mock_owners_instance,
-                                                        )
-                                                        mock_pr_handler.return_value.check_if_can_be_merged.assert_awaited_once()
-                                                    else:
-                                                        mock_add_api_users.assert_not_awaited()
-                                                        mock_get_pr.assert_not_awaited()
-                                                        mock_clone.assert_not_awaited()
-                                                        mock_owners_instance.initialize.assert_not_awaited()
-                                                        mock_pr_handler.assert_not_called()
-                                                        mock_pr_handler.return_value.check_if_can_be_merged.assert_not_awaited()
-
+    @pytest.mark.parametrize(
+        "scenario",
+        ["fast-path-match", "fast-path-stale", "no-open-prs", "closed-pr-skipped", "slow-path-fallback"],
+    )
     @pytest.mark.asyncio
-    async def test_get_pull_request_from_status_sha(self) -> None:
-        """Test status commit fast-path finds PR via commit.get_pulls()."""
-        logger = Mock()
-        status_data = {
-            "state": "success",
-            "context": "pre-commit.ci",
-            "sha": "status-sha-123",
-            "commit": {"sha": "status-sha-123"},  # Real payloads include this
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-        }
-        headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
-
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_pr = Mock()
-                    mock_pr.state = "open"
-                    mock_pr.head.sha = "status-sha-123"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    # Open-PR scan should NOT be called (fast-path avoids it)
-                    mock_repo.get_pulls = Mock(side_effect=AssertionError("should not be called"))
-
-                    mock_commit = Mock()
-                    mock_commit.get_pulls.return_value = [mock_pr]
-                    mock_repo.get_commit.return_value = mock_commit
-
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(status_data, headers, logger)
-
-                            async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_to_thread_inline):
-                                result = await gh.get_pull_request()
-
-                            assert result == mock_pr
-                            mock_repo.get_commit.assert_called_once_with("status-sha-123")
-                            mock_commit.get_pulls.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_status_fast_path_stale(self) -> None:
-        """Test status fast-path returns None when SHA is stale."""
-        logger = Mock()
-        status_data = {
+    async def test_get_pull_request_status(self, scenario: str) -> None:
+        """Status event PR resolution across fast-path match/stale/empty/closed-skip and slow-path fallback."""
+        sha = "status-sha-123"
+        status_data: dict[str, Any] = {
             "state": "success",
             "context": "ci/test",
-            "sha": "old_sha_0000000000000000000000000000000000",
+            "sha": sha,
             "repository": {"name": "test-repo", "full_name": "org/test-repo"},
         }
+        if scenario == "fast-path-match":
+            status_data["commit"] = {"sha": sha}
         headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
+        open_pr = _mock_pr(head_sha=sha, state="open")
+        stale_pr = _mock_pr(head_sha="newer-sha", state="open")
+        closed_pr = _mock_pr(head_sha=sha, state="closed")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        with tempfile.TemporaryDirectory() as temp_dir, _patched_webhook_deps(data_dir=temp_dir) as deps:
+            mock_commit = Mock()
+            if scenario == "fast-path-match":
+                mock_commit.get_pulls.return_value = [open_pr]
+                deps.repo.get_commit.return_value = mock_commit
+                deps.repo.get_pulls = Mock(side_effect=AssertionError("should not be called"))
+                expected = open_pr
+            elif scenario == "fast-path-stale":
+                mock_commit.get_pulls.return_value = [stale_pr]
+                deps.repo.get_commit.return_value = mock_commit
+                expected = None
+            elif scenario == "no-open-prs":
+                mock_commit.get_pulls.return_value = []
+                deps.repo.get_commit.return_value = mock_commit
+                expected = None
+            elif scenario == "closed-pr-skipped":
+                mock_commit.get_pulls.return_value = [closed_pr, open_pr]
+                deps.repo.get_commit.return_value = mock_commit
+                expected = open_pr
+            else:
+                deps.repo.get_commit.side_effect = Exception("API error")
+                deps.repo.get_pulls.return_value = [open_pr]
+                expected = open_pr
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+            gh = GithubWebhook(status_data, headers, Mock())
+            with patch("asyncio.to_thread", side_effect=_inline_to_thread):
+                result = await gh.get_pull_request()
 
-                    mock_repo = Mock()
-                    # Fast-path: commit.get_pulls() returns a PR with different HEAD
-                    mock_commit = Mock()
-                    mock_pr = Mock()
-                    mock_pr.state = "open"
-                    mock_pr.head.sha = "new_sha_0000000000000000000000000000000000"
-                    mock_pr.number = 42
-                    mock_commit.get_pulls.return_value = [mock_pr]
-                    mock_repo.get_commit.return_value = mock_commit
+        assert result == expected
+        if scenario == "fast-path-match":
+            deps.repo.get_commit.assert_called_once_with(sha)
+            mock_commit.get_pulls.assert_called_once()
 
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            async def _inline_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_inline_thread):
-                                webhook = GithubWebhook(status_data, headers, logger)
-                                result = await webhook.get_pull_request()
-
-                            # Stale — should return None
-                            assert result is None
-
+    @pytest.mark.parametrize("mode", ["by-number", "github-exception", "by-commit"])
     @pytest.mark.asyncio
-    async def test_get_pull_request_status_fast_path_no_open_prs(self) -> None:
-        """Test status fast-path when commit has no open PRs."""
-        logger = Mock()
-        status_data = {
-            "state": "success",
-            "context": "ci/test",
-            "sha": "abc123",  # pragma: allowlist secret
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-        }
-        headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    mock_commit = Mock()
-                    mock_commit.get_pulls.return_value = []
-                    mock_repo.get_commit.return_value = mock_commit
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            async def _inline_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_inline_thread):
-                                webhook = GithubWebhook(status_data, headers, logger)
-                                result = await webhook.get_pull_request()
-
-                            # No open PRs found
-                            assert result is None
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_status_fast_path_closed_pr_skipped(self) -> None:
-        """Test status fast-path skips closed PRs."""
-        logger = Mock()
-        status_data = {
-            "state": "success",
-            "context": "ci/test",
-            "sha": "abc123",  # pragma: allowlist secret
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-        }
-        headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    mock_commit = Mock()
-                    # One closed PR, one open PR with matching SHA
-                    mock_closed_pr = Mock()
-                    mock_closed_pr.state = "closed"
-                    mock_open_pr = Mock()
-                    mock_open_pr.state = "open"
-                    mock_open_pr.head.sha = "abc123"  # pragma: allowlist secret
-                    mock_open_pr.number = 42
-                    mock_commit.get_pulls.return_value = [mock_closed_pr, mock_open_pr]
-                    mock_repo.get_commit.return_value = mock_commit
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            async def _inline_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_inline_thread):
-                                webhook = GithubWebhook(status_data, headers, logger)
-                                result = await webhook.get_pull_request()
-
-                            # Should skip closed PR and return the open one
-                            assert result == mock_open_pr
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_status_fallback_to_slow_path(self) -> None:
-        """Test status falls back to slow path when fast-path raises exception."""
-        logger = Mock()
-        status_data = {
-            "state": "success",
-            "context": "ci/test",
-            "sha": "abc123",  # pragma: allowlist secret
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-        }
-        headers = Headers({"X-GitHub-Event": "status", "X-GitHub-Delivery": "abc"})
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
-
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
-
-                    mock_repo = Mock()
-                    # Fast-path fails
-                    mock_repo.get_commit.side_effect = Exception("API error")
-                    # Slow-path finds the PR
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "abc123"  # pragma: allowlist secret
-                    mock_pr.number = 42
-                    mock_pr.title = "Test PR"
-                    mock_repo.get_pulls.return_value = [mock_pr]
-
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            async def _inline_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-                                return fn(*args, **kwargs)
-
-                            with patch("asyncio.to_thread", side_effect=_inline_thread):
-                                webhook = GithubWebhook(status_data, headers, logger)
-                                result = await webhook.get_pull_request()
-
-                            # Should fall back to slow path and find PR
-                            assert result == mock_pr
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_by_number(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
+    async def test_get_pull_request_lookup(
+        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers, logger: logging.Logger, mode: str
     ) -> None:
-        """Test getting pull request by number."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            mock_pr = Mock()
-                            mock_repo.get_pull.return_value = mock_pr
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-                            result = await gh.get_pull_request(number=123)
-                            assert result == mock_pr
-                            mock_repo.get_pull.assert_called_once_with(123)
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_github_exception(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test getting pull request with GithubException."""
-
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            mock_repo.get_pull.side_effect = GithubException(404, "Not found")
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-                            result = await gh.get_pull_request()
-                            assert result is None
-
-    @pytest.mark.asyncio
-    async def test_get_pull_request_by_commit_with_pulls(self, minimal_headers: Headers, logger: Mock) -> None:
-        """Test getting pull request by commit with pulls."""
-        commit_data = {
-            "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
-            "commit": {"sha": "abc123"},
-        }
-
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            mock_commit = Mock()
-                            mock_repo.get_commit.return_value = mock_commit
-
-                            mock_pr = Mock()
-                            mock_commit.get_pulls.return_value = [mock_pr]
-
-                            gh = GithubWebhook(commit_data, minimal_headers, logger)
-                            result = await gh.get_pull_request()
-                            assert result == mock_pr
-
-    def test_container_repository_and_tag_with_tag(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test container_repository_and_tag with provided tag."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-                            gh.container_repository = "test-repo"
-
-                            result = gh.container_repository_and_tag(tag="v1.0.0")
-                            assert result == "test-repo:v1.0.0"
-
-    def test_container_repository_and_tag_with_pull_request(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test container_repository_and_tag with pull request."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-                            gh.container_repository = "test-repo"
-
-                            mock_pr = Mock()
-                            mock_pr.number = 123
-
-                            result = gh.container_repository_and_tag(pull_request=mock_pr)
-                            assert result == "test-repo:pr-123"
-
-    def test_container_repository_and_tag_merged_pr(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test container_repository_and_tag with merged pull request."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-                            gh.container_repository = "test-repo"
-                            gh.container_tag = "latest"
-
-                            mock_pr = Mock()
-                            mock_pr.base.ref = "develop"
-
-                            result = gh.container_repository_and_tag(is_merged=True, pull_request=mock_pr)
-                            assert result == "test-repo:develop"
-
-    def test_container_repository_and_tag_no_pull_request(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test container_repository_and_tag without pull request."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            result = gh.container_repository_and_tag()
-                            assert result is None
-
-    def test_current_pull_request_supported_retest_property(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test _current_pull_request_supported_retest property."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Test with all features enabled
-                            gh.tox = {"main": "all"}
-                            gh.build_and_push_container = {"repository": "test"}
-                            gh.pypi = {"username": "test"}
-                            gh.pre_commit = True
-                            gh.conventional_title = "conventional"
-
-                            result = gh._current_pull_request_supported_retest
-                            assert "tox" in result
-                            assert "build-container" in result
-                            assert "python-module-install" in result
-                            assert "pre-commit" in result
-                            assert "conventional-title" in result
-
-    def test_supported_retest_includes_security_checks(
-        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test that security checks are included in supported retests when enabled."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            gh.security_committer_identity_check = True
-                            gh.security_suspicious_paths = ["Dockerfile", ".github/"]
-                            gh.tox = False
-                            gh.build_and_push_container = False
-                            gh.pypi = False
-                            gh.pre_commit = False
-                            gh.conventional_title = False
-                            gh.custom_check_runs = []
-
-                            result = gh._current_pull_request_supported_retest
-                            assert SECURITY_COMMITTER_IDENTITY_STR in result
-                            assert SECURITY_SUSPICIOUS_PATHS_STR in result
-
-    def test_supported_retest_excludes_disabled_security_checks(
-        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test that disabled security checks are excluded from supported retests."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            gh.security_committer_identity_check = False
-                            gh.security_suspicious_paths = []
-                            gh.tox = False
-                            gh.build_and_push_container = False
-                            gh.pypi = False
-                            gh.pre_commit = False
-                            gh.conventional_title = False
-                            gh.custom_check_runs = []
-
-                            result = gh._current_pull_request_supported_retest
-                            assert SECURITY_COMMITTER_IDENTITY_STR not in result
-                            assert SECURITY_SUSPICIOUS_PATHS_STR not in result
-
-    @pytest.mark.asyncio
-    async def test_get_last_commit(self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock) -> None:
-        """Test _get_last_commit method."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            mock_pr = Mock()
-                            mock_commits = [Mock(), Mock(), Mock()]
-                            mock_pr.get_commits.return_value = mock_commits
-
-                            result = await gh._get_last_commit(mock_pr)
-                            assert result == mock_commits[-1]
-
-    @pytest.mark.asyncio
-    async def test_clone_repository_success(
+        mock_pr = _mock_pr()
+        hook_data = (
+            {"repository": {"name": "test-repo", "full_name": "my-org/test-repo"}, "commit": {"sha": "abc123"}}
+            if mode == "by-commit"
+            else minimal_hook_data
+        )
+        with _patched_webhook_deps() as deps:
+            if mode == "by-number":
+                deps.repo.get_pull.return_value = mock_pr
+            elif mode == "github-exception":
+                deps.repo.get_pull.side_effect = GithubException(404, "Not found")
+            else:
+                deps.repo.get_commit.return_value.get_pulls.return_value = [mock_pr]
+
+            gh = GithubWebhook(hook_data, minimal_headers, logger)
+            result = await gh.get_pull_request(number=123 if mode == "by-number" else None)
+
+        if mode == "by-number":
+            assert result == mock_pr
+            deps.repo.get_pull.assert_called_once_with(123)
+        elif mode == "github-exception":
+            assert result is None
+        else:
+            assert result == mock_pr
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            pytest.param({"tag": "v1.0.0"}, "test-repo:v1.0.0", id="explicit-tag"),
+            pytest.param({"pull_request": Mock(number=123)}, "test-repo:pr-123", id="open-pr"),
+            pytest.param(
+                {"is_merged": True, "pull_request": Mock(base=Mock(ref="develop"))},
+                "test-repo:develop",
+                id="merged-pr",
+            ),
+            pytest.param({}, None, id="no-args"),
+        ],
+    )
+    def test_container_repository_and_tag(
         self,
-        minimal_hook_data: dict,
+        minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
-        logger: Mock,
-        get_value_side_effect: Callable[..., object],
-        to_thread_sync: Callable[..., Awaitable[object]],
+        logger: logging.Logger,
+        kwargs: dict[str, Any],
+        expected: str | None,
     ) -> None:
-        """Test successful repository clone for PR."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
+        with _patched_webhook_deps():
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+            if kwargs:
+                gh.container_repository = "test-repo"
+                gh.container_tag = "latest"
+            assert gh.container_repository_and_tag(**kwargs) == expected
 
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_owner = Mock()
-                    mock_owner.login = "test-owner"
-                    mock_repo.owner = mock_owner
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Mock pull request
-                            mock_pr = Mock()
-                            mock_base = Mock()
-                            mock_base.ref = "main"
-                            mock_pr.base = mock_base
-
-                            # Mock run_command to succeed for all git operations
-                            async def mock_run_command(*_args: object, **_kwargs: object) -> tuple[bool, str, str]:
-                                return (True, "", "")
-
-                            with (
-                                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
-                                patch("asyncio.to_thread", side_effect=to_thread_sync),
-                            ):
-                                await gh._clone_repository(pull_request=mock_pr)
-
-                                # Verify clone succeeded
-                                assert gh._repo_cloned is True
-
-    @pytest.mark.asyncio
-    async def test_clone_repository_already_cloned(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test early return when repository already cloned."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-                            gh._repo_cloned = True  # Mark as already cloned
-
-                            mock_pr = Mock()
-
-                            with patch("webhook_server.libs.github_api.run_command") as mock_run_cmd:
-                                await gh._clone_repository(pull_request=mock_pr)
-
-                                # Verify run_command was never called
-                                mock_run_cmd.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_clone_repository_clone_failure(
+    @pytest.mark.parametrize(
+        ("attrs", "expected_present", "expected_absent"),
+        [
+            pytest.param(
+                {
+                    "tox": {"main": "all"},
+                    "build_and_push_container": {"repository": "test"},
+                    "pypi": {"username": "test"},
+                    "pre_commit": True,
+                    "conventional_title": "conventional",
+                },
+                ["tox", "build-container", "python-module-install", "pre-commit", "conventional-title"],
+                [],
+                id="all-builtin-features",
+            ),
+            pytest.param(
+                {
+                    "security_committer_identity_check": True,
+                    "security_suspicious_paths": ["Dockerfile", ".github/"],
+                    "tox": False,
+                    "build_and_push_container": False,
+                    "pypi": False,
+                    "pre_commit": False,
+                    "conventional_title": False,
+                    "custom_check_runs": [],
+                },
+                [SECURITY_COMMITTER_IDENTITY_STR, SECURITY_SUSPICIOUS_PATHS_STR],
+                [],
+                id="security-checks-enabled",
+            ),
+            pytest.param(
+                {
+                    "security_committer_identity_check": False,
+                    "security_suspicious_paths": [],
+                    "tox": False,
+                    "build_and_push_container": False,
+                    "pypi": False,
+                    "pre_commit": False,
+                    "conventional_title": False,
+                    "custom_check_runs": [],
+                },
+                [],
+                [SECURITY_COMMITTER_IDENTITY_STR, SECURITY_SUSPICIOUS_PATHS_STR],
+                id="security-checks-disabled",
+            ),
+        ],
+    )
+    def test_current_pull_request_supported_retest(
         self,
-        minimal_hook_data: dict,
+        minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
-        logger: Mock,
+        logger: logging.Logger,
+        attrs: dict[str, Any],
+        expected_present: list[str],
+        expected_absent: list[str],
+    ) -> None:
+        with _patched_webhook_deps():
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+            for k, v in attrs.items():
+                setattr(gh, k, v)
+            result = gh._current_pull_request_supported_retest
+
+        for item in expected_present:
+            assert item in result
+        for item in expected_absent:
+            assert item not in result
+
+    @pytest.mark.asyncio
+    async def test_get_last_commit(
+        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers, logger: logging.Logger
+    ) -> None:
+        with _patched_webhook_deps():
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+            mock_commits = [Mock(), Mock(), Mock()]
+            mock_pr = Mock()
+            mock_pr.get_commits.return_value = mock_commits
+            assert await gh._get_last_commit(mock_pr) == mock_commits[-1]
+
+    @pytest.mark.asyncio
+    async def test_clone_repository_success_and_already_cloned(
+        self,
+        minimal_hook_data: dict[str, Any],
+        minimal_headers: Headers,
+        logger: logging.Logger,
         get_value_side_effect: Callable[..., object],
     ) -> None:
-        """Test RuntimeError raised when git clone fails."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
+        with _patched_webhook_deps(token="test-token", get_value_side_effect=get_value_side_effect):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+            mock_pr = _mock_pr()
 
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
+            with (
+                patch("webhook_server.libs.github_api.run_command", new=AsyncMock(return_value=(True, "", ""))) as cmd,
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            ):
+                await gh._clone_repository(pull_request=mock_pr)
+                assert gh._repo_cloned is True
+                call_count = cmd.await_count
+                await gh._clone_repository(pull_request=mock_pr)
+                assert cmd.await_count == call_count
 
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            mock_pr = Mock()
-
-                            # Mock run_command to fail on clone
-                            async def mock_run_command(
-                                command: str, log_prefix: str, **_kwargs: object
-                            ) -> tuple[bool, str, str]:
-                                del log_prefix  # unused
-                                if "git clone" in command:
-                                    return (False, "", "Permission denied")
-                                return (True, "", "")
-
-                            with (
-                                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
-                                pytest.raises(RuntimeError, match="Failed to clone repository"),
-                            ):
-                                await gh._clone_repository(pull_request=mock_pr)
-
+    @pytest.mark.parametrize(
+        ("fail_match", "exc_to_raise", "expected_error"),
+        [
+            pytest.param("git clone", None, "Failed to clone repository", id="clone-failure"),
+            pytest.param("checkout", None, "Failed to checkout", id="checkout-failure"),
+            pytest.param("fetch origin +refs/pull/", None, "Failed to fetch PR", id="pr-ref-fetch-failure"),
+            pytest.param(None, ValueError("Unexpected error"), "Repository clone failed", id="general-exception"),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_clone_repository_checkout_failure(
+    async def test_clone_repository_errors(
         self,
-        minimal_hook_data: dict,
+        minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
-        logger: Mock,
         get_value_side_effect: Callable[..., object],
-        to_thread_sync: Callable[..., Awaitable[object]],
+        fail_match: str | None,
+        exc_to_raise: Exception | None,
+        expected_error: str,
     ) -> None:
-        """Test RuntimeError raised when git checkout fails."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
+        mock_logger = Mock()
+        with _patched_webhook_deps(token="test-token", get_value_side_effect=get_value_side_effect):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
+            mock_pr = _mock_pr(number=456)
 
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
+            async def _run_cmd(command: str, **_kwargs: object) -> tuple[bool, str, str]:
+                if exc_to_raise is not None:
+                    raise exc_to_raise
+                if fail_match is not None and fail_match in command:
+                    return (False, "", "git error")
+                return (True, "", "")
 
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_owner = Mock()
-                    mock_owner.login = "test-owner"
-                    mock_repo.owner = mock_owner
-                    mock_get_repo_api.return_value = mock_repo
+            with (
+                patch("webhook_server.libs.github_api.run_command", side_effect=_run_cmd),
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+                pytest.raises(RuntimeError, match=expected_error) as exc_info,
+            ):
+                await gh._clone_repository(pull_request=mock_pr)
 
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
+        if fail_match == "fetch origin +refs/pull/":
+            assert "456" in str(exc_info.value)
+            assert len(mock_logger.error.call_args_list) >= 1
 
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Mock pull request
-                            mock_pr = Mock()
-                            mock_base = Mock()
-                            mock_base.ref = "main"
-                            mock_pr.base = mock_base
-
-                            # Mock run_command: succeed for clone/config, fail for checkout
-                            async def mock_run_command(
-                                command: str, log_prefix: str, **_kwargs: object
-                            ) -> tuple[bool, str, str]:
-                                del log_prefix  # unused
-                                # PR checkout uses `git checkout -B main refs/webhook-base/main`,
-                                # so match checkout and branch separately
-                                if "checkout" in command and "main" in command:
-                                    return (False, "", "Branch not found")
-                                return (True, "", "")
-
-                            with (
-                                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
-                                patch("asyncio.to_thread", side_effect=to_thread_sync),
-                                pytest.raises(RuntimeError, match="Failed to checkout"),
-                            ):
-                                await gh._clone_repository(pull_request=mock_pr)
+    @pytest.mark.parametrize("kwargs", [{}, {"checkout_ref": ""}], ids=["no-args", "empty-checkout-ref"])
+    @pytest.mark.asyncio
+    async def test_clone_repository_invalid_arguments(
+        self,
+        minimal_hook_data: dict[str, Any],
+        minimal_headers: Headers,
+        logger: logging.Logger,
+        get_value_side_effect: Callable[..., object],
+        kwargs: dict[str, Any],
+    ) -> None:
+        with _patched_webhook_deps(token="test-token", get_value_side_effect=get_value_side_effect):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+            with pytest.raises(ValueError, match="requires either pull_request or checkout_ref"):
+                await gh._clone_repository(**kwargs)
 
     @pytest.mark.asyncio
     async def test_clone_repository_git_config_warnings(
         self,
-        minimal_hook_data: dict,
+        minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
-        logger: Mock,
         get_value_side_effect: Callable[..., object],
-        to_thread_sync: Callable[..., Awaitable[object]],
     ) -> None:
-        """Test that git config failures log warnings but don't raise exceptions."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
+        mock_logger = Mock()
+        with _patched_webhook_deps(token="test-token", get_value_side_effect=get_value_side_effect):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
+            mock_logger.warning.reset_mock()
 
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
+            async def _run_cmd(command: str, **_kwargs: object) -> tuple[bool, str, str]:
+                if "config user.name" in command or "config user.email" in command:
+                    return (False, "", "Config failed")
+                return (True, "", "")
 
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_owner = Mock()
-                    mock_owner.login = "test-owner"
-                    mock_repo.owner = mock_owner
-                    mock_get_repo_api.return_value = mock_repo
+            with (
+                patch("webhook_server.libs.github_api.run_command", side_effect=_run_cmd),
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            ):
+                await gh._clone_repository(pull_request=_mock_pr(number=123))
 
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Mock pull request
-                            mock_pr = Mock()
-                            mock_base = Mock()
-                            mock_base.ref = "main"
-                            mock_pr.base = mock_base
-                            mock_pr.number = 123
-
-                            # Mock run_command: succeed for clone/checkout, fail for config commands only
-                            async def mock_run_command(
-                                command: str, log_prefix: str, **_kwargs: object
-                            ) -> tuple[bool, str, str]:
-                                del log_prefix  # unused
-                                if "config user.name" in command or "config user.email" in command:
-                                    return (False, "", "Config failed")
-                                return (True, "", "")
-
-                            mock_logger = Mock()
-
-                            with (
-                                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
-                                patch("asyncio.to_thread", side_effect=to_thread_sync),
-                                patch.object(gh, "logger", mock_logger),
-                            ):
-                                await gh._clone_repository(pull_request=mock_pr)
-
-                                # Verify clone succeeded despite config failures
-                                assert gh._repo_cloned is True
-
-                                # Verify warnings were logged for each config failure
-                                warning_calls = [call for call in mock_logger.warning.call_args_list]
-                                assert len(warning_calls) == 2  # user.name, user.email
+        assert gh._repo_cloned is True
+        assert len(mock_logger.warning.call_args_list) == 2
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("api_user", "api_user_id", "expected_name", "expected_email"),
         [
             pytest.param(
-                "apiuser",
-                123456,
-                "apiuser",
-                "123456+apiuser@users.noreply.github.com",
-                id="api-user-with-id",
+                "apiuser", 123456, "apiuser", "123456+apiuser@users.noreply.github.com", id="api-user-with-id"
             ),
+            pytest.param("apiuser", 0, "apiuser", "apiuser@users.noreply.github.com", id="api-user-zero-id"),
             pytest.param(
-                "apiuser",
-                0,
-                "apiuser",
-                "apiuser@users.noreply.github.com",
-                id="api-user-zero-id",
-            ),
-            pytest.param(
-                "",
-                0,
-                "test-owner",
-                "test-owner@users.noreply.github.com",
-                id="empty-api-user-owner-fallback",
+                "", 0, "test-owner", "test-owner@users.noreply.github.com", id="empty-api-user-owner-fallback"
             ),
         ],
     )
@@ -2798,1150 +1028,354 @@ class TestGithubWebhook:
         minimal_headers: Headers,
         logger: logging.Logger,
         get_value_side_effect: Callable[..., object],
-        to_thread_sync: Callable[..., Awaitable[object]],
         api_user: str,
         api_user_id: int,
         expected_name: str,
         expected_email: str,
     ) -> None:
-        """Test _clone_repository configures git user.name and user.email from api_user/id or owner."""
-        with (
-            patch("webhook_server.libs.github_api.Config") as mock_config,
-            patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api,
-            patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api,
-            patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api,
-            patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color,
-        ):
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
-            mock_get_api.return_value = (
-                Mock(),
-                "test-token",
-                TokenProbe(login=api_user, remaining=5000, limit=5000, user_id=api_user_id),
-            )
-            mock_repo = Mock()
-            mock_repo.clone_url = "https://github.com/org/test-repo.git"
-            mock_owner = Mock()
-            mock_owner.login = "test-owner"
-            mock_repo.owner = mock_owner
-            mock_get_repo_api.return_value = mock_repo
-            mock_get_app_api.return_value = Mock()
-            mock_color.return_value = "test-repo"
+        probe = TokenProbe(login=api_user, remaining=5000, limit=5000, user_id=api_user_id)
+        executed_commands: list[str] = []
 
+        async def _run_cmd(command: str, **_kwargs: object) -> tuple[bool, str, str]:
+            executed_commands.append(command)
+            return (True, "", "")
+
+        with _patched_webhook_deps(token="test-token", probe=probe, get_value_side_effect=get_value_side_effect):
             gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-            mock_pr = Mock()
-            mock_base = Mock()
-            mock_base.ref = "main"
-            mock_pr.base = mock_base
-            mock_pr.number = 123
-
-            executed_commands: list[str] = []
-
-            async def mock_run_command(command: str, **_kwargs: object) -> tuple[bool, str, str]:
-                executed_commands.append(command)
-                return (True, "", "")
-
             with (
-                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
-                patch("asyncio.to_thread", side_effect=to_thread_sync),
+                patch("webhook_server.libs.github_api.run_command", side_effect=_run_cmd),
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
             ):
-                await gh._clone_repository(pull_request=mock_pr)
+                await gh._clone_repository(pull_request=_mock_pr(number=123))
 
-            assert gh._repo_cloned is True
-            git_cmd = f"git -C {gh.clone_repo_dir}"
-            assert f"{git_cmd} config user.name {expected_name}" in executed_commands
-            assert f"{git_cmd} config user.email {expected_email}" in executed_commands
-
-    @pytest.mark.asyncio
-    async def test_clone_repository_pr_ref_fetch_failure_raises(
-        self,
-        minimal_hook_data: dict,
-        minimal_headers: Headers,
-        logger: Mock,
-        get_value_side_effect: Callable[..., object],
-        to_thread_sync: Callable[..., Awaitable[object]],
-    ) -> None:
-        """Test that PR ref fetch failure raises RuntimeError (fatal error)."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_owner = Mock()
-                    mock_owner.login = "test-owner"
-                    mock_repo.owner = mock_owner
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Mock pull request
-                            mock_pr = Mock()
-                            mock_base = Mock()
-                            mock_base.ref = "main"
-                            mock_pr.base = mock_base
-                            mock_pr.number = 456
-
-                            # Mock run_command: succeed for clone, fail for PR ref fetch
-                            async def mock_run_command(
-                                command: str, log_prefix: str, **_kwargs: object
-                            ) -> tuple[bool, str, str]:
-                                del log_prefix  # unused
-                                if "fetch origin +refs/pull/" in command:
-                                    return (False, "", "Fetch failed: PR ref not found")
-                                return (True, "", "")
-
-                            mock_logger = Mock()
-
-                            with (
-                                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
-                                patch("asyncio.to_thread", side_effect=to_thread_sync),
-                                patch.object(gh, "logger", mock_logger),
-                            ):
-                                with pytest.raises(RuntimeError) as exc_info:
-                                    await gh._clone_repository(pull_request=mock_pr)
-
-                                # Verify error message contains PR number and error
-                                assert "456" in str(exc_info.value)
-                                assert "Failed to fetch PR" in str(exc_info.value)
-
-                                # Verify error was logged
-                                error_calls = list(mock_logger.error.call_args_list)
-                                assert len(error_calls) >= 1
-
-    @pytest.mark.asyncio
-    async def test_clone_repository_general_exception(
-        self,
-        minimal_hook_data: dict,
-        minimal_headers: Headers,
-        logger: Mock,
-        get_value_side_effect: Callable[..., object],
-    ) -> None:
-        """Test exception handling during clone operation."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            mock_pr = Mock()
-
-                            # Mock run_command to raise an exception
-                            async def mock_run_command(*_args: object, **_kwargs: object) -> tuple[bool, str, str]:
-                                raise ValueError("Unexpected error during git operation")
-
-                            with (
-                                patch("webhook_server.libs.github_api.run_command", side_effect=mock_run_command),
-                                pytest.raises(RuntimeError, match="Repository clone failed"),
-                            ):
-                                await gh._clone_repository(pull_request=mock_pr)
-
-    @pytest.mark.asyncio
-    async def test_clone_repository_no_arguments(
-        self, minimal_hook_data: dict, minimal_headers: Headers, logger: Mock
-    ) -> None:
-        """Test _clone_repository raises ValueError when no arguments provided."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_get_repo_api.return_value = Mock()
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Test that calling _clone_repository with no arguments raises ValueError
-                            with pytest.raises(ValueError, match="requires either pull_request or checkout_ref"):
-                                await gh._clone_repository()
-
-    @pytest.mark.asyncio
-    async def test_clone_repository_empty_checkout_ref(
-        self,
-        minimal_hook_data: dict,
-        minimal_headers: Headers,
-        logger: Mock,
-        tmp_path: Path,
-        get_value_side_effect: Callable[..., object],
-    ) -> None:
-        """Test _clone_repository raises ValueError when checkout_ref is empty string."""
-        with (
-            patch("webhook_server.libs.github_api.Config") as mock_config_cls,
-            patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api,
-            patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo,
-            patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_github_app_api,
-        ):
-            # Setup mocks
-            mock_config = Mock()
-            mock_config.repository_data = {"enabled": True}
-            mock_config.get_value.side_effect = get_value_side_effect
-            mock_config.data_dir = str(tmp_path)
-            mock_config_cls.return_value = mock_config
-
-            mock_api = Mock()
-            mock_api.get_rate_limit.return_value = Mock(rate=Mock(remaining=5000, limit=5000))
-            mock_get_api.return_value = (
-                mock_api,
-                "test-token",
-                TokenProbe(login="test-user", remaining=5000, limit=5000),
-            )
-
-            mock_repository = Mock()
-            mock_repository.clone_url = "https://github.com/test/repo.git"
-            mock_get_repo.return_value = mock_repository
-            mock_get_github_app_api.return_value = mock_api
-
-            # Create webhook
-            webhook = GithubWebhook(
-                hook_data=minimal_hook_data,
-                headers=minimal_headers,
-                logger=logger,
-            )
-
-            # Test that calling _clone_repository with empty string raises ValueError
-            with pytest.raises(ValueError, match="requires either pull_request or checkout_ref"):
-                await webhook._clone_repository(checkout_ref="")
+        git_cmd = f"git -C {gh.clone_repo_dir}"
+        assert f"{git_cmd} config user.name {expected_name}" in executed_commands
+        assert f"{git_cmd} config user.email {expected_email}" in executed_commands
 
     @pytest.mark.asyncio
     async def test_clone_repository_checkout_ref_fetch_path_for_tag(
         self,
-        minimal_hook_data: dict,
+        minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
-        logger: Mock,
+        logger: logging.Logger,
         get_value_side_effect: Callable[..., object],
-        to_thread_sync: Callable[..., Awaitable[object]],
     ) -> None:
-        """Test _clone_repository with checkout_ref fetches and checks out the correct tag.
+        executed_commands: list[str] = []
 
-        Note: checkout_ref is now only used for tags, as branch pushes skip cloning.
+        async def _run_cmd(command: str, **_kwargs: object) -> tuple[bool, str, str]:
+            executed_commands.append(command)
+            return (True, "", "")
 
-        Verifies that when checkout_ref="refs/tags/v1.0.0" is provided:
-        1. git fetch origin refs/tags/v1.0.0:refs/tags/v1.0.0 is called
-        2. git checkout v1.0.0 is called
-        """
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
+        with _patched_webhook_deps(token="test-token", get_value_side_effect=get_value_side_effect):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+            with (
+                patch("webhook_server.libs.github_api.run_command", side_effect=_run_cmd),
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            ):
+                await gh._clone_repository(checkout_ref="refs/tags/v1.0.0")
 
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_owner = Mock()
-                    mock_owner.login = "test-owner"
-                    mock_repo.owner = mock_owner
-                    mock_get_repo_api.return_value = mock_repo
-
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
-
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Track commands executed
-                            executed_commands: list[str] = []
-
-                            async def mock_run_command(command: str, **_kwargs: object) -> tuple[bool, str, str]:
-                                executed_commands.append(command)
-                                return (True, "", "")
-
-                            with (
-                                patch(
-                                    "webhook_server.libs.github_api.run_command",
-                                    side_effect=mock_run_command,
-                                ),
-                                patch("asyncio.to_thread", side_effect=to_thread_sync),
-                            ):
-                                await gh._clone_repository(checkout_ref="refs/tags/v1.0.0")
-
-                                # Verify clone succeeded
-                                assert gh._repo_cloned is True
-
-                                # Verify tag fetch command contains the expected refspec
-                                # Using flexible matching to tolerate added git flags
-                                tag_refspec = "refs/tags/v1.0.0:refs/tags/v1.0.0"
-                                fetch_commands = [cmd for cmd in executed_commands if tag_refspec in cmd]
-                                assert len(fetch_commands) == 1, (
-                                    f"Expected exactly one fetch command containing refspec '{tag_refspec}', "
-                                    f"got: {fetch_commands}"
-                                )
-
-                                # Verify checkout command contains the tag name
-                                checkout_commands = [
-                                    cmd for cmd in executed_commands if "checkout" in cmd and "v1.0.0" in cmd
-                                ]
-                                assert len(checkout_commands) == 1, (
-                                    f"Expected exactly one checkout command for v1.0.0, got: {checkout_commands}"
-                                )
+        assert gh._repo_cloned is True
+        assert len([c for c in executed_commands if "refs/tags/v1.0.0:refs/tags/v1.0.0" in c]) == 1
+        assert len([c for c in executed_commands if "checkout" in c and "v1.0.0" in c]) == 1
 
     @pytest.mark.asyncio
     async def test_clone_repository_fetches_base_branch_for_pr(
         self,
-        minimal_hook_data: dict,
+        minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
-        logger: Mock,
+        logger: logging.Logger,
         get_value_side_effect: Callable[..., object],
-        to_thread_sync: Callable[..., Awaitable[object]],
     ) -> None:
-        """Test _clone_repository fetches base branch before PR ref when pull_request is provided.
+        """PR clone fetches live base branch (mirrored to refs/webhook-base) before PR ref."""
+        executed_commands: list[str] = []
 
-        Verifies that when _clone_repository is called with a pull_request:
-        1. git fetch origin {base_ref} is called first (base branch fetch)
-        2. git fetch origin +refs/pull/{pr_number}/head:refs/remotes/origin/pr/{pr_number} is called
-        3. The base branch fetch happens BEFORE the PR ref fetch
-        """
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
+        async def _run_cmd(command: str, **_kwargs: object) -> tuple[bool, str, str]:
+            executed_commands.append(command)
+            return (True, "", "")
 
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    "test-token",
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
+        with _patched_webhook_deps(token="test-token", get_value_side_effect=get_value_side_effect):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
+            gh.pr_base_ref = "stale-branch"
+            mock_pr = _mock_pr(number=123, base_ref="release-1.0")
+            with (
+                patch("webhook_server.libs.github_api.run_command", side_effect=_run_cmd),
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            ):
+                await gh._clone_repository(pull_request=mock_pr)
 
-                with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                    mock_repo = Mock()
-                    mock_repo.clone_url = "https://github.com/org/test-repo.git"
-                    mock_owner = Mock()
-                    mock_owner.login = "test-owner"
-                    mock_repo.owner = mock_owner
-                    mock_get_repo_api.return_value = mock_repo
+        assert gh._repo_cloned is True
+        base_fetches = [c for c in executed_commands if "fetch" in c and "release-1.0" in c and "refs/pull" not in c]
+        assert len(base_fetches) == 1
+        assert "+refs/heads/release-1.0:refs/remotes/origin/release-1.0" in base_fetches[0]
+        assert "+refs/heads/release-1.0:refs/webhook-base/release-1.0" in base_fetches[0]
+        assert len([c for c in executed_commands if "checkout -B release-1.0 refs/webhook-base/release-1.0" in c]) == 1
 
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                        mock_get_app_api.return_value = Mock()
+        pr_refspec = "+refs/pull/123/head:refs/remotes/origin/pr/123"
+        assert len([c for c in executed_commands if pr_refspec in c]) == 1
+        assert executed_commands.index(base_fetches[0]) < next(
+            i for i, c in enumerate(executed_commands) if pr_refspec in c
+        )
+        assert gh.pr_base_ref == "release-1.0"
+        assert gh.pull_request is mock_pr
 
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix") as mock_color:
-                            mock_color.return_value = "test-repo"
-
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-                            # Mock pull request with base.ref = "release-1.0" and number = 123
-                            mock_pr = Mock()
-                            mock_base = Mock()
-                            mock_base.ref = "release-1.0"
-                            mock_pr.base = mock_base
-                            mock_pr.number = 123
-
-                            # Pre-set a stale value to verify _clone_repository uses the live base.ref
-                            gh.pr_base_ref = "stale-branch"
-
-                            # Track commands executed in order
-                            executed_commands: list[str] = []
-
-                            async def mock_run_command(command: str, **_kwargs: object) -> tuple[bool, str, str]:
-                                executed_commands.append(command)
-                                return (True, "", "")
-
-                            with (
-                                patch(
-                                    "webhook_server.libs.github_api.run_command",
-                                    side_effect=mock_run_command,
-                                ),
-                                patch("asyncio.to_thread", side_effect=to_thread_sync),
-                            ):
-                                await gh._clone_repository(pull_request=mock_pr)
-
-                                # Verify clone succeeded
-                                assert gh._repo_cloned is True
-
-                                # Verify base branch fetch command contains the branch name
-                                # Using flexible matching to tolerate added git flags
-                                base_branch = "release-1.0"
-                                base_fetch_commands = [
-                                    cmd
-                                    for cmd in executed_commands
-                                    if "fetch" in cmd and base_branch in cmd and "refs/pull" not in cmd
-                                ]
-                                assert len(base_fetch_commands) == 1, (
-                                    f"Expected exactly one fetch command for base branch '{base_branch}', "
-                                    f"got: {base_fetch_commands}"
-                                )
-
-                                # Base ref must be fetched by exact refspec so the live base branch is available
-                                base_refspec = "+refs/heads/release-1.0:refs/remotes/origin/release-1.0"
-                                assert base_refspec in base_fetch_commands[0], (
-                                    f"Base fetch command should contain refspec '{base_refspec}', "
-                                    f"got: {base_fetch_commands[0]}"
-                                )
-
-                                # And mirrored under refs/webhook-base for the PR checkout
-                                webhook_base_refspec = "+refs/heads/release-1.0:refs/webhook-base/release-1.0"
-                                assert webhook_base_refspec in base_fetch_commands[0], (
-                                    f"Base fetch command should contain refspec '{webhook_base_refspec}', "
-                                    f"got: {base_fetch_commands[0]}"
-                                )
-
-                                # PR checkout uses the webhook-base ref, not the remote ref
-                                checkout_refspec = "checkout -B release-1.0 refs/webhook-base/release-1.0"
-                                checkout_commands = [cmd for cmd in executed_commands if checkout_refspec in cmd]
-                                assert len(checkout_commands) == 1, (
-                                    f"Expected exactly one checkout command containing '{checkout_refspec}', "
-                                    f"got: {checkout_commands}"
-                                )
-
-                                # Verify PR ref fetch command contains the expected refspec
-                                pr_refspec = "+refs/pull/123/head:refs/remotes/origin/pr/123"
-                                pr_fetch_commands = [cmd for cmd in executed_commands if pr_refspec in cmd]
-                                assert len(pr_fetch_commands) == 1, (
-                                    f"Expected exactly one PR ref fetch command containing '{pr_refspec}', "
-                                    f"got: {pr_fetch_commands}"
-                                )
-
-                                # Verify order: base branch fetch should come BEFORE PR ref fetch
-                                # Use index into executed_commands for ordering check
-                                base_fetch_index = next(
-                                    i
-                                    for i, cmd in enumerate(executed_commands)
-                                    if "fetch" in cmd and base_branch in cmd and "refs/pull" not in cmd
-                                )
-                                pr_fetch_index = next(i for i, cmd in enumerate(executed_commands) if pr_refspec in cmd)
-                                assert base_fetch_index < pr_fetch_index, (
-                                    f"Base branch fetch (index {base_fetch_index}) should come before "
-                                    f"PR ref fetch (index {pr_fetch_index}). "
-                                    f"Commands: {executed_commands}"
-                                )
-
-                                # Base ref and PR object are stored for later live base diffing;
-                                # the stale value was replaced by the live base.ref
-                                assert gh.pr_base_ref == "release-1.0"
-                                assert gh.pull_request is mock_pr
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=())
-    async def test_process_push_event_deletion(
-        self,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_api: Mock,
-        mock_get_repo: Mock,
-    ) -> None:
-        """Test that push event with deletion=True is skipped without cloning repository.
-
-        Verifies:
-        - Processing is skipped when hook_data["deleted"] == True
-        - _clone_repository is NOT called
-        - Appropriate log messages are generated
-        - Returns None
-        """
-        # Prepare deletion push payload
-        push_deletion_payload = {
+    @pytest.mark.parametrize(
+        ("ref", "deleted", "expect_clone_and_handler"),
+        [
+            pytest.param("refs/tags/v1.0.0", False, True, id="tag-push"),
+            pytest.param("refs/heads/feature-branch", True, False, id="deletion"),
+            pytest.param("refs/heads/main", False, False, id="branch-push-skips-clone"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_process_push_event(self, ref: str, deleted: bool, expect_clone_and_handler: bool) -> None:
+        payload = {
             "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
-            "ref": "refs/heads/feature-branch",
-            "deleted": True,  # Key field indicating deletion
-            "commits": [],
+            "ref": ref,
+            "deleted": deleted,
+            "commits": [] if deleted else [{"id": "abc123", "message": "Test commit", "author": {"name": "Test User"}}],
         }
-
-        # Mock GitHub API to prevent network calls
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-        mock_api.get_rate_limit.return_value = Mock(rate=Mock(remaining=4990))
-
-        # Mock repository with proper clone_url
-        mock_repository = Mock()
-        mock_repository.clone_url = "https://github.com/test/repo.git"
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_get_repo.return_value = mock_repository
-        mock_get_apis.return_value = []  # Return empty list to skip the problematic property code
-        mock_repo_local_data.return_value = {}
-
-        headers = Headers({"X-GitHub-Event": "push", "X-GitHub-Delivery": "test-deletion-123"})
-
-        # Create mock logger to verify log messages
         mock_logger = Mock()
-        webhook = GithubWebhook(hook_data=push_deletion_payload, headers=headers, logger=mock_logger)
+        with (
+            _manifest_webhook_patches(),
+            patch(
+                "webhook_server.libs.handlers.push_handler.PushHandler.process_push_webhook_data",
+                new=AsyncMock(return_value=None),
+            ) as mock_process_push,
+        ):
+            webhook = GithubWebhook(hook_data=payload, headers=Headers({"X-GitHub-Event": "push"}), logger=mock_logger)
+            with patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)) as mock_clone:
+                assert await webhook.process() is None
 
-        # Mock _clone_repository to verify it's NOT called
-        with patch.object(webhook, "_clone_repository", new=AsyncMock()) as mock_clone:
-            result = await webhook.process()
+        if expect_clone_and_handler:
+            mock_clone.assert_awaited_once()
+            mock_process_push.assert_awaited_once()
+        else:
+            mock_clone.assert_not_awaited()
+            mock_process_push.assert_not_awaited()
+        if deleted:
+            info_calls = [str(call).lower() for call in mock_logger.info.call_args_list]
+            assert any("deletion detected" in c for c in info_calls)
+            assert any("deletion event (skipped)" in c for c in info_calls)
 
-            # Verify _clone_repository was NOT called (deletion should skip cloning)
-            mock_clone.assert_not_called()
-
-            # Verify return value is None (process() returns None now)
-            assert result is None
-
-            # Verify appropriate log messages
-            # Check that deletion detection was logged
-            info_calls = [str(call) for call in mock_logger.info.call_args_list]
-            assert any("deletion detected" in call.lower() for call in info_calls), (
-                f"Expected 'deletion detected' in info logs. Got: {info_calls}"
-            )
-
-            # Verify completion log with "deletion event (skipped)" message
-            assert any("deletion event (skipped)" in call.lower() for call in info_calls), (
-                f"Expected 'deletion event (skipped)' in info logs. Got: {info_calls}"
-            )
-
-    @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.handlers.push_handler.PushHandler.process_push_webhook_data")
-    @patch("webhook_server.utils.helpers.get_apis_and_tokes_from_config")
-    @patch("webhook_server.libs.config.Config.repository_local_data")
-    @patch("webhook_server.libs.github_api.GithubWebhook.get_api_users", return_value=())
-    async def test_process_push_event_branch_push_skips_clone(
-        self,
-        mock_auto_verified_prop: Mock,
-        mock_repo_local_data: Mock,
-        mock_get_apis: Mock,
-        mock_process_push: Mock,
-        mock_api_rate_limit: Mock,
-        mock_repo_api: Mock,
-        mock_get_repo: Mock,
-    ) -> None:
-        """Test that branch push event skips cloning.
-
-        Branch pushes don't require cloning because PushHandler only
-        processes tags (PyPI upload, container build).
-
-        Verifies:
-        - _clone_repository is NOT called for branch pushes
-        - PushHandler.process_push_webhook_data is NOT called
-        - Returns None
-        """
-        # Branch push payload
-        push_branch_payload = {
-            "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
-            "ref": "refs/heads/main",
-            "deleted": False,
-            "commits": [{"id": "abc123", "message": "Test commit", "author": {"name": "Test User"}}],
-        }
-
-        # Mock GitHub API to prevent network calls
-        mock_api = Mock()
-        mock_api.rate_limiting = [100, 5000]
-        mock_user = Mock()
-        mock_user.login = "test-user"
-        mock_api.get_user.return_value = mock_user
-
-        # Mock repository with proper clone_url
-        mock_repository = Mock()
-        mock_repository.clone_url = "https://github.com/test/repo.git"
-
-        mock_api_rate_limit.return_value = (mock_api, "TOKEN", TokenProbe(login="USER", remaining=5000, limit=5000))
-        mock_repo_api.return_value = Mock()
-        mock_get_repo.return_value = mock_repository
-        mock_get_apis.return_value = []
-        mock_repo_local_data.return_value = {}
-
-        headers = Headers({"X-GitHub-Event": "push", "X-GitHub-Delivery": "test-branch-push-456"})
-        mock_logger = Mock()
-        webhook = GithubWebhook(hook_data=push_branch_payload, headers=headers, logger=mock_logger)
-
-        # Mock _clone_repository to verify it is NOT called for branch pushes
-        with patch.object(webhook, "_clone_repository", new=AsyncMock(return_value=None)) as mock_clone:
-            result = await webhook.process()
-
-            # Verify _clone_repository was NOT called (branch push skips cloning)
-            mock_clone.assert_not_called()
-
-            # Verify PushHandler.process_push_webhook_data was NOT called
-            mock_process_push.assert_not_called()
-
-            # Verify return value is None
-            assert result is None
-
+    @pytest.mark.parametrize("rmtree_fails", [False, True], ids=["success", "permission-error"])
     @pytest.mark.asyncio
     async def test_cleanup(
-        self,
-        minimal_hook_data: dict,
-        minimal_headers: Headers,
-        to_thread_sync: Callable[..., Awaitable[object]],
+        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers, rmtree_fails: bool
     ) -> None:
-        """Test cleanup method removes temporary directory."""
         mock_logger = Mock()
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
+        with _patched_webhook_deps():
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
+            gh.clone_repo_dir = "/tmp/fake-clone-dir"
+            side_effect = PermissionError("Access denied") if rmtree_fails else None
+            with (
+                patch("os.path.exists", return_value=True),
+                patch("shutil.rmtree", side_effect=side_effect) as mock_rmtree,
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+            ):
+                await gh.cleanup()
 
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
+        mock_rmtree.assert_called_once_with("/tmp/fake-clone-dir", ignore_errors=True)
+        if rmtree_fails:
+            mock_logger.warning.assert_called()
+        else:
+            mock_logger.debug.assert_called()
 
-                with patch("webhook_server.libs.github_api.get_github_repo_api"):
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api"):
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix"):
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
-
-                            # Set a fake clone dir
-                            gh.clone_repo_dir = "/tmp/fake-clone-dir"
-
-                            with patch("os.path.exists", return_value=True):
-                                with patch("shutil.rmtree") as mock_rmtree:
-                                    with patch("asyncio.to_thread", side_effect=to_thread_sync):
-                                        await gh.cleanup()
-
-                                        mock_rmtree.assert_called_once_with("/tmp/fake-clone-dir", ignore_errors=True)
-                                        mock_logger.debug.assert_called()
-
-    @pytest.mark.asyncio
-    async def test_cleanup_exception(
-        self,
-        minimal_hook_data: dict,
-        minimal_headers: Headers,
-        to_thread_sync: Callable[..., Awaitable[object]],
-    ) -> None:
-        """Test cleanup method handles exceptions."""
-        mock_logger = Mock()
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api"):
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api"):
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix"):
-                            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
-
-                            gh.clone_repo_dir = "/tmp/fake-clone-dir"
-
-                            with patch("os.path.exists", return_value=True):
-
-                                def rmtree_fail(*args, **kwargs):
-                                    raise PermissionError("Access denied")
-
-                                with patch("shutil.rmtree", side_effect=rmtree_fail):
-                                    with patch("asyncio.to_thread", side_effect=to_thread_sync):
-                                        await gh.cleanup()
-
-                                        mock_logger.warning.assert_called()
-
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
     def test_enabled_labels_with_non_string_entries_logs_warning(
-        self,
-        mock_color: Mock,
-        mock_get_app_api: Mock,
-        mock_get_repo_api: Mock,
-        mock_get_api: Mock,
-        mock_config: Mock,
-        minimal_hook_data: dict,
-        minimal_headers: Headers,
+        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers
     ) -> None:
-        """Test that non-string entries in enabled-labels are sanitized and logged."""
         mock_logger = Mock()
 
-        # Configure mock to return enabled-labels with non-string items
-        def get_value_side_effect(value: str, *_args: object, **kwargs: object) -> object:
+        def _get_value(value: str, *_args: object, **kwargs: object) -> object:
             if value == "labels":
-                # Return labels config with non-string entries in enabled-labels
-                return {
-                    "enabled-labels": [
-                        "verified",  # Valid string - valid category
-                        {"key1": "val1", "key2": "val2"},  # Dict - should be sanitized
-                        ["nested", "list"],  # List - should be sanitized
-                        12345,  # Integer - should be sanitized
-                    ]
-                }
+                return {"enabled-labels": ["verified", {"key1": "val1", "key2": "val2"}, ["nested", "list"], 12345]}
             if value == "mask-sensitive-data":
                 return True
             return kwargs.get("return_on_none")
 
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_config.return_value.get_value.side_effect = get_value_side_effect
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
+        with _patched_webhook_deps(get_value_side_effect=_get_value):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
 
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
-
-        # Verify warning was logged about non-string entries
-        mock_logger.warning.assert_called()
-        # Search through all warning calls for the non-string entries warning
         warning_calls = [call[0][0] for call in mock_logger.warning.call_args_list]
         non_string_warning = next(
-            (msg for msg in warning_calls if "Non-string entries in enabled-labels were ignored" in msg),
-            None,
+            (msg for msg in warning_calls if "Non-string entries in enabled-labels were ignored" in msg), None
         )
-        assert non_string_warning is not None, (
-            f"Expected warning about non-string entries not found in: {warning_calls}"
-        )
+        assert non_string_warning is not None
         assert "dict(keys=" in non_string_warning
         assert "list(len=2)" in non_string_warning
         assert "int(" in non_string_warning
-
-        # Verify only valid string entries are kept (and filtered to valid categories)
         assert gh.enabled_labels is not None
         assert "verified" in gh.enabled_labels
 
-    def test_validate_custom_check_runs_builtin_collision(
-        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers
-    ) -> None:
-        """Test that custom checks with names colliding with built-in checks are rejected."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            # Mock get_value to return custom checks with colliding names
-            def get_value_side_effect(
-                value: str, *_args: object, **_kwargs: object
-            ) -> list[dict[str, str]] | dict[str, object] | None:
-                if value == "custom-check-runs":
-                    return [
-                        {"name": "tox", "command": "tox -e py39"},  # Collision with TOX_STR
-                        {"name": "pre-commit", "command": "pre-commit run"},  # Collision with PRE_COMMIT_STR
-                        {"name": "build-container", "command": "docker build"},  # Collision with BUILD_CONTAINER_STR
-                        {"name": "python-module-install", "command": "pip install"},  # Collision
-                        {"name": "conventional-title", "command": "commitlint"},  # Collision
-                        {"name": "valid-custom-check", "command": "pytest"},  # Valid custom check
-                    ]
-                if value == "container":
-                    return {}
-                if value == "pypi":
-                    return {}
-                return None
-
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    TEST_GITHUB_TOKEN,
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api"):
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api"):
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix"):
-                            # Mock shutil.which to return True for all executables
-                            with patch("shutil.which", return_value="/usr/bin/command"):
-                                mock_logger = Mock()
-                                gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
-
-                                # Verify that only the valid custom check was accepted
-                                assert len(gh.custom_check_runs) == 1
-                                assert gh.custom_check_runs[0]["name"] == "valid-custom-check"
-
-                                # Verify that warnings were logged for each collision
-                                # Extract actual message strings from call args (first positional argument)
-                                warning_messages = [args[0] for args, _ in mock_logger.warning.call_args_list if args]
-                                assert any("'tox' conflicts with built-in check" in msg for msg in warning_messages)
-                                assert any(
-                                    "'pre-commit' conflicts with built-in check" in msg for msg in warning_messages
-                                )
-                                assert any(
-                                    "'build-container' conflicts with built-in check" in msg for msg in warning_messages
-                                )
-                                assert any(
-                                    "'python-module-install' conflicts with built-in check" in msg
-                                    for msg in warning_messages
-                                )
-                                assert any(
-                                    "'conventional-title' conflicts with built-in check" in msg
-                                    for msg in warning_messages
-                                )
-
-    def test_validate_custom_check_runs_duplicate_names(
-        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers
-    ) -> None:
-        """Test that duplicate custom check names are rejected."""
-        with patch("webhook_server.libs.github_api.Config") as mock_config:
-            mock_config.return_value.repository = True
-            mock_config.return_value.repository_local_data.return_value = {}
-
-            # Mock get_value to return custom checks with duplicate names
-            def get_value_side_effect(
-                value: str, *_args: object, **_kwargs: object
-            ) -> list[dict[str, str]] | dict[str, object] | None:
-                if value == "custom-check-runs":
-                    return [
-                        {"name": "my-check", "command": "pytest"},
-                        {"name": "my-check", "command": "ruff check"},  # Duplicate name
-                        {"name": "another-check", "command": "mypy"},
-                    ]
-                if value == "container":
-                    return {}
-                if value == "pypi":
-                    return {}
-                return None
-
-            mock_config.return_value.get_value.side_effect = get_value_side_effect
-
-            with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                mock_get_api.return_value = (
-                    Mock(),
-                    TEST_GITHUB_TOKEN,
-                    TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                )
-
-                with patch("webhook_server.libs.github_api.get_github_repo_api"):
-                    with patch("webhook_server.libs.github_api.get_repository_github_app_api"):
-                        with patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix"):
-                            # Mock shutil.which to return True for all executables
-                            with patch("shutil.which", return_value="/usr/bin/command"):
-                                mock_logger = Mock()
-                                gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
-
-                                # Verify that only unique names are kept (first occurrence wins)
-                                assert len(gh.custom_check_runs) == 2
-                                check_names = [c["name"] for c in gh.custom_check_runs]
-                                assert "my-check" in check_names
-                                assert "another-check" in check_names
-
-                                # Verify that warning was logged for duplicate
-                                warning_messages = [
-                                    call.args[0] for call in mock_logger.warning.call_args_list if call.args
-                                ]
-                                assert any("Duplicate custom check name 'my-check'" in msg for msg in warning_messages)
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("action", "should_recheck"),
+        ("custom_checks", "expected_names", "expected_warning_fragments"),
         [
-            ("resolved", True),
-            ("unresolved", True),
-            ("created", False),
+            pytest.param(
+                [
+                    {"name": "tox", "command": "tox -e py39"},
+                    {"name": "pre-commit", "command": "pre-commit run"},
+                    {"name": "build-container", "command": "docker build"},
+                    {"name": "python-module-install", "command": "pip install"},
+                    {"name": "conventional-title", "command": "commitlint"},
+                    {"name": "valid-custom-check", "command": "pytest"},
+                ],
+                ["valid-custom-check"],
+                [
+                    "'tox' conflicts with built-in check",
+                    "'pre-commit' conflicts with built-in check",
+                    "'build-container' conflicts with built-in check",
+                    "'python-module-install' conflicts with built-in check",
+                    "'conventional-title' conflicts with built-in check",
+                ],
+                id="builtin-collisions",
+            ),
+            pytest.param(
+                [
+                    {"name": "my-check", "command": "pytest"},
+                    {"name": "my-check", "command": "ruff check"},
+                    {"name": "another-check", "command": "mypy"},
+                ],
+                ["my-check", "another-check"],
+                ["Duplicate custom check name 'my-check'"],
+                id="duplicate-names",
+            ),
         ],
     )
-    async def test_process_review_thread_event(self, action: str, should_recheck: bool) -> None:
-        """Test processing pull_request_review_thread event with various actions."""
-        logger = Mock()
-        review_thread_data = {
-            "action": action,
-            "pull_request": {"number": 42},
-            "repository": {"name": "test-repo", "full_name": "org/test-repo"},
-        }
-        headers = Headers({"X-GitHub-Event": "pull_request_review_thread", "X-GitHub-Delivery": "abc"})
+    def test_validate_custom_check_runs(
+        self,
+        minimal_hook_data: dict[str, Any],
+        minimal_headers: Headers,
+        custom_checks: list[dict[str, str]],
+        expected_names: list[str],
+        expected_warning_fragments: list[str],
+    ) -> None:
+        mock_logger = Mock()
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        def _get_value(value: str, *_args: object, **_kwargs: object) -> Any:
+            if value == "custom-check-runs":
+                return custom_checks
+            if value in ("container", "pypi"):
+                return {}
+            return None
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+        with (
+            _patched_webhook_deps(token=TEST_GITHUB_TOKEN, get_value_side_effect=_get_value),
+            patch("shutil.which", return_value="/usr/bin/command"),
+        ):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
 
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    mock_pr = Mock()
-                    mock_pr.head.sha = "abc123"
-                    mock_pr.title = "Test PR"
-                    mock_pr.number = 42
-                    mock_pr.draft = False
-                    mock_pr.user.login = "testuser"
-                    mock_pr.base.ref = "main"
-                    mock_pr.get_commits.return_value = [Mock()]
-                    mock_pr.get_files.return_value = []
-                    mock_repo.get_pull.return_value = mock_pr
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
-
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
-
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_api1 = Mock()
-                                mock_api1.rate_limiting = [0, 5000]
-                                mock_api1.get_user.return_value.login = "user1"
-                                mock_get_apis.return_value = [(mock_api1, "token1")]
-
-                                with patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler:
-                                    mock_pr_handler.return_value.check_if_can_be_merged = AsyncMock(return_value=None)
-
-                                    with patch(
-                                        "webhook_server.libs.github_api.OwnersFileHandler"
-                                    ) as mock_owners_handler:
-                                        mock_owners_instance = Mock()
-                                        mock_owners_instance.initialize = AsyncMock(return_value=mock_owners_instance)
-                                        mock_owners_handler.return_value = mock_owners_instance
-
-                                        with patch.object(
-                                            GithubWebhook, "_clone_repository", new_callable=AsyncMock
-                                        ) as mock_clone:
-                                            webhook = GithubWebhook(review_thread_data, headers, logger)
-                                            webhook._recheck_merge_eligibility_debounced = (
-                                                webhook._recheck_merge_eligibility
-                                            )
-
-                                            with patch.object(
-                                                webhook,
-                                                "get_api_users",
-                                                new_callable=AsyncMock,
-                                                return_value=(),
-                                            ) as mock_add_api_users:
-                                                with patch.object(
-                                                    webhook, "get_pull_request", new_callable=AsyncMock
-                                                ) as mock_get_pr:
-                                                    mock_get_pr.return_value = mock_pr
-                                                    await webhook.process()
-
-                                                    if should_recheck:
-                                                        mock_add_api_users.assert_awaited_once()
-                                                        mock_get_pr.assert_awaited()
-                                                        mock_clone.assert_awaited_once()
-                                                        mock_owners_instance.initialize.assert_awaited_once()
-                                                        mock_pr_handler.assert_called_once_with(
-                                                            github_webhook=webhook,
-                                                            owners_file_handler=mock_owners_instance,
-                                                        )
-                                                        mock_pr_handler.return_value.check_if_can_be_merged.assert_awaited_once()
-                                                    else:
-                                                        # Early exit before add_api_users saves rate limit
-                                                        mock_add_api_users.assert_not_awaited()
-                                                        mock_get_pr.assert_not_awaited()
-                                                        mock_clone.assert_not_awaited()
-                                                        mock_owners_instance.initialize.assert_not_awaited()
-                                                        mock_pr_handler.assert_not_called()
-                                                        mock_pr_handler.return_value.check_if_can_be_merged.assert_not_awaited()
+        assert [c["name"] for c in gh.custom_check_runs] == expected_names
+        warning_messages = [call.args[0] for call in mock_logger.warning.call_args_list if call.args]
+        for fragment in expected_warning_fragments:
+            assert any(fragment in msg for msg in warning_messages)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "action",
-        ["resolved", "unresolved"],
+        ("action", "conv_resolution_enabled", "should_recheck"),
+        [
+            pytest.param("resolved", True, True, id="resolved-enabled"),
+            pytest.param("unresolved", True, True, id="unresolved-enabled"),
+            pytest.param("created", True, False, id="created-ignored"),
+            pytest.param("resolved", False, False, id="resolved-disabled"),
+            pytest.param("unresolved", False, False, id="unresolved-disabled"),
+        ],
     )
-    async def test_process_review_thread_skips_when_conversation_resolution_disabled(self, action: str) -> None:
-        """Test review thread events skipped when required_conversation_resolution is disabled."""
-        logger = Mock()
+    async def test_process_review_thread_event(
+        self, action: str, conv_resolution_enabled: bool, should_recheck: bool
+    ) -> None:
         review_thread_data = {
             "action": action,
             "pull_request": {"number": 42},
             "repository": {"name": "test-repo", "full_name": "org/test-repo"},
         }
         headers = Headers({"X-GitHub-Event": "pull_request_review_thread", "X-GitHub-Delivery": "abc"})
+        mock_pr = _mock_pr()
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("webhook_server.libs.github_api.Config") as mock_config:
-                mock_config.return_value.repository = True
-                mock_config.return_value.repository_local_data.return_value = {}
-                mock_config.return_value.data_dir = temp_dir
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            _patched_webhook_deps(data_dir=temp_dir),
+            patch("webhook_server.libs.github_api.PullRequestHandler") as mock_pr_handler,
+            patch("webhook_server.libs.github_api.OwnersFileHandler") as mock_owners_handler,
+            patch.object(GithubWebhook, "_clone_repository", new_callable=AsyncMock) as mock_clone,
+        ):
+            mock_pr_handler.return_value.check_if_can_be_merged = AsyncMock(return_value=None)
+            mock_owners_instance = Mock()
+            mock_owners_instance.initialize = AsyncMock(return_value=mock_owners_instance)
+            mock_owners_handler.return_value = mock_owners_instance
 
-                with patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit") as mock_get_api:
-                    mock_get_api.return_value = (
-                        Mock(),
-                        "token",
-                        TokenProbe(login="apiuser", remaining=5000, limit=5000),
-                    )
+            webhook = GithubWebhook(review_thread_data, headers, Mock())
+            webhook.required_conversation_resolution = conv_resolution_enabled
+            webhook._recheck_merge_eligibility_debounced = webhook._recheck_merge_eligibility
 
-                    mock_repo = Mock()
-                    mock_repo.get_git_tree.return_value.tree = []
-                    with patch("webhook_server.libs.github_api.get_github_repo_api") as mock_get_repo_api:
-                        mock_get_repo_api.return_value = mock_repo
+            with (
+                patch.object(webhook, "get_api_users", new_callable=AsyncMock, return_value=()) as mock_add_api_users,
+                patch.object(webhook, "get_pull_request", new_callable=AsyncMock, return_value=mock_pr) as mock_get_pr,
+            ):
+                await webhook.process()
 
-                        with patch("webhook_server.libs.github_api.get_repository_github_app_api") as mock_get_app_api:
-                            mock_get_app_api.return_value = Mock()
+            if should_recheck:
+                mock_add_api_users.assert_awaited_once()
+                mock_get_pr.assert_awaited()
+                mock_clone.assert_awaited_once()
+                mock_pr_handler.return_value.check_if_can_be_merged.assert_awaited_once()
+            else:
+                mock_add_api_users.assert_not_awaited()
+                mock_get_pr.assert_not_awaited()
+                mock_clone.assert_not_awaited()
+                mock_pr_handler.assert_not_called()
 
-                            with patch(
-                                "webhook_server.libs.github_api.get_apis_and_tokes_from_config"
-                            ) as mock_get_apis:
-                                mock_get_apis.return_value = []
-
-                                webhook = GithubWebhook(review_thread_data, headers, logger)
-                                # Override required_conversation_resolution to False
-                                webhook.required_conversation_resolution = False
-
-                                with patch.object(
-                                    webhook,
-                                    "get_api_users",
-                                    new_callable=AsyncMock,
-                                    return_value=(),
-                                ) as mock_add_api_users:
-                                    with patch.object(
-                                        webhook, "get_pull_request", new_callable=AsyncMock
-                                    ) as mock_get_pr:
-                                        await webhook.process()
-
-                                        # Early exit: no rate limit burned, no PR fetched
-                                        mock_add_api_users.assert_not_awaited()
-                                        mock_get_pr.assert_not_awaited()
-
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_oci_annotations_config_parsing(
-        self,
-        mock_color: Mock,
-        mock_get_app_api: Mock,
-        mock_get_repo_api: Mock,
-        mock_get_api: Mock,
-        mock_config: Mock,
-        minimal_hook_data: dict,
-        minimal_headers: Headers,
-        logger: Mock,
-    ) -> None:
-        """Test OCI annotations are correctly parsed from container config."""
-        container_config = {
-            "username": "user",
-            "password": "pass",  # pragma: allowlist secret
-            "repository": "quay.io/org/img",
-            "oci-annotations": {
-                "enabled": True,
-                "static": {
-                    "org.opencontainers.image.vendor": "Test Corp",
-                    "org.opencontainers.image.licenses": "MIT",
+    @pytest.mark.parametrize(
+        ("oci_cfg", "expected_enabled", "expected_static", "expected_auto"),
+        [
+            pytest.param(
+                {
+                    "enabled": True,
+                    "static": {
+                        "org.opencontainers.image.vendor": "Test Corp",
+                        "org.opencontainers.image.licenses": "MIT",
+                    },
+                    "auto": {"created": True, "source": False, "revision": True, "version": False, "title": True},
                 },
-                "auto": {
-                    "created": True,
-                    "source": False,
-                    "revision": True,
-                    "version": False,
-                    "title": True,
-                },
-            },
-        }
-
-        def mock_get_value(value: str, return_on_none: Any = None, extra_dict: Any = None) -> Any:
-            if value == "container":
-                return container_config
-            return return_on_none
-
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_config.return_value.get_value = mock_get_value
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
-
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-        assert gh.container_oci_annotations_enabled is True
-        assert gh.container_oci_static_annotations == {
-            "org.opencontainers.image.vendor": "Test Corp",
-            "org.opencontainers.image.licenses": "MIT",
-        }
-        assert gh.container_oci_auto_annotations == {
-            "created": True,
-            "source": False,
-            "revision": True,
-            "version": False,
-            "title": True,
-        }
-
-    @patch("webhook_server.libs.github_api.Config")
-    @patch("webhook_server.libs.github_api.get_api_with_highest_rate_limit")
-    @patch("webhook_server.libs.github_api.get_github_repo_api")
-    @patch("webhook_server.libs.github_api.get_repository_github_app_api")
-    @patch("webhook_server.utils.helpers.get_repository_color_for_log_prefix")
-    def test_oci_annotations_defaults_when_not_configured(
+                True,
+                {"org.opencontainers.image.vendor": "Test Corp", "org.opencontainers.image.licenses": "MIT"},
+                {"created": True, "source": False, "revision": True, "version": False, "title": True},
+                id="configured",
+            ),
+            pytest.param(
+                None,
+                False,
+                {},
+                {"created": True, "source": True, "revision": True, "version": True, "title": True},
+                id="defaults",
+            ),
+        ],
+    )
+    def test_oci_annotations_config(
         self,
-        mock_color: Mock,
-        mock_get_app_api: Mock,
-        mock_get_repo_api: Mock,
-        mock_get_api: Mock,
-        mock_config: Mock,
-        minimal_hook_data: dict,
+        minimal_hook_data: dict[str, Any],
         minimal_headers: Headers,
-        logger: Mock,
+        logger: logging.Logger,
+        oci_cfg: dict[str, Any] | None,
+        expected_enabled: bool,
+        expected_static: dict[str, str],
+        expected_auto: dict[str, bool],
     ) -> None:
-        """Test OCI annotations defaults when container has no oci-annotations key."""
-        container_config = {
+        container_config: dict[str, Any] = {
             "username": "user",
             "password": "pass",  # pragma: allowlist secret
             "repository": "quay.io/org/img",
         }
+        if oci_cfg is not None:
+            container_config["oci-annotations"] = oci_cfg
 
-        def mock_get_value(value: str, return_on_none: Any = None, extra_dict: Any = None) -> Any:
-            if value == "container":
-                return container_config
-            return return_on_none
+        def _get_value(value: str, return_on_none: Any = None, extra_dict: Any = None) -> Any:
+            return container_config if value == "container" else return_on_none
 
-        mock_config.return_value.repository = True
-        mock_config.return_value.repository_local_data.return_value = {}
-        mock_config.return_value.get_value = mock_get_value
-        mock_get_api.return_value = (Mock(), "token", TokenProbe(login="apiuser", remaining=5000, limit=5000))
-        mock_get_repo_api.return_value = Mock()
-        mock_get_app_api.return_value = Mock()
-        mock_color.return_value = "test-repo"
+        with _patched_webhook_deps(get_value_side_effect=_get_value):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
 
-        gh = GithubWebhook(minimal_hook_data, minimal_headers, logger)
-
-        assert gh.container_oci_annotations_enabled is False
-        assert gh.container_oci_static_annotations == {}
-        assert gh.container_oci_auto_annotations == {
-            "created": True,
-            "source": True,
-            "revision": True,
-            "version": True,
-            "title": True,
-        }
+        assert gh.container_oci_annotations_enabled is expected_enabled
+        assert gh.container_oci_static_annotations == expected_static
+        assert gh.container_oci_auto_annotations == expected_auto
 
 
 class TestPullRequestWithoutCommits:
@@ -3949,7 +1383,6 @@ class TestPullRequestWithoutCommits:
 
     @pytest.fixture
     def pull_request_payload(self) -> dict[str, Any]:
-        """Opened pull_request delivery for a commit-less PR."""
         return {
             "action": "opened",
             "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
@@ -3964,7 +1397,6 @@ class TestPullRequestWithoutCommits:
 
     @pytest.fixture
     def issue_comment_payload(self) -> dict[str, Any]:
-        """issue_comment delivery aiming a command at a commit-less PR."""
         return {
             "action": "created",
             "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
@@ -3974,33 +1406,37 @@ class TestPullRequestWithoutCommits:
 
     @staticmethod
     def _pull_request(commits: list[Mock]) -> Mock:
-        """Build a non-draft PR mock whose get_commits() returns *commits*."""
-        pr = Mock()
-        pr.number = 1283
+        pr = _mock_pr(number=1283, base_sha="base-sha-1283", head_sha="head-sha-1283")
         pr.title = "PR without commits"
-        pr.draft = False
-        pr.user.login = "testuser"
-        pr.base.sha = "base-sha-1283"
-        pr.head.sha = "head-sha-1283"
         pr.get_commits.return_value = commits
         pr.create_issue_comment = Mock()
         return pr
 
     @staticmethod
-    async def _to_thread_inline(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Run the github_api_call body inline instead of in a thread."""
-        return fn(*args, **kwargs)
-
-    @staticmethod
-    def _issue_comment_payload(body: str, sender: str, action: str = "created") -> dict[str, Any]:
-        """issue_comment delivery with an explicit *body*, *sender* login and *action*."""
-        return {
+    def _issue_comment_payload(body: str, sender: str | None, action: str = "created") -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "action": action,
             "repository": {"name": "test-repo", "full_name": "my-org/test-repo"},
             "issue": {"number": 1283, "pull_request": {"url": "https://api.github.com/pr/1283"}},
-            "comment": {"body": body, "user": {"login": sender}},
-            "sender": {"login": sender},
+            "comment": {"body": body, "user": {"login": sender or "testuser"}},
         }
+        if sender is not None:
+            payload["sender"] = {"login": sender}
+        return payload
+
+    def _prepare_webhook(
+        self, webhook: GithubWebhook, payload: dict[str, Any], event_type: str = "pull_request"
+    ) -> WebhookContext:
+        webhook.hook_data = payload
+        webhook.github_event = event_type
+        webhook.app_bot_login = "test-app[bot]"
+        webhook.ctx = WebhookContext(
+            hook_id="test-delivery-1283",
+            event_type=event_type,
+            repository="test-repo",
+            repository_full_name="my-org/test-repo",
+        )
+        return webhook.ctx
 
     async def _process_empty_pr(
         self,
@@ -4009,12 +1445,11 @@ class TestPullRequestWithoutCommits:
         event_type: str = "issue_comment",
         api_users: tuple[str | None, ...] = (),
     ) -> Mock:
-        """Run process() on a commit-less PR and return the mocked pull request."""
         ctx = self._prepare_webhook(webhook, payload, event_type=event_type)
         mock_pr = self._pull_request([])
 
         with (
-            patch("asyncio.to_thread", side_effect=self._to_thread_inline),
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
             patch.object(webhook, "get_api_users", new=AsyncMock(return_value=list(api_users))),
             patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
             patch.object(webhook, "_clone_repository", new=AsyncMock()) as mock_clone,
@@ -4027,21 +1462,6 @@ class TestPullRequestWithoutCommits:
         assert ctx.workflow_steps["webhook_routing"]["status"] == "completed"
         return mock_pr
 
-    def _prepare_webhook(
-        self, webhook: GithubWebhook, payload: dict[str, Any], event_type: str = "pull_request"
-    ) -> WebhookContext:
-        """Point the webhook at *event_type* delivery and attach a fresh context."""
-        webhook.hook_data = payload
-        webhook.github_event = event_type
-        webhook.app_bot_login = "test-app[bot]"  # already resolved, skip the app-slug lookup
-        webhook.ctx = WebhookContext(
-            hook_id="test-delivery-1283",
-            event_type=event_type,
-            repository="test-repo",
-            repository_full_name="my-org/test-repo",
-        )
-        return webhook.ctx
-
     @pytest.mark.asyncio
     async def test_process_skips_empty_pr(
         self,
@@ -4049,13 +1469,12 @@ class TestPullRequestWithoutCommits:
         pull_request_payload: dict[str, Any],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """process() returns None for a commit-less PR and touches nothing downstream."""
         webhook = process_github_webhook
         ctx = self._prepare_webhook(webhook, pull_request_payload)
         mock_pr = self._pull_request([])
 
         with (
-            patch("asyncio.to_thread", side_effect=self._to_thread_inline),
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
             patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
             patch.object(webhook, "_clone_repository", new=AsyncMock()) as mock_clone,
             patch.object(webhook, "load_welcome_extra_info_from_file", new=AsyncMock()),
@@ -4066,47 +1485,16 @@ class TestPullRequestWithoutCommits:
             patch.object(OwnersFileHandler, "initialize", new=AsyncMock()),
             caplog.at_level(logging.WARNING),
         ):
-            result = await webhook.process()
-
-        assert result is None
-        # Nothing was resolved from a (non-existent) commit
-        assert webhook.last_committer == "unknown"
-        assert webhook.last_committer_id == 0
-        assert webhook.pr_base_sha == ""
-        assert webhook.pr_base_ref == ""
-        assert webhook.pr_head_sha == ""
-        # No clone, no owners handling, no handlers
-        mock_clone.assert_not_awaited()
-        mock_process_pr.assert_not_awaited()
-        # The context step is closed so the delivery is logged as handled
-        assert ctx.workflow_steps["webhook_routing"]["status"] == "completed"
-        assert "Pull request #1283 has no commits" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_process_issue_comment_on_empty_pr_posts_notice(
-        self,
-        process_github_webhook: GithubWebhook,
-        issue_comment_payload: dict[str, Any],
-    ) -> None:
-        """A command on a commit-less PR gets one explanatory comment and no command handling."""
-        webhook = process_github_webhook
-        ctx = self._prepare_webhook(webhook, issue_comment_payload, event_type="issue_comment")
-        mock_pr = self._pull_request([])
-
-        with (
-            patch("asyncio.to_thread", side_effect=self._to_thread_inline),
-            patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
-            patch.object(webhook, "_clone_repository", new=AsyncMock()) as mock_clone,
-            patch("webhook_server.libs.github_api.IssueCommentHandler") as mock_issue_comment_handler,
-        ):
             assert await webhook.process() is None
 
-        mock_pr.create_issue_comment.assert_called_once_with(
-            "This pull request has no commits, so commands are not processed."
-        )
-        mock_issue_comment_handler.assert_not_called()
+        assert webhook.last_committer == "unknown"
+        assert webhook.last_committer_id == 0
+        assert (webhook.pr_base_sha, webhook.pr_base_ref, webhook.pr_head_sha) == ("", "", "")
         mock_clone.assert_not_awaited()
+        mock_process_pr.assert_not_awaited()
+        mock_pr.create_issue_comment.assert_not_called()
         assert ctx.workflow_steps["webhook_routing"]["status"] == "completed"
+        assert "Pull request #1283 has no commits" in caplog.text
 
     @pytest.mark.asyncio
     async def test_process_issue_comment_notice_failure_is_logged(
@@ -4115,7 +1503,6 @@ class TestPullRequestWithoutCommits:
         issue_comment_payload: dict[str, Any],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A missing issue-write permission must not fail the webhook delivery."""
         webhook = process_github_webhook
         ctx = self._prepare_webhook(webhook, issue_comment_payload, event_type="issue_comment")
         mock_pr = self._pull_request([])
@@ -4124,7 +1511,7 @@ class TestPullRequestWithoutCommits:
         )
 
         with (
-            patch("asyncio.to_thread", side_effect=self._to_thread_inline),
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
             patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
             patch.object(webhook, "_clone_repository", new=AsyncMock()),
             caplog.at_level(logging.WARNING),
@@ -4134,7 +1521,6 @@ class TestPullRequestWithoutCommits:
         mock_pr.create_issue_comment.assert_called_once()
         assert "Could not post no-commits notice" in caplog.text
         assert "403" in caplog.text
-        # The traceback is what makes a swallowed GithubException debuggable
         notice_records = [r for r in caplog.records if "Could not post no-commits notice" in r.getMessage()]
         assert len(notice_records) == 1
         assert notice_records[0].exc_info is not None
@@ -4142,39 +1528,36 @@ class TestPullRequestWithoutCommits:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("action", "body", "sender", "expect_notice"),
+        ("action", "body", "sender", "api_users", "expect_notice"),
         [
-            # api_users is set to {"myakove-bot", "deadlock1bot"} in the test body: another human
-            # still gets the notice
-            pytest.param("created", "/assign-reviewers", "myakove", True, id="command-from-other-human"),
+            pytest.param(
+                "created", "/assign-reviewers", "myakove", ("myakove-bot", "deadlock1bot"), True, id="human-command"
+            ),
+            pytest.param("created", "  /review", "myakove", ("myakove-bot",), True, id="leading-whitespace-command"),
+            pytest.param(
+                "created", "please /review", "myakove", ("myakove-bot",), False, id="prose-mentioning-command"
+            ),
+            pytest.param("created", "", "myakove", ("myakove-bot",), False, id="empty-body"),
             pytest.param(
                 "created",
                 "This pull request has no commits, so commands are not processed.",
                 "myakove",
+                ("myakove-bot",),
                 False,
-                id="loop-guard-prose-body-never-answered",
+                id="loop-guard-prose-body",
             ),
-            pytest.param("created", "/assign-reviewers", "myakove-bot[bot]", False, id="app-bot-sender"),
-            # This deployment posts as "myakove-bot" - a token user with no "[bot]" suffix.
-            # Answering it would loop on our own notice, so the api_users logins are excluded too.
+            pytest.param("created", "/assign-reviewers", "myakove-bot[bot]", ("myakove-bot",), False, id="app-bot"),
+            pytest.param("created", "/review", "app-bot", (), True, id="bare-app-bot-not-in-api-users"),
+            pytest.param("created", "/assign-reviewers", "myakove-bot", ("myakove-bot",), False, id="api-user-exact"),
             pytest.param(
-                "created",
-                "/assign-reviewers",
-                "myakove-bot",
-                False,
-                id="sender-is-api-user-without-[bot]-suffix-is-not-answered",
+                "created", "/assign-reviewers", "MyAkove-Bot", ("myakove-bot",), False, id="api-user-case-insensitive"
             ),
-            # Regression: a second configured token must count as us even when the other
-            # token was the one selected for this delivery by rate limit.
             pytest.param(
-                "created",
-                "/wip",
-                "deadlock1bot",
-                False,
-                id="sender-is-non-selected-token-user-is-not-answered",
+                "created", "/wip", "deadlock1bot", ("myakove-bot", "deadlock1bot"), False, id="non-selected-token-user"
             ),
-            pytest.param("edited", "/assign-reviewers", "myakove", False, id="edited-comment"),
-            pytest.param("deleted", "/assign-reviewers", "myakove", False, id="deleted-comment"),
+            pytest.param("created", "/review", None, ("myakove-bot",), True, id="missing-sender"),
+            pytest.param("edited", "/assign-reviewers", "myakove", ("myakove-bot",), False, id="edited-comment"),
+            pytest.param("deleted", "/assign-reviewers", "myakove", ("myakove-bot",), False, id="deleted-comment"),
         ],
     )
     async def test_process_empty_pr_notice_gate(
@@ -4182,15 +1565,13 @@ class TestPullRequestWithoutCommits:
         process_github_webhook: GithubWebhook,
         action: str,
         body: str,
-        sender: str,
+        sender: str | None,
+        api_users: tuple[str, ...],
         expect_notice: bool,
     ) -> None:
         """Only a freshly created command from someone other than us earns the no-commits notice."""
         payload = self._issue_comment_payload(body=body, sender=sender, action=action)
-
-        mock_pr = await self._process_empty_pr(
-            process_github_webhook, payload, api_users=("myakove-bot", "deadlock1bot")
-        )
+        mock_pr = await self._process_empty_pr(process_github_webhook, payload, api_users=api_users)
 
         if expect_notice:
             mock_pr.create_issue_comment.assert_called_once_with(
@@ -4201,116 +1582,16 @@ class TestPullRequestWithoutCommits:
 
     @pytest.mark.asyncio
     async def test_process_pull_request_event_with_command_body_posts_no_notice(
-        self,
-        process_github_webhook: GithubWebhook,
-        pull_request_payload: dict[str, Any],
+        self, process_github_webhook: GithubWebhook, pull_request_payload: dict[str, Any]
     ) -> None:
-        """A command-looking body on a non-issue_comment delivery is still not answered."""
         payload = {**pull_request_payload, "comment": {"body": "/assign-reviewers"}}
-
         mock_pr = await self._process_empty_pr(process_github_webhook, payload, event_type="pull_request")
-
         mock_pr.create_issue_comment.assert_not_called()
-
-    @pytest.mark.parametrize(
-        ("event_type", "action", "body", "sender", "expected"),
-        [
-            pytest.param("issue_comment", "created", "/assign-reviewers", "myakove", True, id="all-conditions-met"),
-            pytest.param("pull_request", "created", "/assign-reviewers", "myakove", False, id="wrong-event"),
-            pytest.param("issue_comment", "edited", "/assign-reviewers", "myakove", False, id="not-created"),
-            pytest.param("issue_comment", "created", "  /review", "myakove", True, id="stripped-command"),
-            pytest.param("issue_comment", "created", "please /review", "myakove", False, id="prose-mentioning-command"),
-            pytest.param("issue_comment", "created", "", "myakove", False, id="empty-body"),
-            pytest.param("issue_comment", "created", "/review", "app[bot]", False, id="bot-sender"),
-            pytest.param("issue_comment", "created", "/review", "app-bot", True, id="bare-bot-name-is-not-a-bot"),
-        ],
-    )
-    def test_should_answer_empty_pr_command(
-        self,
-        process_github_webhook: GithubWebhook,
-        event_type: str,
-        action: str,
-        body: str,
-        sender: str,
-        expected: bool,
-    ) -> None:
-        """Each of the four gate conditions is load-bearing on its own."""
-        webhook = process_github_webhook
-        webhook.github_event = event_type
-        webhook.hook_data = self._issue_comment_payload(body=body, sender=sender, action=action)
-
-        assert webhook._should_answer_empty_pr_command() is expected
-
-    def test_should_answer_empty_pr_command_handles_payload_without_sender(
-        self, process_github_webhook: GithubWebhook, issue_comment_payload: dict[str, Any]
-    ) -> None:
-        """A delivery without a sender key is answered (login defaults to empty, not a bot)."""
-        process_github_webhook.github_event = "issue_comment"
-        process_github_webhook.hook_data = issue_comment_payload
-
-        assert process_github_webhook._should_answer_empty_pr_command() is True
-
-    @pytest.mark.parametrize(
-        ("api_users", "sender", "expected"),
-        [
-            pytest.param({"myakove-bot"}, "myakove-bot", False, id="sender-is-api-user"),
-            pytest.param({"myakove-bot"}, "MyAkove-Bot", False, id="sender-is-api-user-different-casing"),
-            pytest.param({"myakove-bot"}, "myakove", True, id="sender-is-different-user"),
-            pytest.param(
-                {"myakove-bot", "deadlock1bot"},
-                "deadlock1bot",
-                False,
-                id="sender-is-non-selected-token-user",
-            ),
-            pytest.param(set(), "myakove-bot", True, id="no-api-users-bare-bot-name-is-answered"),
-            pytest.param(set(), "app[bot]", False, id="no-api-users-bot-suffix-still-decides"),
-        ],
-    )
-    def test_should_answer_empty_pr_command_never_answers_api_user(
-        self,
-        process_github_webhook: GithubWebhook,
-        api_users: set[str],
-        sender: str,
-        expected: bool,
-    ) -> None:
-        """Every configured token login is treated as us, case-insensitively."""
-        webhook = process_github_webhook
-        webhook.github_event = "issue_comment"
-        webhook.api_users = api_users
-        webhook.hook_data = self._issue_comment_payload(body="/review", sender=sender)
-
-        assert webhook._should_answer_empty_pr_command() is expected
-
-    @pytest.mark.asyncio
-    async def test_process_non_issue_comment_event_posts_no_notice(
-        self,
-        process_github_webhook: GithubWebhook,
-        pull_request_payload: dict[str, Any],
-    ) -> None:
-        """Non-command events on a commit-less PR stay silent, as before."""
-        webhook = process_github_webhook
-        ctx = self._prepare_webhook(webhook, pull_request_payload)
-        mock_pr = self._pull_request([])
-
-        with (
-            patch("asyncio.to_thread", side_effect=self._to_thread_inline),
-            patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
-            patch.object(webhook, "_clone_repository", new=AsyncMock()),
-            patch("webhook_server.libs.github_api.IssueCommentHandler") as mock_issue_comment_handler,
-        ):
-            assert await webhook.process() is None
-
-        mock_pr.create_issue_comment.assert_not_called()
-        mock_issue_comment_handler.assert_not_called()
-        assert ctx.workflow_steps["webhook_routing"]["status"] == "completed"
 
     @pytest.mark.asyncio
     async def test_process_resolves_last_committer_from_commit(
-        self,
-        process_github_webhook: GithubWebhook,
-        pull_request_payload: dict[str, Any],
+        self, process_github_webhook: GithubWebhook, pull_request_payload: dict[str, Any]
     ) -> None:
-        """Regression guard: a PR with one commit still resolves the committer and runs handlers."""
         webhook = process_github_webhook
         self._prepare_webhook(webhook, pull_request_payload)
 
@@ -4320,7 +1601,7 @@ class TestPullRequestWithoutCommits:
         mock_pr = self._pull_request([commit])
 
         with (
-            patch("asyncio.to_thread", side_effect=self._to_thread_inline),
+            patch("asyncio.to_thread", side_effect=_inline_to_thread),
             patch.object(webhook, "get_pull_request", new=AsyncMock(return_value=mock_pr)),
             patch.object(webhook, "_clone_repository", new=AsyncMock()),
             patch.object(webhook, "load_welcome_extra_info_from_file", new=AsyncMock()),
@@ -4331,9 +1612,8 @@ class TestPullRequestWithoutCommits:
             patch.object(OwnersFileHandler, "initialize", new=AsyncMock()),
         ):
             assert await webhook._get_last_commit(pull_request=mock_pr) is commit
-            result = await webhook.process()
+            assert await webhook.process() is None
 
-        assert result is None
         assert webhook.last_commit is commit
         assert webhook.last_committer == "commit-author"
         assert webhook.last_committer_id == 424242
@@ -4343,15 +1623,9 @@ class TestPullRequestWithoutCommits:
     async def test_get_last_commit_returns_none_without_commits(
         self, process_github_webhook: GithubWebhook, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """_get_last_commit() logs and returns None instead of raising IndexError."""
         mock_pr = self._pull_request([])
-
-        with (
-            patch("asyncio.to_thread", side_effect=self._to_thread_inline),
-            caplog.at_level(logging.WARNING),
-        ):
+        with patch("asyncio.to_thread", side_effect=_inline_to_thread), caplog.at_level(logging.WARNING):
             assert await process_github_webhook._get_last_commit(pull_request=mock_pr) is None
-
         assert "Pull request #1283 has no commits" in caplog.text
 
 
@@ -4360,7 +1634,6 @@ class TestLoadWelcomeExtraInfoFromFile:
 
     @pytest.fixture()
     def github_webhook(self, process_github_webhook: GithubWebhook) -> GithubWebhook:
-        """Create a GithubWebhook instance for welcome extra info tests."""
         gw = process_github_webhook
         gw.welcome_extra_info = "config value"
         gw.repository = MagicMock()
@@ -4368,209 +1641,432 @@ class TestLoadWelcomeExtraInfoFromFile:
 
     @pytest.fixture(autouse=True)
     def patch_to_thread(self) -> Generator[None]:
-        async def mock_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
-            return func(*args, **kwargs) if callable(func) else func
-
-        with patch("asyncio.to_thread", side_effect=mock_to_thread):
+        with patch("asyncio.to_thread", side_effect=_inline_to_thread):
             yield
 
+    @pytest.mark.parametrize(
+        ("get_contents_return", "get_contents_exc", "expected"),
+        [
+            pytest.param(
+                MagicMock(size=100, decoded_content=b"# Custom welcome\nSome info"),
+                None,
+                "# Custom welcome\nSome info",
+                id="success",
+            ),
+            pytest.param(MagicMock(size=20000), None, "config value", id="too-large"),
+            pytest.param(None, UnknownObjectException(404, "Not found", None), "config value", id="not-found"),
+            pytest.param(None, Exception("API error"), "config value", id="exception"),
+            pytest.param(MagicMock(size=0, decoded_content=b""), None, "", id="empty"),
+            pytest.param(
+                [MagicMock(size=50, decoded_content=b"List content")], None, "List content", id="list-response"
+            ),
+            pytest.param(
+                MagicMock(size=10, decoded_content=b"\xff\xfe invalid"), None, "config value", id="unicode-error"
+            ),
+        ],
+    )
     @pytest.mark.asyncio()
-    async def test_load_from_file_success(self, github_webhook: GithubWebhook) -> None:
-        """Test successful loading of welcome extra info from repository file."""
-        content_file = MagicMock()
-        content_file.size = 100
-        content_file.decoded_content = b"# Custom welcome\nSome info"
+    async def test_load_from_file(
+        self,
+        github_webhook: GithubWebhook,
+        get_contents_return: Any,
+        get_contents_exc: Exception | None,
+        expected: str,
+    ) -> None:
+        if get_contents_exc is not None:
+            github_webhook.repository.get_contents.side_effect = get_contents_exc
+        else:
+            github_webhook.repository.get_contents.return_value = get_contents_return
 
-        github_webhook.repository.get_contents.return_value = content_file
         await github_webhook.load_welcome_extra_info_from_file()
-
-        assert github_webhook.welcome_extra_info == "# Custom welcome\nSome info"
-
-    @pytest.mark.asyncio()
-    async def test_load_from_file_too_large(self, github_webhook: GithubWebhook) -> None:
-        """Test that oversized files are rejected with a warning."""
-        content_file = MagicMock()
-        content_file.size = 20000
-
-        github_webhook.repository.get_contents.return_value = content_file
-        await github_webhook.load_welcome_extra_info_from_file()
-
-        assert github_webhook.welcome_extra_info == "config value"
-
-    @pytest.mark.asyncio()
-    async def test_load_from_file_not_found(self, github_webhook: GithubWebhook) -> None:
-        """Test graceful handling when welcome message file does not exist."""
-        github_webhook.repository.get_contents.side_effect = UnknownObjectException(404, "Not found", None)
-        await github_webhook.load_welcome_extra_info_from_file()
-
-        assert github_webhook.welcome_extra_info == "config value"
-
-    @pytest.mark.asyncio()
-    async def test_load_from_file_exception(self, github_webhook: GithubWebhook) -> None:
-        """Test graceful handling of unexpected exceptions during file loading."""
-        github_webhook.repository.get_contents.side_effect = Exception("API error")
-        await github_webhook.load_welcome_extra_info_from_file()
-
-        assert github_webhook.welcome_extra_info == "config value"
-
-    @pytest.mark.asyncio()
-    async def test_load_from_file_empty(self, github_webhook: GithubWebhook) -> None:
-        """Test that empty file content is handled correctly."""
-        content_file = MagicMock()
-        content_file.size = 0
-        content_file.decoded_content = b""
-
-        github_webhook.repository.get_contents.return_value = content_file
-        await github_webhook.load_welcome_extra_info_from_file()
-
-        assert github_webhook.welcome_extra_info == ""
-
-    @pytest.mark.asyncio()
-    async def test_load_from_file_list_response(self, github_webhook: GithubWebhook) -> None:
-        """Test handling of unexpected list response from GitHub API."""
-        content_file = MagicMock()
-        content_file.size = 50
-        content_file.decoded_content = b"List content"
-
-        github_webhook.repository.get_contents.return_value = [content_file]
-        await github_webhook.load_welcome_extra_info_from_file()
-
-        assert github_webhook.welcome_extra_info == "List content"
-
-    @pytest.mark.asyncio()
-    async def test_load_from_file_unicode_error(self, github_webhook: GithubWebhook) -> None:
-        """Test handling of unicode decode errors in file content."""
-        content_file = MagicMock()
-        content_file.size = 10
-        content_file.decoded_content = b"\xff\xfe invalid"
-
-        github_webhook.repository.get_contents.return_value = content_file
-        await github_webhook.load_welcome_extra_info_from_file()
-
-        assert github_webhook.welcome_extra_info == "config value"
+        assert github_webhook.welcome_extra_info == expected
 
 
 class TestAllowMergeCommandConfig:
     """Tests for the server-side-only resolution of merge-security config keys."""
 
-    @pytest.fixture()
-    def github_webhook(self, process_github_webhook: GithubWebhook) -> GithubWebhook:
-        """Create a GithubWebhook instance for config resolution tests."""
-        return process_github_webhook
-
-    def test_allow_merge_command_ignores_repository_local_config(self, github_webhook: GithubWebhook) -> None:
-        """A repo-local .github-webhook-server.yaml `allow-merge-command: true` cannot enable /merge.
-
-        The opt-in is a server trust decision: it must resolve from the server's global and
-        per-repository configuration only, never from the maintainer-controlled local file.
-        """
-        local_config = {"allow-merge-command": True}
+    @pytest.mark.parametrize(
+        ("config_key", "local_val", "server_val", "attr_name"),
+        [
+            pytest.param("allow-merge-command", True, False, "allow_merge_command", id="allow-merge-command"),
+            pytest.param("github-app-id", 99999, "12345", "github_app_id", id="github-app-id"),
+            pytest.param("merge-command-method", "rebase", "squash", "merge_command_method", id="merge-command-method"),
+        ],
+    )
+    def test_server_only_config_keys_ignore_repository_local_config(
+        self,
+        process_github_webhook: GithubWebhook,
+        config_key: str,
+        local_val: Any,
+        server_val: Any,
+        attr_name: str,
+    ) -> None:
+        """Server-only trust keys must always resolve with extra_dict=None, ignoring repo-local overrides."""
+        local_config = {config_key: local_val}
         get_value_calls: list[tuple[str, dict[str, Any] | None]] = []
 
         def fake_get_value(
             value: str = "", return_on_none: Any = None, extra_dict: dict[str, Any] | None = None
         ) -> Any:
             get_value_calls.append((value, extra_dict))
-            if value == "allow-merge-command":
-                # Server configuration leaves the opt-in disabled
-                return False
+            if value == config_key:
+                return server_val
             return return_on_none
 
-        github_webhook.config.get_value = MagicMock(side_effect=fake_get_value)
-        github_webhook._repo_data_from_config(repository_config=local_config)
+        process_github_webhook.config.get_value = MagicMock(side_effect=fake_get_value)
+        process_github_webhook._repo_data_from_config(repository_config=local_config)
 
-        assert github_webhook.allow_merge_command is False
-        # The opt-in is resolved without the repository-local extra_dict...
-        merge_command_extra_dicts = [
-            extra_dict for value, extra_dict in get_value_calls if value == "allow-merge-command"
-        ]
-        assert merge_command_extra_dicts == [None]
-        # ...while maintainer-controlled keys still see the local config
-        verified_job_extra_dicts = [extra_dict for value, extra_dict in get_value_calls if value == "verified-job"]
-        assert verified_job_extra_dicts == [local_config]
-
-    def test_github_app_id_ignores_repository_local_config(self, github_webhook: GithubWebhook) -> None:
-        """A repo-local github-app-id override must not change the server's app identity.
-
-        The app the server authenticates as is fixed by the server-held JWT; trusting a
-        repo-local override here would let a foreign app's check runs satisfy /merge.
-        """
-        local_config = {"github-app-id": 99999}
-        get_value_calls: list[tuple[str, dict[str, Any] | None]] = []
-
-        def fake_get_value(
-            value: str = "", return_on_none: Any = None, extra_dict: dict[str, Any] | None = None
-        ) -> Any:
-            get_value_calls.append((value, extra_dict))
-            if value == "github-app-id":
-                # Server configuration pins the app identity
-                return "12345"
-            return return_on_none
-
-        github_webhook.config.get_value = MagicMock(side_effect=fake_get_value)
-        github_webhook._repo_data_from_config(repository_config=local_config)
-
-        assert github_webhook.github_app_id == "12345"
-        app_id_extra_dicts = [extra_dict for value, extra_dict in get_value_calls if value == "github-app-id"]
-        assert app_id_extra_dicts == [None]
-
-    def test_merge_command_method_ignores_repository_local_config(self, github_webhook: GithubWebhook) -> None:
-        """A repo-local merge-command-method override must not change the server's merge policy."""
-        local_config = {"merge-command-method": "rebase"}
-        get_value_calls: list[tuple[str, dict[str, Any] | None]] = []
-
-        def fake_get_value(
-            value: str = "", return_on_none: Any = None, extra_dict: dict[str, Any] | None = None
-        ) -> Any:
-            get_value_calls.append((value, extra_dict))
-            if value == "merge-command-method":
-                return "squash"
-            return return_on_none
-
-        github_webhook.config.get_value = MagicMock(side_effect=fake_get_value)
-        github_webhook._repo_data_from_config(repository_config=local_config)
-
-        assert github_webhook.merge_command_method == "squash"
-        method_extra_dicts = [extra_dict for value, extra_dict in get_value_calls if value == "merge-command-method"]
-        assert method_extra_dicts == [None]
+        assert getattr(process_github_webhook, attr_name) == server_val
+        key_extra_dicts = [extra_dict for value, extra_dict in get_value_calls if value == config_key]
+        assert key_extra_dicts == [None]
+        if config_key == "allow-merge-command":
+            verified_extra_dicts = [extra_dict for value, extra_dict in get_value_calls if value == "verified-job"]
+            assert verified_extra_dicts == [local_config]
 
 
 class TestWelcomeExtraInfoConfigGuard:
     """Tests for welcome-extra-info runtime guard in _repo_data_from_config."""
 
-    @pytest.fixture()
-    def github_webhook(self, process_github_webhook: GithubWebhook) -> GithubWebhook:
-        """Create a GithubWebhook instance for config guard tests."""
-        return process_github_webhook
-
-    def test_config_welcome_extra_info_oversized(self, github_webhook: GithubWebhook) -> None:
-        """Test that oversized config value is cleared by the guard using byte length."""
-        # Use 2-byte UTF-8 characters (é) so 5121 chars = 10242 bytes > 10240 limit
-        oversized_value = "é" * 5121
-        github_webhook.config.get_value = MagicMock(
+    @pytest.mark.parametrize(
+        ("raw_value", "expected"),
+        [
+            pytest.param("é" * 5121, "", id="oversized-utf8-bytes"),
+            pytest.param(12345, "", id="not-string"),
+            pytest.param("Valid info", "Valid info", id="valid"),
+        ],
+    )
+    def test_config_welcome_extra_info_guard(
+        self, process_github_webhook: GithubWebhook, raw_value: Any, expected: str
+    ) -> None:
+        process_github_webhook.config.get_value = MagicMock(
             side_effect=lambda value="", return_on_none=None, extra_dict=None: (
-                oversized_value if value == "welcome-extra-info" else MagicMock()
+                raw_value if value == "welcome-extra-info" else MagicMock()
             )
         )
-        github_webhook._repo_data_from_config(repository_config={})
-        assert github_webhook.welcome_extra_info == ""
+        process_github_webhook._repo_data_from_config(repository_config={})
+        assert process_github_webhook.welcome_extra_info == expected
 
-    def test_config_welcome_extra_info_not_string(self, github_webhook: GithubWebhook) -> None:
-        """Test that non-string config value is cleared by the guard."""
-        github_webhook.config.get_value = MagicMock(
-            side_effect=lambda value="", return_on_none=None, extra_dict=None: (
-                12345 if value == "welcome-extra-info" else MagicMock()
-            )
-        )
-        github_webhook._repo_data_from_config(repository_config={})
-        assert github_webhook.welcome_extra_info == ""
 
-    def test_config_welcome_extra_info_valid(self, github_webhook: GithubWebhook) -> None:
-        """Test that valid config value is kept."""
-        github_webhook.config.get_value = MagicMock(
-            side_effect=lambda value="", return_on_none=None, extra_dict=None: (
-                "Valid info" if value == "welcome-extra-info" else MagicMock()
-            )
+class TestCountingRequester:
+    """Folded tests for CountingRequester (formerly test_github_api_metrics.py & test_api_call_counting.py)."""
+
+    def test_counting_requester_behavior_and_lazy_sharing(self) -> None:
+        requester = Mock()
+        requester.requestJsonAndCheck = Mock(return_value="result")
+        requester.requestMultipartAndCheck = Mock(return_value="multipart")
+        requester.other_method = Mock(return_value="other")
+        lazy_requester = Mock()
+        lazy_requester.requestJsonAndCheck = Mock(return_value="lazy_result")
+        requester.withLazy = Mock(return_value=lazy_requester)
+
+        wrapper = CountingRequester(requester)
+        assert wrapper._requester == requester
+        assert wrapper.count == 0
+        assert wrapper._shared_count == [0]
+        assert isinstance(wrapper._thread_lock, type(threading.Lock()))
+
+        assert wrapper.requestJsonAndCheck("arg", key="value") == "result"
+        assert wrapper.count == 1
+        requester.requestJsonAndCheck.assert_called_once_with("arg", key="value")
+
+        assert wrapper.other_method() == "other"
+        assert wrapper.count == 1
+
+        assert wrapper.requestMultipartAndCheck("POST", "/bar") == "multipart"
+        assert wrapper.count == 2
+
+        lazy_wrapper = wrapper.withLazy(True)
+        assert lazy_wrapper.requestJsonAndCheck("arg2") == "lazy_result"
+        assert wrapper.count == 3
+        assert lazy_wrapper.count == 3
+
+    def test_counting_requester_thread_safety(self) -> None:
+        requester = Mock()
+        requester.requestJson = Mock()
+        wrapper = CountingRequester(requester)
+
+        def make_requests() -> None:
+            for _ in range(100):
+                wrapper.requestJson()
+
+        threads = [threading.Thread(target=make_requests) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert wrapper.count == 1000
+
+
+class TestGithubWebhookMetrics:
+    """Folded requester-wrapping and token-metrics tests (formerly test_github_api_metrics.py)."""
+
+    @pytest.fixture
+    def minimal_hook_data(self) -> dict[str, Any]:
+        return {"repository": {"name": "test-repo", "full_name": "org/test-repo"}, "number": 1}
+
+    @pytest.fixture
+    def minimal_headers(self) -> Headers:
+        return Headers({"X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "abc"})
+
+    def test_init_wraps_unwraps_and_isolates_concurrent_webhooks(
+        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers
+    ) -> None:
+        """Wraps fresh requesters, unwraps prior wrappers, and isolates concurrent webhooks (#970)."""
+        inner_requester = Mock()
+        inner_requester.requestJsonAndCheck = Mock(return_value="result")
+        mock_github_api = Mock()
+        mock_github_api._Github__requester = inner_requester
+        mock_github_api.get_rate_limit.return_value.rate.remaining = 5000
+
+        with _patched_webhook_deps(github_api=mock_github_api):
+            gh1 = GithubWebhook(minimal_hook_data, minimal_headers, Mock())
+            assert isinstance(gh1.requester_wrapper, CountingRequester)
+            assert mock_github_api._Github__requester is gh1.requester_wrapper
+
+            gh1.requester_wrapper.count = 5
+            gh2 = GithubWebhook(minimal_hook_data, minimal_headers, Mock())
+            assert isinstance(gh2.requester_wrapper, CountingRequester)
+            assert gh2.requester_wrapper is not gh1.requester_wrapper
+            assert gh2.requester_wrapper.count == 0
+            assert gh2.requester_wrapper._requester is inner_requester
+
+            gh1.requester_wrapper.requestJsonAndCheck("a")
+            gh2.requester_wrapper.requestJsonAndCheck("b")
+            assert gh1.requester_wrapper.count == 6
+            assert gh2.requester_wrapper.count == 1
+
+    @pytest.mark.asyncio
+    async def test_get_token_metrics_with_wrapper_and_fallback_reset(
+        self, minimal_hook_data: dict[str, Any], minimal_headers: Headers
+    ) -> None:
+        mock_github_api = Mock()
+        mock_github_api._Github__requester = Mock()
+        mock_github_api.get_rate_limit.return_value.rate.remaining = 4000
+
+        with (
+            _patched_webhook_deps(github_api=mock_github_api),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, Mock())
+            assert gh.requester_wrapper is not None
+            assert gh.requester_wrapper.count == 0
+            gh.requester_wrapper.count = 10
+
+            metrics = await gh._get_token_metrics()
+            assert "API spend: apiuser 10 API calls" in metrics
+            assert "initial: 5000" in metrics
+            assert "remaining: 4990" in metrics
+            assert "reset in " in metrics
+
+        # Fallback path when wrapper is absent and rate limit reset occurred (final > initial)
+        reset_api = Mock()
+        reset_api._Github__requester = Mock()
+        reset_api.get_rate_limit.return_value.rate.remaining = 100
+        with (
+            _patched_webhook_deps(github_api=reset_api, probe=TokenProbe(login="apiuser", remaining=100, limit=5000)),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            gh_reset = GithubWebhook(minimal_hook_data, minimal_headers, Mock())
+            gh_reset.requester_wrapper = None
+            reset_api.get_rate_limit.return_value.rate.remaining = 5000
+
+            reset_metrics = await gh_reset._get_token_metrics()
+            assert "rate limit reset occurred" in reset_metrics
+            assert "initial: 100" in reset_metrics
+            assert "final: 5000" in reset_metrics
+
+    def test_del_cleanup_without_clone_dir(self) -> None:
+        gh = GithubWebhook.__new__(GithubWebhook)
+        GithubWebhook.__del__(gh)
+
+
+class TestRepoDataFromConfig:
+    """Folded tests for GithubWebhook._repo_data_from_config (formerly test_repo_data_from_config.py)."""
+
+    def test_repo_data_from_config_fields_container_context_and_tox_immutability(
+        self, process_github_webhook: GithubWebhook
+    ) -> None:
+        process_github_webhook._repo_data_from_config(repository_config={})
+
+        assert process_github_webhook.repository_full_name == "my-org/test-repo"
+        assert process_github_webhook.github_app_id == 123456
+        assert process_github_webhook.pypi == {"token": "PYPI TOKEN"}
+        assert process_github_webhook.verified_job
+        assert process_github_webhook.tox_python_version == "3.8"
+        assert process_github_webhook.tox_args == "-x --no-header"
+        assert "args" not in process_github_webhook.tox
+        assert "python-version" not in process_github_webhook.tox
+        assert process_github_webhook.slack_webhook_url == "Slack webhook url"
+        assert process_github_webhook.container_repository_username == "registry username"
+        assert process_github_webhook.container_repository_password == "registry_password"  # pragma: allowlist secret
+        assert process_github_webhook.container_repository == "registry_repository_full_path"
+        assert process_github_webhook.dockerfile == "Dockerfile"
+        assert process_github_webhook.container_context == ""
+        assert process_github_webhook.container_tag == "image_tag"
+        assert process_github_webhook.container_build_args == ["my-build-arg1=1", "my-build-arg2=2"]
+        assert process_github_webhook.container_command_args == ["--format docker"]
+        assert process_github_webhook.container_release
+        assert process_github_webhook.pre_commit
+        assert process_github_webhook.auto_verified_and_merged_users == ["my[bot]"]
+        assert process_github_webhook.can_be_merged_required_labels == ["my-label1", "my-label2"]
+        assert process_github_webhook.minimum_lgtm == 0
+
+        # Custom container.context and non-mutation of shared tox dict
+        shared_tox_dict = {"main": "all", "args": "-v", "python-version": "3.10"}
+        original_get_value = process_github_webhook.config.get_value
+
+        def _patched_get_value(value: str, *args: Any, **kwargs: Any) -> Any:
+            if value == "tox":
+                return shared_tox_dict
+            if value == "container":
+                return {
+                    "username": "user",
+                    "password": "pass",  # pragma: allowlist secret
+                    "repository": "registry/repo",
+                    "context": "src/app",
+                }
+            return original_get_value(value, *args, **kwargs)
+
+        with patch.object(process_github_webhook.config, "get_value", side_effect=_patched_get_value):
+            process_github_webhook._repo_data_from_config(repository_config={})
+
+        assert process_github_webhook.container_context == "src/app"
+        assert shared_tox_dict == {"main": "all", "args": "-v", "python-version": "3.10"}
+
+    @pytest.mark.parametrize(
+        ("tox_override", "legacy_version", "expected_version", "expect_warning"),
+        [
+            pytest.param(None, None, "3.8", False, id="nested-default-no-warning"),
+            pytest.param({"args": "-x --no-header"}, "3.11", "3.11", True, id="legacy-logs-deprecation"),
+            pytest.param(
+                {"args": "-x --no-header", "python-version": "3.12"},
+                "3.9",
+                "3.12",
+                False,
+                id="nested-takes-priority-over-legacy",
+            ),
+            pytest.param(
+                {"args": "-x", "python-version": ""},
+                "3.11",
+                "",
+                False,
+                id="empty-string-presence-wins-over-legacy",
+            ),
+        ],
+    )
+    def test_tox_python_version_precedence_and_deprecation(
+        self,
+        process_github_webhook: GithubWebhook,
+        caplog: pytest.LogCaptureFixture,
+        tox_override: dict[str, Any] | None,
+        legacy_version: str | None,
+        expected_version: str,
+        expect_warning: bool,
+    ) -> None:
+        original_get_value = process_github_webhook.config.get_value
+
+        def _patched_get_value(value: str, *args: Any, **kwargs: Any) -> Any:
+            if value == "tox" and tox_override is not None:
+                return tox_override
+            if value == "tox-python-version" and legacy_version is not None:
+                return legacy_version
+            return original_get_value(value, *args, **kwargs)
+
+        with (
+            patch.object(process_github_webhook.config, "get_value", side_effect=_patched_get_value),
+            caplog.at_level(logging.WARNING),
+        ):
+            process_github_webhook._repo_data_from_config(repository_config={})
+
+        assert process_github_webhook.tox_python_version == expected_version
+        has_deprecation = any(
+            "tox-python-version" in r.getMessage() and "deprecated" in r.getMessage().lower() for r in caplog.records
         )
-        github_webhook._repo_data_from_config(repository_config={})
-        assert github_webhook.welcome_extra_info == "Valid info"
+        assert has_deprecation is expect_warning
+
+
+class TestGetApiUsers:
+    """Folded tests for GithubWebhook.get_api_users (formerly test_get_api_users.py).
+
+    Exercises real validate_token() execution via _inline_to_thread so exhausted and revoked
+    tokens are verified end-to-end without spawning worker threads.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clear_token_probe_cache(self) -> Iterator[None]:
+        """Token probes are cached process-wide, so keep tests independent."""
+        helpers_module._token_probe_cache.clear()
+        yield
+        helpers_module._token_probe_cache.clear()
+
+    @staticmethod
+    def _mock_hook() -> Mock:
+        hook = Mock(spec=GithubWebhook)
+        hook.logger = Mock()
+        hook.log_prefix = ""
+        hook.config = Mock()
+        return hook
+
+    @pytest.mark.asyncio
+    async def test_get_api_users_warm_cache_returns_login_without_core_budget(self) -> None:
+        """Per-webhook validation authenticates via GET /rate_limit without spending GET /user budget."""
+        hook = self._mock_hook()
+        api = Mock()
+        helpers_module._token_probe_cache["warm-token"] = TokenProbe("warm-user", 4990, 5000, 0.0)
+
+        with (
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch("webhook_server.libs.github_api.get_apis_and_tokes_from_config", return_value=[(api, "warm-token")]),
+        ):
+            users = await GithubWebhook.get_api_users(hook)
+
+        assert users == ["warm-user"]
+        api.get_rate_limit.assert_called_once()
+        api.get_user.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_get_api_users_skips_exhausted_token(self) -> None:
+        """Real validate_token() rejects remaining=0 tokens and masks the logged token."""
+        hook = self._mock_hook()
+        exhausted_api, healthy_api = Mock(), Mock()
+        helpers_module._token_probe_cache["exhausted-token"] = TokenProbe("exhausted-user", 0, 5000, 0.0)
+        helpers_module._token_probe_cache["healthy-token"] = TokenProbe("healthy-user", 4000, 5000, 0.0)
+
+        with (
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch(
+                "webhook_server.libs.github_api.get_apis_and_tokes_from_config",
+                return_value=[(exhausted_api, "exhausted-token"), (healthy_api, "healthy-token")],
+            ),
+        ):
+            users = await GithubWebhook.get_api_users(hook)
+
+        assert users == [None, "healthy-user"]
+        exhausted_api.get_rate_limit.assert_called_once()
+        exhausted_api.get_user.assert_not_called()
+        hook.logger.exception.assert_called_once()
+        logged = hook.logger.exception.call_args.args[0]
+        assert "...oken" in logged
+        assert "API rate limit exceeded" in logged
+
+    @pytest.mark.asyncio
+    async def test_get_api_users_never_reuses_cached_login_when_revoked(self) -> None:
+        """Real validate_token() re-authenticates via GET /rate_limit and drops a revoked (401) token."""
+        hook = self._mock_hook()
+        api = Mock()
+        helpers_module._token_probe_cache["revoked-token"] = TokenProbe("revoked-user", 5000, 5000, 0.0)
+        api.get_rate_limit.side_effect = GithubException(401, {"message": "Bad credentials"}, None)
+
+        with (
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch(
+                "webhook_server.libs.github_api.get_apis_and_tokes_from_config",
+                return_value=[(api, "revoked-token")],
+            ),
+        ):
+            users = await GithubWebhook.get_api_users(hook)
+
+        assert users == [None]
+        api.get_rate_limit.assert_called_once()
+        api.get_user.assert_not_called()
