@@ -275,14 +275,14 @@ class CheckRunHandler:
                 github_webhook=self.github_webhook, owners_file_handler=self.owners_file_handler
             )
 
-    def _get_automerge_lock_path(self, pr_number: int) -> Path:
-        """Return a per-PR lock file path inside the server data directory."""
+    def _get_pr_lock_path(self, pr_number: int, dirname: str) -> Path:
+        """Return a per-PR lock file path inside ``<data_dir>/logs/<dirname>``."""
         # Place under logs/ because data_dir may be a host-owned/read-only mount while logs/ is guaranteed writable.
-        lock_dir = Path(self.github_webhook.config.data_dir) / "logs" / ".automerge-locks"
+        lock_dir = Path(self.github_webhook.config.data_dir) / "logs" / dirname
         os.makedirs(lock_dir, mode=0o700, exist_ok=True)
         dir_stat = os.lstat(lock_dir)
         if not stat.S_ISDIR(dir_stat.st_mode):
-            raise OSError(f"Auto-merge lock directory is not a regular directory: {lock_dir}")
+            raise OSError(f"Merge lock directory is not a regular directory: {lock_dir}")
         secret_val = self.github_webhook.config.get_value("webhook-secret") or ""
         key = str(secret_val).encode()
         digest = hmac.new(
@@ -291,6 +291,46 @@ class CheckRunHandler:
             hashlib.sha256,
         ).hexdigest()[:32]
         return lock_dir / f"{digest}.lock"
+
+    def _get_automerge_lock_path(self, pr_number: int) -> Path:
+        """Return a per-PR auto-merge lock file path inside the server data directory."""
+        return self._get_pr_lock_path(pr_number=pr_number, dirname=".automerge-locks")
+
+    def _get_manual_merge_lock_path(self, pr_number: int) -> Path:
+        """Return a per-PR manual-merge lock file path inside the server data directory."""
+        return self._get_pr_lock_path(pr_number=pr_number, dirname=".manual-merge-locks")
+
+    async def acquire_manual_merge_lock(
+        self, pr_number: int, *, timeout: float = 30.0, poll_interval: float = 0.2
+    ) -> tuple[int | None, bool]:
+        """Wait up to *timeout* seconds for the per-PR manual-merge lock.
+
+        Used by `/merge` (to serialize concurrent `/merge` calls and hold off auto-merge
+        while `/merge` evaluates and merges) and by auto-merge (to wait for an active
+        `/merge` to finish before checking `pull_request.merged`).
+
+        Returns:
+            Tuple of ``(lock_fd, waited)``. ``lock_fd`` is ``None`` when the lock remained
+            busy until *timeout* expired; ``waited`` is ``True`` if at least one retry
+            sleep occurred.
+        """
+        lock_path = self._get_manual_merge_lock_path(pr_number=pr_number)
+        lock_fd = self._acquire_automerge_lock(lock_path)
+        if lock_fd is not None:
+            return lock_fd, False
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            await asyncio.sleep(poll_interval)
+            lock_fd = self._acquire_automerge_lock(lock_path)
+            if lock_fd is not None:
+                return lock_fd, True
+        return None, True
+
+    def release_manual_merge_lock(self, lock_fd: int) -> None:
+        """Release a manual-merge lock acquired by `acquire_manual_merge_lock`."""
+        self._release_automerge_lock(lock_fd)
 
     @staticmethod
     def _acquire_automerge_lock(lock_path: Path | str) -> int | None:
@@ -410,7 +450,31 @@ class CheckRunHandler:
                             self.ctx.complete_step("check_run_handler")
                         return False
 
+                    manual_lock_fd: int | None = None
                     try:
+                        # Wait for any in-flight manual /merge to finish so an untagged
+                        # can-be-merged event from a concurrent evaluation cannot squash-merge
+                        # out from under /merge's configured merge method and SHA pin.
+                        try:
+                            manual_lock_fd, _ = await self.acquire_manual_merge_lock(pr_number=pull_request.number)
+                        except OSError:
+                            self.logger.exception(
+                                f"{self.log_prefix} Failed to acquire manual-merge lock for pull request "
+                                f"#{pull_request.number}"
+                            )
+                            if self.ctx:
+                                self.ctx.complete_step("check_run_handler")
+                            return False
+
+                        if manual_lock_fd is None:
+                            self.logger.info(
+                                f"{self.log_prefix} Manual /merge still in progress for pull request "
+                                f"#{pull_request.number}, skipping auto-merge"
+                            )
+                            if self.ctx:
+                                self.ctx.complete_step("check_run_handler")
+                            return False
+
                         try:
                             await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
                             if await github_api_call(
@@ -504,6 +568,8 @@ class CheckRunHandler:
                             self.ctx.complete_step("check_run_handler")
                         return False
                     finally:
+                        if manual_lock_fd is not None:
+                            self.release_manual_merge_lock(manual_lock_fd)
                         self._release_automerge_lock(lock_fd)
 
             else:

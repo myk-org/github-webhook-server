@@ -2289,6 +2289,34 @@ class TestPullRequestHandler:
             mocks["set_check_failure"].assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_label_error_after_success_does_not_publish_failure(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """A transient _add_label error after set_check_success does not publish a contradicting failure check."""
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ) as mocks,
+            patch.object(
+                pull_request_handler.check_run_handler,
+                "set_check_success",
+                new=AsyncMock(return_value=True),
+            ) as mock_set_success,
+            patch.object(
+                pull_request_handler.labels_handler,
+                "_add_label",
+                new=AsyncMock(side_effect=RuntimeError("label API failed")),
+            ),
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is True
+            mock_set_success.assert_awaited_once_with(name=CAN_BE_MERGED_STR)
+            mocks["set_check_failure"].assert_not_awaited()
+            pull_request_handler.logger.exception.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_check_if_can_be_merged_refreshes_pending_mergeable_state(
         self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
     ) -> None:

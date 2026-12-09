@@ -1,6 +1,7 @@
 import asyncio
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -41,7 +42,7 @@ class TestIssueCommentHandler:
     """Test suite for IssueCommentHandler class."""
 
     @pytest.fixture
-    def mock_github_webhook(self) -> Mock:
+    def mock_github_webhook(self, tmp_path: Path) -> Mock:
         """Create a mock GithubWebhook instance."""
         mock_webhook = Mock()
         mock_webhook.hook_data = {
@@ -53,6 +54,7 @@ class TestIssueCommentHandler:
         mock_webhook.logger = Mock()
         mock_webhook.log_prefix = "[TEST]"
         mock_webhook.repository = Mock()
+        mock_webhook.repository_full_name = "test-org/test-repo"
         mock_webhook.issue_url_for_welcome_msg = "welcome-message-url"
         mock_webhook.build_and_push_container = True
         mock_webhook.current_pull_request_supported_retest = [TOX_STR, "pre-commit"]
@@ -64,8 +66,9 @@ class TestIssueCommentHandler:
         mock_webhook.can_be_merged_required_labels = []
         mock_webhook.last_commit = Mock(sha="head-sha-1")
         mock_webhook.github_app_id = "12345"
-        # Mock config for draft PR command filtering
+        # Mock config for draft PR command filtering and per-PR manual-merge lock dir
         mock_webhook.config = Mock()
+        mock_webhook.config.data_dir = str(tmp_path)
         mock_webhook.config.get_value = Mock(return_value=None)
         return mock_webhook
 
@@ -2320,6 +2323,123 @@ class TestIssueCommentHandler:
                 await issue_comment_handler.process_merge_command(
                     pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
                 )
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_waits_for_prior_merge_and_returns_silently_when_merged(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Duplicate/concurrent /merge waits for the first merge and stays silent once PR is merged."""
+        mock_pull_request = Mock()
+        mock_pull_request.number = 91
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call", new_callable=AsyncMock
+            ) as mock_api,
+            patch.object(
+                issue_comment_handler.check_run_handler,
+                "acquire_manual_merge_lock",
+                new=AsyncMock(return_value=(123, True)),
+            ),
+            patch.object(
+                issue_comment_handler.check_run_handler,
+                "release_manual_merge_lock",
+            ) as mock_release,
+        ):
+            mock_api.side_effect = [
+                None,  # pull_request.update() head refresh
+                "head-sha-1",  # pull_request.head.sha
+                "head-sha-1",  # last_commit.sha
+                True,  # pull_request.is_merged() -> already merged by winner
+            ]
+            await issue_comment_handler.process_merge_command(
+                pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+            )
+
+            mock_release.assert_called_once_with(123)
+            merge_calls = [c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.merge]
+            assert not merge_calls
+            comment_calls = [
+                c for c in mock_api.call_args_list if c.args and c.args[0] is mock_pull_request.create_issue_comment
+            ]
+            assert not comment_calls
+
+    @pytest.mark.asyncio
+    async def test_process_merge_command_keeps_manual_lock_held_until_in_flight_merge_finishes_on_cancel(
+        self, issue_comment_handler: IssueCommentHandler
+    ) -> None:
+        """Cancellation during pull_request.merge() keeps the manual-merge lock until the in-flight call finishes."""
+        mock_pull_request = Mock()
+        mock_pull_request.number = 92
+        mock_pull_request.head.sha = "head-sha-1"
+        issue_comment_handler.owners_file_handler.get_local_approvers_by_dir = AsyncMock(
+            return_value={"dir1": ["approver1"]}
+        )
+        issue_comment_handler.owners_file_handler.get_root_approvers_required_for_pr = AsyncMock(return_value=False)
+
+        merge_started = asyncio.Event()
+        allow_merge_finish = asyncio.Event()
+        lock_released = asyncio.Event()
+
+        orig_release = issue_comment_handler.check_run_handler.release_manual_merge_lock
+
+        def _track_release(lock_fd: int) -> None:
+            orig_release(lock_fd)
+            lock_released.set()
+
+        async def _fake_api_call(func: Any, *args: Any, **kwargs: Any) -> Any:
+            if func is mock_pull_request.merge:
+                merge_started.set()
+                await allow_merge_finish.wait()
+                return Mock(merged=True)
+            if func is mock_pull_request.update:
+                return None
+            if func == issue_comment_handler._latest_server_can_be_merged_conclusion:
+                return SUCCESS_STR
+            return "head-sha-1"
+
+        with (
+            patch(
+                "webhook_server.libs.handlers.issue_comment_handler.github_api_call",
+                new_callable=AsyncMock,
+                side_effect=_fake_api_call,
+            ),
+            patch.object(
+                issue_comment_handler.check_run_handler,
+                "release_manual_merge_lock",
+                side_effect=_track_release,
+            ),
+        ):
+            cmd_task = asyncio.create_task(
+                issue_comment_handler.process_merge_command(
+                    pull_request=mock_pull_request, reviewed_user="approver1", is_draft=False
+                )
+            )
+            await asyncio.wait_for(merge_started.wait(), timeout=2.0)
+            cmd_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cmd_task
+
+            # Lock must STILL be held while the shielded merge call is in flight
+            contender_fd, _ = await issue_comment_handler.check_run_handler.acquire_manual_merge_lock(
+                pr_number=92, timeout=0.0
+            )
+            assert contender_fd is None
+            assert not lock_released.is_set()
+
+            # Once the in-flight merge finishes, the lock is released
+            allow_merge_finish.set()
+            await asyncio.wait_for(lock_released.wait(), timeout=2.0)
+            after_fd, _ = await issue_comment_handler.check_run_handler.acquire_manual_merge_lock(
+                pr_number=92, timeout=0.0
+            )
+            assert after_fd is not None
+            orig_release(after_fd)
 
     @pytest.mark.asyncio
     async def test_process_merge_command_root_approvers_required(

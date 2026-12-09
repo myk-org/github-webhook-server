@@ -2181,7 +2181,16 @@ For more information, please refer to the project documentation or contact the m
                             "check_merge_eligibility", can_merge=False, reason="failed_to_set_check_success"
                         )
                     return False
-                await self.labels_handler._add_label(pull_request=pull_request, label=CAN_BE_MERGED_STR)
+                try:
+                    await self.labels_handler._add_label(pull_request=pull_request, label=CAN_BE_MERGED_STR)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # The authoritative success check run is already published; a transient label
+                    # update error must not fall through to publish a contradicting failure check.
+                    self.logger.exception(
+                        f"{self.log_prefix} Failed to add {CAN_BE_MERGED_STR} label after publishing success check run"
+                    )
                 self.logger.info(f"{self.log_prefix} Pull request can be merged")
                 if self.ctx:
                     self.ctx.complete_step("check_merge_eligibility", can_merge=True)

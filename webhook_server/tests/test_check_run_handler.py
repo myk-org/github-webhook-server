@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from collections.abc import Awaitable, Callable, Iterator
@@ -2230,6 +2231,44 @@ class TestCheckRunHandler:
         assert result is False
         mock_pull_request.merge.assert_not_called()
         mock_pull_request.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_waits_for_manual_merge_lock(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge waits for an active manual /merge lock and sees pull_request.merged=True after release."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        manual_fd, waited = await check_run_handler.acquire_manual_merge_lock(pr_number=42)
+        assert manual_fd is not None
+        assert waited is False
+
+        orig_sleep = asyncio.sleep
+        wait_observed = asyncio.Event()
+
+        async def _fast_sleep(_delay: float) -> None:
+            wait_observed.set()
+            await orig_sleep(0)
+
+        async def _release_after_wait() -> None:
+            await wait_observed.wait()
+            mock_pull_request.merged = True
+            check_run_handler.release_manual_merge_lock(manual_fd)
+
+        release_task = asyncio.create_task(_release_after_wait())
+        try:
+            with (
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+                patch("webhook_server.libs.handlers.check_run_handler.asyncio.sleep", side_effect=_fast_sleep),
+            ):
+                result = await check_run_handler.process_pull_request_check_run_webhook_data(
+                    pull_request=mock_pull_request
+                )
+        finally:
+            await release_task
+
+        assert result is False
+        assert wait_observed.is_set()
+        mock_pull_request.merge.assert_not_called()
 
 
 class TestCheckRunRepositoryCloning:

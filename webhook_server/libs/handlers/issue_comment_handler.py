@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from webhook_server.libs.github_api import GithubWebhook
     from webhook_server.utils.context import WebhookContext
 
-_background_tasks: set[asyncio.Task[None]] = set()
+_background_tasks: set[asyncio.Task[Any]] = set()
 
 # Commands whose only accepted argument is exactly "cancel"; anything else is refused.
 _NO_ARGUMENT_COMMANDS: frozenset[str] = frozenset({
@@ -715,34 +715,43 @@ class IssueCommentHandler:
                 )
                 return
 
-        latest_conclusion = await github_api_call(
-            self._latest_server_can_be_merged_conclusion, logger=self.logger, log_prefix=self.log_prefix
-        )
-        if latest_conclusion != SUCCESS_STR:
-            self.logger.info(
-                f"{self.log_prefix} Latest server {CAN_BE_MERGED_STR} conclusion is {latest_conclusion!r}, "
-                f"re-evaluating {CAN_BE_MERGED_STR} live"
+        # Serialize concurrent /merge calls and hold off auto-merge while /merge evaluates
+        # and submits its SHA-pinned merge with the configured merge method.
+        try:
+            manual_lock_fd, waited_for_lock = await self.check_run_handler.acquire_manual_merge_lock(
+                pr_number=pull_request.number
             )
+        except OSError:
+            self.logger.exception(
+                f"{self.log_prefix} Failed to acquire manual merge lock for pull request #{pull_request.number}"
+            )
+            await github_api_call(
+                pull_request.create_issue_comment,
+                body="Failed to merge, check server logs for details",
+                logger=self.logger,
+                log_prefix=self.log_prefix,
+            )
+            return
+
+        if manual_lock_fd is None:
             try:
-                can_merge = await self.pull_request_handler.check_if_can_be_merged(
-                    pull_request=pull_request, skip_automerge=True
-                )
+                if await github_api_call(pull_request.is_merged, logger=self.logger, log_prefix=self.log_prefix):
+                    self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                    return
             except asyncio.CancelledError:
                 raise
             except Exception:
-                self.logger.exception(
-                    f"{self.log_prefix} Failed to evaluate {CAN_BE_MERGED_STR} for pull request #{pull_request.number}"
-                )
-                msg = (
-                    f"Failed to evaluate {CAN_BE_MERGED_STR} check for the current head commit, "
-                    "not merging. Check server logs for details"
-                )
-                await github_api_call(
-                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-                )
-                return
+                self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+            msg = "A merge is already in progress for this pull request; try `/merge` again once it finishes"
+            self.logger.info(f"{self.log_prefix} {msg} (PR #{pull_request.number})")
+            await github_api_call(
+                pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+            )
+            return
 
-            if not can_merge:
+        try:
+            if waited_for_lock:
+                # A previous /merge finished while we waited; return silently if the PR is now merged.
                 try:
                     if await github_api_call(pull_request.is_merged, logger=self.logger, log_prefix=self.log_prefix):
                         self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
@@ -751,90 +760,165 @@ class IssueCommentHandler:
                     raise
                 except Exception:
                     self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
-                msg = f"{CAN_BE_MERGED_STR} check is not green for the current head commit, not merging"
-                self.logger.info(f"{self.log_prefix} {msg}")
-                await github_api_call(
-                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-                )
-                return
 
-        try:
-            # Pin the merge to the head SHA whose check runs were validated: GitHub rejects
-            # the merge with 409 if the PR head has moved since, so commits pushed after the
-            # can-be-merged evaluation can never be merged under a stale green run.
-            merge_status = await github_api_call(
-                pull_request.merge,
-                merge_method=self.github_webhook.merge_command_method,
-                sha=last_commit_sha,
-                logger=self.logger,
-                log_prefix=self.log_prefix,
+            latest_conclusion = await github_api_call(
+                self._latest_server_can_be_merged_conclusion, logger=self.logger, log_prefix=self.log_prefix
             )
-            # A 200 response can still carry merged=false — treat that as a failure instead of
-            # reporting success just because no exception was raised.
-            merged = bool(merge_status) and bool(
-                await github_api_call(lambda: merge_status.merged, logger=self.logger, log_prefix=self.log_prefix)
-            )
-            if not merged:
-                msg = (
-                    "GitHub reported the merge as not completed — check the pull request state and send `/merge` again"
+            if latest_conclusion != SUCCESS_STR:
+                self.logger.info(
+                    f"{self.log_prefix} Latest server {CAN_BE_MERGED_STR} conclusion is {latest_conclusion!r}, "
+                    f"re-evaluating {CAN_BE_MERGED_STR} live"
                 )
-                self.logger.warning(f"{self.log_prefix} {msg}")
-                await github_api_call(
-                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
-                )
-                return
-            self.logger.info(f"{self.log_prefix} Merged pull request #{pull_request.number} by /merge command")
-        except Exception as ex:
-            # A parallel /merge task (duplicate command lines in one comment) may have already
-            # merged the PR. The shared PullRequest object caches its attributes, so refresh
-            # from GitHub before reading `merged` (best-effort: must not mask the original error).
-            try:
-                await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
-                if await github_api_call(lambda: pull_request.merged, logger=self.logger, log_prefix=self.log_prefix):
-                    self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                try:
+                    can_merge = await self.pull_request_handler.check_if_can_be_merged(
+                        pull_request=pull_request, skip_automerge=True
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self.logger.exception(
+                        f"{self.log_prefix} Failed to evaluate {CAN_BE_MERGED_STR} for pull request "
+                        f"#{pull_request.number}"
+                    )
+                    msg = (
+                        f"Failed to evaluate {CAN_BE_MERGED_STR} check for the current head commit, "
+                        "not merging. Check server logs for details"
+                    )
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
                     return
-            except Exception:
-                self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
 
-            if isinstance(ex, GithubException) and ex.status in (405, 409):
-                # 409: head moved or a merge conflict from a base advance. 405 covers several
-                # distinct causes that need different advice: a parallel /merge that won
-                # before the merged flag propagated to a fresh read; the configured merge
-                # method disabled by repository policy (no retry can succeed there); and
-                # branch protection (missing required reviews or status checks), which
-                # re-sending /merge alone cannot fix.
-                error_message = str(ex.data.get("message", "")) if isinstance(ex.data, dict) else ""
-                _method = self.github_webhook.merge_command_method
-                _error_lower = error_message.lower()
-                if ex.status == 405 and "disabled" in _error_lower and _method in _error_lower:
-                    msg = (
-                        f"Merge rejected — {_method} merges are disabled for this repository by its policy; "
-                        f"`/merge` uses the {_method} method and cannot work here"
+                if not can_merge:
+                    try:
+                        if await github_api_call(
+                            pull_request.is_merged, logger=self.logger, log_prefix=self.log_prefix
+                        ):
+                            self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                            return
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+                    msg = f"{CAN_BE_MERGED_STR} check is not green for the current head commit, not merging"
+                    self.logger.info(f"{self.log_prefix} {msg}")
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
                     )
-                elif ex.status == 405:
-                    msg = (
-                        "Merge rejected — GitHub refused the merge. This is commonly branch protection "
-                        "(missing required reviews or status checks) or a parallel merge that already "
-                        "completed. Check the pull request's merge requirements and send `/merge` again "
-                        "once they are met"
+                    return
+
+            try:
+                # Pin the merge to the head SHA whose check runs were validated: GitHub rejects
+                # the merge with 409 if the PR head has moved since, so commits pushed after the
+                # can-be-merged evaluation can never be merged under a stale green run.
+                # Shield the merge task and defer lock release until it actually completes so
+                # cancellation during shutdown never releases the lock while the HTTP merge
+                # request is still executing in its worker thread.
+                merge_task: asyncio.Task[Any] = asyncio.create_task(
+                    github_api_call(
+                        pull_request.merge,
+                        merge_method=self.github_webhook.merge_command_method,
+                        sha=last_commit_sha,
+                        logger=self.logger,
+                        log_prefix=self.log_prefix,
                     )
-                else:
-                    msg = (
-                        "Merge rejected — the PR head changed or a merge conflict appeared since the "
-                        "can-be-merged check. Re-run `/check-can-merge` and send `/merge` again once green"
-                    )
-                self.logger.info(f"{self.log_prefix} {msg}")
-                await github_api_call(
-                    pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
                 )
-                return
-            self.logger.exception(f"{self.log_prefix} Failed to merge pull request #{pull_request.number}")
-            await github_api_call(
-                pull_request.create_issue_comment,
-                body="Failed to merge, check server logs for details",
-                logger=self.logger,
-                log_prefix=self.log_prefix,
-            )
+                _background_tasks.add(merge_task)
+                merge_lock_fd = manual_lock_fd
+                manual_lock_fd = None
+                released = False
+
+                def _release_once() -> None:
+                    nonlocal released
+                    if not released:
+                        released = True
+                        self.check_run_handler.release_manual_merge_lock(merge_lock_fd)
+
+                def _on_merge_done(task: asyncio.Task[Any]) -> None:
+                    _background_tasks.discard(task)
+                    if not task.cancelled():
+                        task.exception()
+                    _release_once()
+
+                merge_task.add_done_callback(_on_merge_done)
+                try:
+                    merge_status = await asyncio.shield(merge_task)
+                finally:
+                    if merge_task.done():
+                        _release_once()
+
+                # A 200 response can still carry merged=false — treat that as a failure instead of
+                # reporting success just because no exception was raised.
+                merged = bool(merge_status) and bool(
+                    await github_api_call(lambda: merge_status.merged, logger=self.logger, log_prefix=self.log_prefix)
+                )
+                if not merged:
+                    msg = (
+                        "GitHub reported the merge as not completed — "
+                        "check the pull request state and send `/merge` again"
+                    )
+                    self.logger.warning(f"{self.log_prefix} {msg}")
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    return
+                self.logger.info(f"{self.log_prefix} Merged pull request #{pull_request.number} by /merge command")
+            except Exception as ex:
+                # A parallel /merge task (duplicate command lines in one comment) may have already
+                # merged the PR. The shared PullRequest object caches its attributes, so refresh
+                # from GitHub before reading `merged` (best-effort: must not mask the original error).
+                try:
+                    await github_api_call(pull_request.update, logger=self.logger, log_prefix=self.log_prefix)
+                    if await github_api_call(
+                        lambda: pull_request.merged, logger=self.logger, log_prefix=self.log_prefix
+                    ):
+                        self.logger.info(f"{self.log_prefix} Pull request #{pull_request.number} already merged")
+                        return
+                except Exception:
+                    self.logger.exception(f"{self.log_prefix} Failed to check if pull request already merged")
+
+                if isinstance(ex, GithubException) and ex.status in (405, 409):
+                    # 409: head moved or a merge conflict from a base advance. 405 covers several
+                    # distinct causes that need different advice: a parallel /merge that won
+                    # before the merged flag propagated to a fresh read; the configured merge
+                    # method disabled by repository policy (no retry can succeed there); and
+                    # branch protection (missing required reviews or status checks), which
+                    # re-sending /merge alone cannot fix.
+                    error_message = str(ex.data.get("message", "")) if isinstance(ex.data, dict) else ""
+                    _method = self.github_webhook.merge_command_method
+                    _error_lower = error_message.lower()
+                    if ex.status == 405 and "disabled" in _error_lower and _method in _error_lower:
+                        msg = (
+                            f"Merge rejected — {_method} merges are disabled for this repository by its policy; "
+                            f"`/merge` uses the {_method} method and cannot work here"
+                        )
+                    elif ex.status == 405:
+                        msg = (
+                            "Merge rejected — GitHub refused the merge. This is commonly branch protection "
+                            "(missing required reviews or status checks) or a parallel merge that already "
+                            "completed. Check the pull request's merge requirements and send `/merge` again "
+                            "once they are met"
+                        )
+                    else:
+                        msg = (
+                            "Merge rejected — the PR head changed or a merge conflict appeared since the "
+                            "can-be-merged check. Re-run `/check-can-merge` and send `/merge` again once green"
+                        )
+                    self.logger.info(f"{self.log_prefix} {msg}")
+                    await github_api_call(
+                        pull_request.create_issue_comment, body=msg, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    return
+                self.logger.exception(f"{self.log_prefix} Failed to merge pull request #{pull_request.number}")
+                await github_api_call(
+                    pull_request.create_issue_comment,
+                    body="Failed to merge, check server logs for details",
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+        finally:
+            if manual_lock_fd is not None:
+                self.check_run_handler.release_manual_merge_lock(manual_lock_fd)
 
     @staticmethod
     def _normalized_login(user: str) -> str:
