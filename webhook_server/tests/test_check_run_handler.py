@@ -479,6 +479,44 @@ class TestCheckRunHandler:
         fresh.edit.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_overlapping_status_calls_serialize_via_check_run_lock(
+        self, check_run_handler: CheckRunHandler
+    ) -> None:
+        """Two overlapping calls for the same (head_sha, check run) serialize via _check_run_locks:
+        only one create_check_run is issued; the second caller edits that run in place."""
+        wh = check_run_handler.github_webhook
+        wh.active_check_runs = {}
+        wh._check_run_locks = {}
+        created = Mock()
+        create_entered = asyncio.Event()
+        create_gate = asyncio.Event()
+        wh.repository_by_github_app.create_check_run = Mock(return_value=created)
+
+        async def _gated_to_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            # Hold the first caller inside the lock while the second one arrives
+            if fn is wh.repository_by_github_app.create_check_run:
+                create_entered.set()
+                await create_gate.wait()
+            return fn(*args, **kwargs)
+
+        with patch("asyncio.to_thread", new=_gated_to_thread):
+            first = asyncio.create_task(check_run_handler.set_check_run_status(check_run="tox", status=QUEUED_STR))
+            await create_entered.wait()
+            # Without the lock, the second caller would also miss active_check_runs and create a duplicate
+            second = asyncio.create_task(
+                check_run_handler.set_check_run_status(check_run="tox", status=IN_PROGRESS_STR)
+            )
+            await asyncio.sleep(0)  # let the second call park on the per-run lock
+
+            create_gate.set()
+            assert await asyncio.gather(first, second) == [True, True]
+
+        wh.repository_by_github_app.create_check_run.assert_called_once()
+        assert created.edit.call_count == 1
+        assert created.edit.call_args.kwargs["status"] == IN_PROGRESS_STR
+        assert wh.active_check_runs == {("test-sha", "tox"): created}
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("external_id", [MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID, None], ids=["override", "none"])
     async def test_set_check_run_status_edit_external_id(
         self, check_run_handler: CheckRunHandler, external_id: str | None

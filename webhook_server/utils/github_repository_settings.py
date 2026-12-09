@@ -29,6 +29,7 @@ from webhook_server.utils.constants import (
     IN_PROGRESS_STR,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
+    QUEUED_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
     SECURITY_SUSPICIOUS_PATHS_STR,
     STARTUP_RECOVERED_EXTERNAL_ID,
@@ -560,7 +561,7 @@ def set_repository(
 
 @dataclass(frozen=True, slots=True)
 class InterruptedCheckRun:
-    """A single check run left in_progress when the server restarted."""
+    """A single check run left in_progress or queued when the server restarted."""
 
     check_name: str
     check_run_id: int
@@ -580,7 +581,7 @@ def collect_interrupted_check_runs(
     repo_config: Config,
     apis_dict: dict[str, dict[str, Any]],
 ) -> list[InterruptedPullRequest]:
-    """Scan all configured repositories for in_progress check runs from this app and queue them for recovery."""
+    """Scan all configured repositories for in_progress/queued check runs from this app and queue them for recovery."""
     futures: list[Future[tuple[bool, str, Callable[..., Any], list[InterruptedPullRequest]]]] = []
 
     with ThreadPoolExecutor() as executor:
@@ -669,17 +670,12 @@ def collect_repository_interrupted_check_runs(
     except UnknownObjectException:
         return False, f"{log_prefix} Failed to get GitHub API for repository {repository}", LOGGER.error, []
 
-    def _collect_pr_interrupted(_pull_request: PullRequest) -> InterruptedPullRequest | None:
+    def _get_pr_head_sha(_pull_request: PullRequest) -> str:
+        return _pull_request.head.sha
+
+    def _collect_pr_interrupted(_pull_request: PullRequest, head_sha: str) -> InterruptedPullRequest | None:
         pr_number = _pull_request.number
         pr_log_prefix = f"{log_prefix} [PR:{pr_number}]"
-        head_sha = github_api_call_sync(
-            lambda: _pull_request.head.sha,
-            logger=LOGGER,
-            log_prefix=pr_log_prefix,
-        )
-        if not head_sha:
-            LOGGER.warning(f"{pr_log_prefix} Missing head SHA, skipping")
-            return None
 
         # Fetch commit via GitHub App installation API so check_run.edit() authenticates as the creating app.
         commit = github_api_call_sync(
@@ -688,16 +684,25 @@ def collect_repository_interrupted_check_runs(
             logger=LOGGER,
             log_prefix=pr_log_prefix,
         )
-        check_runs = github_api_call_sync(
-            lambda: list(commit.get_check_runs(status=IN_PROGRESS_STR)),
+        in_progress_runs = github_api_call_sync(
+            lambda: list(commit.get_check_runs(status=IN_PROGRESS_STR, filter="all")),
             logger=LOGGER,
             log_prefix=pr_log_prefix,
         )
+        queued_runs = github_api_call_sync(
+            lambda: list(commit.get_check_runs(status=QUEUED_STR, filter="all")),
+            logger=LOGGER,
+            log_prefix=pr_log_prefix,
+        )
+        check_runs_by_id: dict[Any, Any] = {}
+        for cr in (*in_progress_runs, *queued_runs):
+            if cr.id not in check_runs_by_id:
+                check_runs_by_id[cr.id] = cr
 
         matching = [
             cr
-            for cr in check_runs
-            if cr.status == IN_PROGRESS_STR
+            for cr in check_runs_by_id.values()
+            if cr.status in (IN_PROGRESS_STR, QUEUED_STR)
             and cr.app is not None
             and cr.app.id == github_app_id
             and cr.name != VERIFIED_LABEL_STR
@@ -759,31 +764,9 @@ def collect_repository_interrupted_check_runs(
                 continue
 
             LOGGER.warning(
-                f"{pr_log_prefix} Check run '{check_run.name}' (id={check_run.id}) status is {IN_PROGRESS_STR}; "
-                f"marking in place ({IN_PROGRESS_STR}) for automatic startup recovery"
+                f"{pr_log_prefix} Check run '{check_run.name}' (id={check_run.id}) status is {check_run.status}; "
+                "queuing for automatic startup recovery"
             )
-            try:
-                github_api_call_sync(
-                    check_run.edit,
-                    status=IN_PROGRESS_STR,
-                    external_id=STARTUP_RECOVERED_EXTERNAL_ID,
-                    output={
-                        "title": f"{check_run.name} restarting after server restart",
-                        "summary": (
-                            f"Webhook server restarted while `{check_run.name}` was in progress; "
-                            "re-executing automatically."
-                        ),
-                    },
-                    logger=LOGGER,
-                    log_prefix=pr_log_prefix,
-                )
-            except Exception:
-                LOGGER.exception(
-                    f"{pr_log_prefix} Failed to mark check run '{check_run.name}' (id={check_run.id}) "
-                    "for startup recovery"
-                )
-                continue
-
             interrupted_checks.append(InterruptedCheckRun(check_name=check_run.name, check_run_id=check_run.id))
 
         if not interrupted_checks:
@@ -795,17 +778,43 @@ def collect_repository_interrupted_check_runs(
             checks=interrupted_checks,
         )
 
-    LOGGER.info(f"{repository}: Scanning open PRs for interrupted {IN_PROGRESS_STR} check runs")
+    LOGGER.info(f"{repository}: Scanning open PRs for interrupted {IN_PROGRESS_STR}/{QUEUED_STR} check runs")
     open_pulls = github_api_call_sync(
         lambda: list(repo.get_pulls(state="open")),
         logger=LOGGER,
         log_prefix=log_prefix,
     )
 
+    # Deduplicate open PRs sharing the same head commit (keeping lowest PR number deterministically)
+    # so we do not scan or recover the same commit's check runs twice.
+    unique_pulls_by_sha: dict[str, tuple[PullRequest, str]] = {}
+    for pull_request in sorted(open_pulls, key=lambda pr: pr.number):
+        pr_log_prefix = f"{log_prefix} [PR:{pull_request.number}]"
+        try:
+            head_sha = github_api_call_sync(
+                _get_pr_head_sha,
+                pull_request,
+                logger=LOGGER,
+                log_prefix=pr_log_prefix,
+            )
+        except Exception:
+            LOGGER.exception(f"{pr_log_prefix} Failed to read head SHA, skipping")
+            continue
+        if not head_sha:
+            LOGGER.warning(f"{pr_log_prefix} Missing head SHA, skipping")
+            continue
+        if head_sha in unique_pulls_by_sha:
+            kept_pr, _ = unique_pulls_by_sha[head_sha]
+            LOGGER.debug(
+                f"{pr_log_prefix} Skipping duplicate open PR sharing head SHA {head_sha[:7]} with PR #{kept_pr.number}"
+            )
+            continue
+        unique_pulls_by_sha[head_sha] = (pull_request, head_sha)
+
     pr_futures: list[Future[InterruptedPullRequest | None]] = []
     with ThreadPoolExecutor() as executor:
-        for pull_request in open_pulls:
-            pr_futures.append(executor.submit(_collect_pr_interrupted, pull_request))
+        for pull_request, head_sha in unique_pulls_by_sha.values():
+            pr_futures.append(executor.submit(_collect_pr_interrupted, pull_request, head_sha))
 
     interrupted_prs: list[InterruptedPullRequest] = []
     for pr_future in as_completed(pr_futures):

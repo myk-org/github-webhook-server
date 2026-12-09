@@ -52,6 +52,10 @@ from webhook_server.utils.helpers import (
     get_logger_with_params,
     prepare_log_prefix,
 )
+from webhook_server.utils.startup_recovery import (
+    claim_startup_recovery_manifest,
+    recover_interrupted_pull_requests,
+)
 from webhook_server.utils.structured_logger import write_webhook_log
 from webhook_server.utils.webhook_skip import payload_skip_reason
 from webhook_server.web.log_viewer import LogViewerController
@@ -346,6 +350,19 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
                 LOGGER.exception("MCP session manager initialization failed; continuing without MCP")
                 mcp_session_manager = None
                 await mcp_exit_stack.aclose()
+
+        interrupted_prs = claim_startup_recovery_manifest()
+        if interrupted_prs:
+            LOGGER.info(
+                f"Claimed startup recovery manifest for {len(interrupted_prs)} pull request(s); "
+                "scheduling background recovery task"
+            )
+            recovery_task = asyncio.create_task(
+                recover_interrupted_pull_requests(interrupted_prs),
+                name="startup-recovery",
+            )
+            _background_tasks.add(recovery_task)
+            recovery_task.add_done_callback(_background_tasks.discard)
 
         yield
 

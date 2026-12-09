@@ -1,17 +1,34 @@
 """Tests for webhook_server.utils.startup_recovery (post-startup recovery of interrupted check runs)."""
 
 import asyncio
+import json
+import os
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from webhook_server.utils.constants import CAN_BE_MERGED_STR, FAILURE_STR, TOX_STR
+from webhook_server.utils.constants import (
+    CAN_BE_MERGED_STR,
+    FAILURE_STR,
+    IN_PROGRESS_STR,
+    STARTUP_RECOVERED_EXTERNAL_ID,
+    STARTUP_RECOVERY_FILE_ENV,
+    TOX_STR,
+)
 from webhook_server.utils.github_repository_settings import InterruptedCheckRun, InterruptedPullRequest
-from webhook_server.utils.startup_recovery import recover_interrupted_pull_requests, start_startup_recovery
+from webhook_server.utils.startup_recovery import (
+    _conclude_single_check_run,
+    claim_startup_recovery_manifest,
+    recover_interrupted_pull_requests,
+    write_startup_recovery_manifest,
+)
 
 _HEAD_SHA = "abc1234590abcdef1234567890abcdef12345678"  # pragma: allowlist secret
+_MOVED_SHA = "defc98765432109876543210987654321098abcde"  # pragma: allowlist secret
+_CLONE_DIR = "/tmp/fake-clone"
 
 
 async def _inline_to_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -26,6 +43,11 @@ def _item(checks: list[tuple[str, int]], *, pr_number: int = 42) -> InterruptedP
         head_sha=_HEAD_SHA,
         checks=[InterruptedCheckRun(check_name=name, check_run_id=run_id) for name, run_id in checks],
     )
+
+
+def _stamp_calls(run: Mock) -> list[Any]:
+    """Calls to run.edit that carry the startup-recovery stamp."""
+    return [call for call in run.edit.call_args_list if call.kwargs.get("external_id") == STARTUP_RECOVERED_EXTERNAL_ID]
 
 
 def _make_github_webhook(
@@ -47,6 +69,7 @@ def _make_github_webhook(
     check_run_mocks: dict[int, Mock] = {}
     for check in item.checks:
         run = Mock()
+        run.name = check.check_name
         if check.check_run_id in check_run_edit_errors:
             run.edit = Mock(side_effect=RuntimeError("edit failed"))
         check_run_mocks[check.check_run_id] = run
@@ -65,6 +88,7 @@ def _make_github_webhook(
     wh.active_check_runs = {}
     wh.logger = Mock()
     wh.log_prefix = "[TEST]"
+    wh.clone_repo_dir = _CLONE_DIR
     wh.prepare_log_prefix = Mock(return_value=f"[TEST] PR:{item.pr_number}")
     wh.current_pull_request_supported_retest = supported_retests
     wh.app_bot_login = "test-bot"
@@ -74,6 +98,15 @@ def _make_github_webhook(
     wh._clone_repository = AsyncMock()
     wh.cleanup = AsyncMock()
     return wh, pull_request, check_run_mocks
+
+
+def _fallback_app_api(check_run_mocks: dict[int, Mock]) -> Mock:
+    """A GitHub App installation API mock yielding the seeded check run mocks from _fail_unseeded_check_runs."""
+    app_repo = Mock()
+    app_repo.get_check_run = Mock(side_effect=lambda cid: check_run_mocks[cid])
+    app_api = Mock()
+    app_api.get_repo = Mock(return_value=app_repo)
+    return app_api
 
 
 class TestRecoverInterruptedPullRequests:
@@ -87,10 +120,14 @@ class TestRecoverInterruptedPullRequests:
             patch("webhook_server.utils.startup_recovery.OwnersFileHandler") as owners_file_cls,
             patch("webhook_server.utils.startup_recovery.RunnerHandler") as runner_cls,
             patch("webhook_server.utils.startup_recovery.PullRequestHandler") as pull_request_cls,
+            patch(
+                "webhook_server.utils.startup_recovery.run_command", new=AsyncMock(return_value=(True, _HEAD_SHA, ""))
+            ) as run_command,
         ):
             patches["owners_file_cls"] = owners_file_cls
             patches["runner_cls"] = runner_cls
             patches["pull_request_cls"] = pull_request_cls
+            patches["run_command"] = run_command
             patches["owners_file_cls"].return_value.initialize = AsyncMock()
             patches["runner_cls"].return_value.run_retests = AsyncMock()
             patches["pull_request_cls"].return_value.check_if_can_be_merged = AsyncMock()
@@ -104,7 +141,7 @@ class TestRecoverInterruptedPullRequests:
     async def test_reexecutes_runnable_checks_and_can_be_merged(self, stack: dict[str, Mock]) -> None:
         """Runnable checks go to RunnerHandler.run_retests, can-be-merged to PullRequestHandler, cleanup always runs."""
         item = _item([(TOX_STR, 1), (CAN_BE_MERGED_STR, 2)])
-        wh, pull_request, _check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        wh, pull_request, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
 
         with (
             patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
@@ -121,23 +158,27 @@ class TestRecoverInterruptedPullRequests:
         wh._clone_repository.assert_awaited_once()
         wh.cleanup.assert_awaited_once()
         assert wh.active_check_runs == {}
+        # Post-clone HEAD verification: matching SHA ran against the cloned repo directory
+        stack["run_command"].assert_awaited_once()
+        assert stack["run_command"].call_args.kwargs["command"] == f"git -C {_CLONE_DIR} rev-parse HEAD"
+        # The one-retry stamp is applied exactly once per check, only in the execution phase (Qodo #1)
+        for run in check_run_mocks.values():
+            stamps = _stamp_calls(run)
+            assert len(stamps) == 1
+            assert stamps[0].kwargs["status"] == IN_PROGRESS_STR
+            assert stamps[0].kwargs["output"]["title"].startswith(f"{run.name} restarting after server restart")
 
     @pytest.mark.parametrize(
         ("pr_state", "live_head_sha", "expected_reason"),
         [
             pytest.param("closed", _HEAD_SHA, "no longer open", id="pr-closed"),
-            pytest.param(
-                "open",
-                "defc98765432109876543210987654321098abcde",  # pragma: allowlist secret
-                "head moved",
-                id="head-moved",
-            ),
+            pytest.param("open", _MOVED_SHA, "head moved", id="head-moved"),
         ],
     )
     async def test_stale_pr_cancels_recovered_runs_in_place(
         self, stack: dict[str, Mock], pr_state: str, live_head_sha: str, expected_reason: str
     ) -> None:
-        """A closed PR or moved head cancels seeded check runs without cloning or running tests."""
+        """A closed PR or moved head cancels seeded check runs without cloning, stamping or running tests."""
         item = _item([(TOX_STR, 1)])
         wh, _, _check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
         wh.repository.get_pull.return_value = Mock(state=pr_state, head=Mock(sha=live_head_sha))
@@ -150,6 +191,8 @@ class TestRecoverInterruptedPullRequests:
 
         stack["runner_cls"].assert_not_called()
         wh._clone_repository.assert_not_awaited()
+        stack["run_command"].assert_not_awaited()
+        assert _stamp_calls(_check_run_mocks[1]) == []
         cancelled_kwargs = _check_run_mocks[1].edit.call_args.kwargs
         assert cancelled_kwargs["status"] == "completed"
         assert cancelled_kwargs["conclusion"] == "cancelled"
@@ -158,7 +201,7 @@ class TestRecoverInterruptedPullRequests:
         assert wh.active_check_runs == {}
 
     async def test_unsupported_check_name_is_cancelled(self, stack: dict[str, Mock]) -> None:
-        """A check name missing from the repository's supported retests is cancelled in place."""
+        """A check name missing from the repository's supported retests is cancelled without being stamped."""
         item = _item([(TOX_STR, 1)])
         wh, _, _check_run_mocks = _make_github_webhook(item, supported_retests=["some-other-check"])
 
@@ -171,6 +214,7 @@ class TestRecoverInterruptedPullRequests:
         stack["runner_cls"].assert_not_called()
         wh.get_api_users.assert_not_awaited()
         wh._clone_repository.assert_not_awaited()
+        assert _stamp_calls(_check_run_mocks[1]) == []
         check_run_obj = _check_run_mocks[1]
         cancelled_kwargs = check_run_obj.edit.call_args.kwargs
         assert cancelled_kwargs["conclusion"] == "cancelled"
@@ -196,32 +240,76 @@ class TestRecoverInterruptedPullRequests:
         wh.cleanup.assert_awaited_once()
         assert wh.active_check_runs == {}
 
-    async def test_github_webhook_init_failure_is_skipped(self, stack: dict[str, Mock]) -> None:
+    async def test_webhook_init_failure_fails_unseeded_runs_via_app_api(self, stack: dict[str, Mock]) -> None:
+        """GithubWebhook init failure falls back to failing each queued run directly via the GitHub App API."""
         item = _item([(TOX_STR, 1)])
+        _, _, check_run_mocks = _make_github_webhook(item, supported_retests=[])
+
         with (
             patch("webhook_server.utils.startup_recovery.GithubWebhook", side_effect=RuntimeError("init failed")),
             patch("asyncio.to_thread", new=_inline_to_thread),
+            patch("webhook_server.utils.startup_recovery.Config"),
+            patch(
+                "webhook_server.utils.startup_recovery.get_repository_github_app_api",
+                return_value=_fallback_app_api(check_run_mocks),
+            ) as mock_app_api,
         ):
             await recover_interrupted_pull_requests([item])  # must not raise
+
         stack["runner_cls"].assert_not_called()
+        assert mock_app_api.call_args.kwargs["repository_name"] == "org/repo"
+        failed_kwargs = check_run_mocks[1].edit.call_args.kwargs
+        assert failed_kwargs["status"] == "completed"
+        assert failed_kwargs["conclusion"] == FAILURE_STR
+        assert failed_kwargs["output"]["title"] == "Startup recovery failed"
+
+    @pytest.mark.parametrize("fails", [False, True], ids=["app-api-unavailable", "get-repo-error"])
+    async def test_fallback_setup_failure_does_not_raise(self, stack: dict[str, Mock], fails: bool) -> None:
+        """A fallback that cannot reach the GitHub App API logs and gives up without raising."""
+        item = _item([(TOX_STR, 1)])
+        app_api = None if not fails else Mock(get_repo=Mock(side_effect=RuntimeError("no repo")))
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", side_effect=RuntimeError("init failed")),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch("webhook_server.utils.startup_recovery.Config"),
+            patch("webhook_server.utils.startup_recovery.get_repository_github_app_api", return_value=app_api),
+            patch("webhook_server.utils.startup_recovery.get_logger_with_params") as mock_logger_factory,
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        logger = mock_logger_factory.return_value
+        if fails:
+            # Init failure and fallback failure are both logged with tracebacks
+            assert logger.exception.call_count == 2
+            assert "Fallback failed to initialize" in logger.exception.call_args.args[0]
+        else:
+            logger.error.assert_called_once()
 
     @pytest.mark.parametrize(
         "weaken",
         [pytest.param("repository", id="no-repository"), pytest.param("repository_by_github_app", id="no-app-api")],
     )
-    async def test_missing_repo_apis_returns_early(self, stack: dict[str, Mock], weaken: str) -> None:
+    async def test_missing_repo_apis_fails_unseeded_runs(self, stack: dict[str, Mock], weaken: str) -> None:
+        """Without the repository API clients the recovery falls back to failing each run via the App API."""
         item = _item([(TOX_STR, 1)])
-        wh, _, _check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[])
         setattr(wh, weaken, None)
 
         with (
             patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
             patch("asyncio.to_thread", new=_inline_to_thread),
+            patch("webhook_server.utils.startup_recovery.Config"),
+            patch(
+                "webhook_server.utils.startup_recovery.get_repository_github_app_api",
+                return_value=_fallback_app_api(check_run_mocks),
+            ),
         ):
             await recover_interrupted_pull_requests([item])
 
         if weaken == "repository_by_github_app":
             wh.repository.get_pull.assert_not_called()
+        assert check_run_mocks[1].edit.call_args.kwargs["conclusion"] == FAILURE_STR
         wh.cleanup.assert_awaited_once()
 
     async def test_get_check_run_failure_returns_early(self, stack: dict[str, Mock]) -> None:
@@ -286,10 +374,10 @@ class TestRecoverInterruptedPullRequests:
         else:
             assert wh.logger.exception.called
 
-    async def test_conclude_failure_still_cleans_up(self, stack: dict[str, Mock]) -> None:
-        """A seeded check run whose conclude edit fails is popped, logged, and cleanup still runs."""
+    async def test_conclude_failure_retains_entry_for_safety_net(self, stack: dict[str, Mock]) -> None:
+        """A failed conclude edit keeps the run registered so the finally safety net retries it later."""
         item = _item([(TOX_STR, 1)])
-        wh, _, _ = _make_github_webhook(item, supported_retests=[], check_run_edit_errors=frozenset({1}))
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[], check_run_edit_errors=frozenset({1}))
 
         with (
             patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
@@ -297,9 +385,93 @@ class TestRecoverInterruptedPullRequests:
         ):
             await recover_interrupted_pull_requests([item])  # must not raise
 
-        wh.logger.exception.assert_called_once()
+        assert wh.logger.exception.called
+        assert wh.active_check_runs == {(_HEAD_SHA, TOX_STR): check_run_mocks[1]}
+        wh.cleanup.assert_awaited_once()
+
+    async def test_stamp_failure_skips_execution_and_leaves_run_for_safety_net(self, stack: dict[str, Mock]) -> None:
+        """A failed startup-recovery stamp is logged, the check is not re-executed, and the run stays
+        registered for the finally: cleanup to conclude."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(
+            item, supported_retests=[TOX_STR], check_run_edit_errors=frozenset({1})
+        )
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        stack["runner_cls"].return_value.run_retests.assert_not_awaited()
+        assert wh.logger.exception.called
+        assert wh.active_check_runs == {(_HEAD_SHA, TOX_STR): check_run_mocks[1]}
+        wh.cleanup.assert_awaited_once()
+
+    async def test_clone_head_mismatch_cancels_remaining_runs(self, stack: dict[str, Mock]) -> None:
+        """A cloned HEAD that does not match the PR head SHA cancels the remaining runs and skips execution."""
+        item = _item([(TOX_STR, 1), (CAN_BE_MERGED_STR, 2)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        stack["run_command"].return_value = (True, _MOVED_SHA, "")
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])
+
+        stack["runner_cls"].return_value.run_retests.assert_not_awaited()
+        stack["pull_request_cls"].return_value.check_if_can_be_merged.assert_not_awaited()
+        stack["owners_file_cls"].assert_not_called()
+        for run in check_run_mocks.values():
+            cancelled_kwargs = run.edit.call_args.kwargs
+            assert cancelled_kwargs["status"] == "completed"
+            assert cancelled_kwargs["conclusion"] == "cancelled"
+            assert cancelled_kwargs["output"]["title"] == "Startup recovery cancelled"
+            assert "head commit changed" in cancelled_kwargs["output"]["summary"]
         assert wh.active_check_runs == {}
         wh.cleanup.assert_awaited_once()
+
+    async def test_rev_parse_failure_concludes_runs_as_failure(self, stack: dict[str, Mock]) -> None:
+        """A HEAD verification that cannot run is logged and the queued runs are concluded as failures."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        stack["run_command"].return_value = (False, "", "fatal: not a git repository")
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        stack["runner_cls"].return_value.run_retests.assert_not_awaited()
+        wh.logger.exception.assert_called_once()
+        failed_kwargs = check_run_mocks[1].edit.call_args.kwargs
+        assert failed_kwargs["status"] == "completed"
+        assert failed_kwargs["conclusion"] == FAILURE_STR
+        wh.cleanup.assert_awaited_once()
+
+    async def test_unhandled_gather_exception_logged_with_exc_info(self, stack: dict[str, Mock]) -> None:
+        """An exception escaping _recover_pull_request (here: a crashing cleanup) is logged with traceback info."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, _check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        wh.cleanup = AsyncMock(side_effect=RuntimeError("cleanup boom"))
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch("webhook_server.utils.startup_recovery.get_logger_with_params") as mock_logger_factory,
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        logger = mock_logger_factory.return_value
+        unhandled_calls = [
+            call for call in logger.error.call_args_list if "Unhandled exception recovering" in call.args[0]
+        ]
+        assert len(unhandled_calls) == 1
+        exc_info = unhandled_calls[0].kwargs["exc_info"]
+        assert isinstance(exc_info, tuple) and len(exc_info) == 3
+        assert exc_info[0] is RuntimeError
 
     @pytest.mark.parametrize("cancel_point", ["seed", "body"], ids=["cancel-in-seed", "cancel-in-body"])
     async def test_cancelled_error_still_cleans_up_and_reraises(
@@ -334,34 +506,160 @@ class TestRecoverInterruptedPullRequests:
             await recover_interrupted_pull_requests([item])
 
 
-class TestStartStartupRecovery:
-    """start_startup_recovery launches recovery off the main thread without blocking startup."""
+class TestConcludeSingleCheckRun:
+    """_conclude_single_check_run pops the run only when the edit succeeded (Qodo #14)."""
 
-    def test_empty_list_returns_none(self) -> None:
-        assert start_startup_recovery([]) is None
+    @pytest.fixture
+    def github_webhook(self) -> Mock:
+        return Mock(active_check_runs={}, logger=Mock(), log_prefix="[TEST]")
 
-    def test_starts_named_daemon_thread(self) -> None:
+    async def test_success_pops_entry(self, github_webhook: Mock) -> None:
+        run = Mock()
+        github_webhook.active_check_runs[(_HEAD_SHA, TOX_STR)] = run
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            await _conclude_single_check_run(
+                github_webhook=github_webhook,
+                head_sha=_HEAD_SHA,
+                check_name=TOX_STR,
+                conclusion="cancelled",
+                title="t",
+                summary="s",
+            )
+
+        assert github_webhook.active_check_runs == {}
+
+    async def test_edit_failure_retains_entry(self, github_webhook: Mock) -> None:
+        """A failed conclude edit leaves the run registered so the finally safety net retries it."""
+        run = Mock()
+        run.edit = Mock(side_effect=RuntimeError("edit boom"))
+        github_webhook.active_check_runs[(_HEAD_SHA, TOX_STR)] = run
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            await _conclude_single_check_run(
+                github_webhook=github_webhook,
+                head_sha=_HEAD_SHA,
+                check_name=TOX_STR,
+                conclusion=FAILURE_STR,
+                title="t",
+                summary="s",
+            )
+
+        assert github_webhook.active_check_runs[(_HEAD_SHA, TOX_STR)] is run
+        github_webhook.logger.exception.assert_called_once()
+
+    async def test_unknown_run_is_noop(self, github_webhook: Mock) -> None:
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            await _conclude_single_check_run(
+                github_webhook=github_webhook,
+                head_sha=_HEAD_SHA,
+                check_name=TOX_STR,
+                conclusion=FAILURE_STR,
+                title="t",
+                summary="s",
+            )
+
+        assert github_webhook.active_check_runs == {}
+
+
+class TestWriteStartupRecoveryManifest:
+    """write_startup_recovery_manifest persists interrupted PRs and exposes the path via env var."""
+
+    @pytest.fixture
+    def manifest_env(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        """Isolate the manifest env var per test and scrub whatever production wrote."""
+        monkeypatch.delenv(STARTUP_RECOVERY_FILE_ENV, raising=False)
+        yield
+        os.environ.pop(STARTUP_RECOVERY_FILE_ENV, None)
+
+    def test_empty_list_clears_env_and_returns_none(self, manifest_env: None, tmp_path: Path) -> None:
+        monkeypatch_path = str(tmp_path / "old-manifest.json")
+        os.environ[STARTUP_RECOVERY_FILE_ENV] = monkeypatch_path
+
+        assert write_startup_recovery_manifest([]) is None
+        assert STARTUP_RECOVERY_FILE_ENV not in os.environ
+
+    def test_non_empty_writes_manifest_and_sets_env(self, manifest_env: None) -> None:
+        item = _item([(TOX_STR, 1), (CAN_BE_MERGED_STR, 2)])
+
+        path = write_startup_recovery_manifest([item])
+
+        assert path is not None
+        assert os.environ[STARTUP_RECOVERY_FILE_ENV] == path
+        assert os.path.exists(path)
+        try:
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        finally:
+            os.unlink(path)
+        assert payload == [
+            {
+                "repository": "org/repo",
+                "pr_number": 42,
+                "head_sha": _HEAD_SHA,
+                "checks": [
+                    {"check_name": TOX_STR, "check_run_id": 1},
+                    {"check_name": CAN_BE_MERGED_STR, "check_run_id": 2},
+                ],
+            }
+        ]
+
+
+class TestClaimStartupRecoveryManifest:
+    """claim_startup_recovery_manifest atomically consumes the manifest so exactly one worker runs it."""
+
+    @pytest.fixture
+    def manifest_env(self, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+        """Isolate the manifest env var per test and scrub whatever production wrote."""
+        monkeypatch.delenv(STARTUP_RECOVERY_FILE_ENV, raising=False)
+        yield
+        os.environ.pop(STARTUP_RECOVERY_FILE_ENV, None)
+
+    def test_no_env_var_returns_empty_list(self, manifest_env: None) -> None:
+        assert claim_startup_recovery_manifest() == []
+
+    def test_first_worker_claims_and_unlinks(self, manifest_env: None) -> None:
         item = _item([(TOX_STR, 1)])
-        with patch(
-            "webhook_server.utils.startup_recovery.recover_interrupted_pull_requests", new=AsyncMock()
-        ) as mock_recover:
-            thread = start_startup_recovery([item])
+        path = write_startup_recovery_manifest([item])
+        assert path is not None
 
-        assert thread is not None
-        assert thread.name == "startup-recovery"
-        assert thread.daemon is True
-        thread.join(timeout=30)  # bounded so a stuck recovery thread cannot hang the suite
-        mock_recover.assert_awaited_once_with([item])
+        claimed = claim_startup_recovery_manifest()
 
-    def test_recovery_thread_failure_is_contained(self) -> None:
-        """A raising recovery never crashes the background thread; it joins cleanly."""
+        assert claimed == [item]
+        assert not os.path.exists(path)
+        assert not os.path.exists(f"{path}.claimed-{os.getpid()}")
+
+    def test_second_concurrent_worker_gets_empty_list(self, manifest_env: None) -> None:
+        """After the first claim renamed and consumed the manifest, a second worker gets []."""
         item = _item([(TOX_STR, 1)])
-        with patch(
-            "webhook_server.utils.startup_recovery.recover_interrupted_pull_requests",
-            new=AsyncMock(side_effect=RuntimeError("recovery boom")),
-        ):
-            thread = start_startup_recovery([item])
+        write_startup_recovery_manifest([item])
 
-        assert thread is not None
-        thread.join(timeout=30)
-        assert not thread.is_alive()
+        assert claim_startup_recovery_manifest() == [item]
+        assert claim_startup_recovery_manifest() == []
+
+    @pytest.mark.parametrize(
+        ("raw_content", "expect_exception_log"),
+        [
+            pytest.param('{"repository": "not-a-list"}', False, id="invalid-root-type"),
+            pytest.param("{corrupt json", True, id="corrupt-json"),
+        ],
+    )
+    def test_invalid_manifest_returns_empty_list_and_unlinks(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, raw_content: str, expect_exception_log: bool
+    ) -> None:
+        path = tmp_path / "manifest.json"
+        path.write_text(raw_content, encoding="utf-8")
+        monkeypatch.setenv(STARTUP_RECOVERY_FILE_ENV, str(path))
+
+        with patch("webhook_server.utils.startup_recovery.get_logger_with_params") as mock_logger_factory:
+            assert claim_startup_recovery_manifest() == []
+
+        logger = mock_logger_factory.return_value
+        assert logger.exception.called is expect_exception_log
+        assert not os.path.exists(path)
+        assert not os.path.exists(f"{path}.claimed-{os.getpid()}")
+
+    def test_missing_manifest_file_returns_empty_list(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        path = tmp_path / "missing.json"
+        monkeypatch.setenv(STARTUP_RECOVERY_FILE_ENV, str(path))
+
+        assert claim_startup_recovery_manifest() == []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -11,7 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from webhook_server.libs.handlers.runner_handler import _build_custom_tools
-from webhook_server.web.tool_server import handle_tool_request
+from webhook_server.web.tool_server import handle_tool_request, start_tool_server
 
 MOCK_TARGET = "webhook_server.web.tool_server.asyncio.create_subprocess_exec"
 
@@ -277,3 +278,32 @@ class TestBuildCustomTools:
     def test_unknown_tool_raises_keyerror(self) -> None:
         with pytest.raises(KeyError):
             _build_custom_tools("/tmp/wt", ["nonexistent_tool"])
+
+
+class TestStartToolServer:
+    """start_tool_server waits for the ready event and propagates bind errors."""
+
+    def test_returns_thread_after_ready_event(self) -> None:
+        """A ready server returns its daemon thread; the call blocks until the socket is bound."""
+
+        def _ready_only(_port: int, ready_event: threading.Event, bind_error: list[BaseException]) -> None:
+            ready_event.set()
+
+        with patch("webhook_server.web.tool_server._run_server", side_effect=_ready_only):
+            thread = start_tool_server(port=5002)
+
+        assert thread.name == "tool-server"
+        assert thread.daemon is True
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+    def test_raises_on_bind_error(self) -> None:
+        """A bind failure recorded by the server thread is re-raised by start_tool_server."""
+
+        def _bind_failure(_port: int, ready_event: threading.Event, bind_error: list[BaseException]) -> None:
+            bind_error.append(OSError("Address already in use"))
+            ready_event.set()
+
+        with patch("webhook_server.web.tool_server._run_server", side_effect=_bind_failure):
+            with pytest.raises(OSError, match="Address already in use"):
+                start_tool_server(port=5002)

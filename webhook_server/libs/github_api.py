@@ -138,6 +138,7 @@ class GithubWebhook:
         self.repository_full_name: str = hook_data["repository"]["full_name"]
         self._bg_tasks: set[Task[Any]] = set()
         self.active_check_runs: dict[tuple[str, str], CheckRun] = {}
+        self._check_run_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self.clone_repo_dir: str = ""
         self._repo_cloned: bool = False
         self.parent_committer: str = ""

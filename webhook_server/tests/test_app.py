@@ -34,6 +34,7 @@ from webhook_server.app import (
 )
 from webhook_server.libs.exceptions import RepositoryNotFoundInConfigError
 from webhook_server.utils.context import get_context
+from webhook_server.utils.github_repository_settings import InterruptedCheckRun, InterruptedPullRequest
 
 
 class TestWebhookApp:
@@ -562,6 +563,52 @@ class TestWebhookApp:
                 pass
             assert mock_wait.call_count == 2
             mock_task.cancel.assert_called_once()
+
+    @patch("webhook_server.app.Config")
+    @patch("webhook_server.app.claim_startup_recovery_manifest")
+    @patch("webhook_server.app.recover_interrupted_pull_requests", new_callable=AsyncMock)
+    async def test_lifespan_claims_startup_recovery_manifest(
+        self, mock_recover: AsyncMock, mock_claim: Mock, mock_config: Mock
+    ) -> None:
+        """lifespan claims the recovery manifest and registers one named recovery task in _background_tasks."""
+        item = InterruptedPullRequest(
+            repository="org/repo", pr_number=7, head_sha="abc123", checks=[InterruptedCheckRun("tox", 5)]
+        )
+        mock_claim.return_value = [item]
+        mock_config.return_value.root_data = {"verify-github-ips": False, "verify-cloudflare-ips": False}
+        background_tasks: set[asyncio.Task[None]] = set()
+
+        with (
+            patch("webhook_server.app._background_tasks", background_tasks),
+            patch("httpx.AsyncClient", return_value=AsyncMock()),
+        ):
+            async with app_module.lifespan(FASTAPI_APP):
+                mock_claim.assert_called_once()
+                assert len(background_tasks) == 1
+                assert next(iter(background_tasks)).get_name() == "startup-recovery"
+
+            mock_recover.assert_awaited_once_with([item])
+
+    @patch("webhook_server.app.Config")
+    @patch("webhook_server.app.claim_startup_recovery_manifest", return_value=[])
+    @patch("webhook_server.app.recover_interrupted_pull_requests", new_callable=AsyncMock)
+    async def test_lifespan_empty_manifest_noops(
+        self, mock_recover: AsyncMock, mock_claim: Mock, mock_config: Mock
+    ) -> None:
+        """An empty claimed manifest schedules no recovery task at all."""
+        mock_config.return_value.root_data = {"verify-github-ips": False, "verify-cloudflare-ips": False}
+        background_tasks: set[asyncio.Task[None]] = set()
+
+        with (
+            patch("webhook_server.app._background_tasks", background_tasks),
+            patch("httpx.AsyncClient", return_value=AsyncMock()),
+        ):
+            async with app_module.lifespan(FASTAPI_APP):
+                pass
+
+        mock_claim.assert_called_once()
+        mock_recover.assert_not_awaited()
+        assert background_tasks == set()
 
     @patch("webhook_server.app.Config")
     async def test_lifespan_log_viewer_shutdown(self, mock_config: Mock) -> None:

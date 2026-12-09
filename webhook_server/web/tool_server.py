@@ -167,21 +167,44 @@ async def handle_tool_request(request: web.Request) -> web.Response:
         return web.json_response({"success": False, "output": str(ex)})
 
 
-def _run_server(port: int) -> None:
+def _run_server(
+    port: int,
+    ready_event: threading.Event,
+    bind_error: list[BaseException],
+) -> None:
     """Run in a dedicated thread with its own event loop."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    app = web.Application()
-    app.router.add_post("/tools/run", handle_tool_request)
-    runner = web.AppRunner(app)
-    loop.run_until_complete(runner.setup())
-    site = web.TCPSite(runner, "127.0.0.1", port)
-    loop.run_until_complete(site.start())
+    try:
+        app = web.Application()
+        app.router.add_post("/tools/run", handle_tool_request)
+        runner = web.AppRunner(app)
+        loop.run_until_complete(runner.setup())
+        site = web.TCPSite(runner, "127.0.0.1", port)
+        loop.run_until_complete(site.start())
+    except BaseException as exc:
+        bind_error.append(exc)
+        ready_event.set()
+        loop.close()
+        return
+
+    ready_event.set()
     loop.run_forever()
 
 
 def start_tool_server(port: int = TOOL_SERVER_PORT) -> threading.Thread:
-    """Start tool server in a background daemon thread. Non-blocking."""
-    thread = threading.Thread(target=_run_server, args=(port,), daemon=True, name="tool-server")
+    """Start tool server in a background daemon thread and wait until it is bound."""
+    ready_event = threading.Event()
+    bind_error: list[BaseException] = []
+    thread = threading.Thread(
+        target=_run_server,
+        args=(port, ready_event, bind_error),
+        daemon=True,
+        name="tool-server",
+    )
     thread.start()
+    if not ready_event.wait(timeout=5.0):
+        raise TimeoutError(f"Tool server on 127.0.0.1:{port} did not become ready within 5.0 seconds")
+    if bind_error:
+        raise bind_error[0]
     return thread

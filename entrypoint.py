@@ -9,7 +9,7 @@ import uvicorn
 
 from webhook_server.libs.config import Config
 from webhook_server.utils.github_repository_and_webhook_settings import repository_and_webhook_settings
-from webhook_server.utils.startup_recovery import start_startup_recovery
+from webhook_server.utils.startup_recovery import write_startup_recovery_manifest
 from webhook_server.web.tool_server import TOOL_SERVER_PORT, start_tool_server
 
 _config = Config()
@@ -70,6 +70,6 @@ if __name__ == "__main__":
     start_tool_server()
     print(f"\u2705 Tool server starting on 127.0.0.1:{TOOL_SERVER_PORT}")
 
-    start_startup_recovery(interrupted_prs)
+    write_startup_recovery_manifest(interrupted_prs)
 
     uvicorn.run("webhook_server.app:FASTAPI_APP", **uvicorn_kwargs)

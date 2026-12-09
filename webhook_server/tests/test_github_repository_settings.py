@@ -18,6 +18,7 @@ from webhook_server.utils.constants import (
     IN_PROGRESS_STR,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
+    QUEUED_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
     SECURITY_SUSPICIOUS_PATHS_STR,
     STARTUP_RECOVERED_EXTERNAL_ID,
@@ -1032,12 +1033,14 @@ class TestSetRepository:
             assert "skipping branch protection" in log_mock.call_args.args[0]
 
 
-def _make_check_run(name: str, run_id: int, *, app_id: int = 12345, external_id: str | None = None) -> Mock:
-    """Return a mock in_progress check run owned by github app 12345 by default."""
+def _make_check_run(
+    name: str, run_id: int, *, app_id: int = 12345, external_id: str | None = None, status: str = IN_PROGRESS_STR
+) -> Mock:
+    """Return a mock check run owned by github app 12345, in_progress by default."""
     run = Mock()
     run.name = name
     run.id = run_id
-    run.status = IN_PROGRESS_STR
+    run.status = status
     run.app = Mock(id=app_id)
     run.external_id = external_id
     return run
@@ -1054,28 +1057,43 @@ class TestCollectInterruptedCheckRuns:
         github_api: Any = _SCAN_DEFAULT,
         repository_app_api: Any = _SCAN_DEFAULT,
         head_sha: str = "abc123",
+        pulls: list[Mock] | None = None,
+        queued_runs: list[Mock] | None = None,
         check_runs_error: Exception | None = None,
         app_repo_error: Exception | None = None,
         github_repo_error: Exception | None = None,
+        scan_mocks: dict[str, Mock] | None = None,
     ) -> tuple[bool, str, Any, list[InterruptedPullRequest]]:
         """Wire one repository scan with mocked PRs whose head commit carries `check_runs`.
 
         ``None`` for `github_api` / `repository_app_api` emulates the failing/missing client;
         leaving them at :data:`_SCAN_DEFAULT` wires a working Mock.
+        `queued_runs` splits the IN_PROGRESS and QUEUED query results; by default both queries
+        return `check_runs`. `scan_mocks` receives the app-repo mock for call-count assertions.
         """
         app_api = repository_app_api if repository_app_api is not _SCAN_DEFAULT else Mock()
         github_client = github_api if github_api is not _SCAN_DEFAULT else Mock()
         app_repo = Mock()
+        commit = Mock()
+        if queued_runs is None:
+            commit.get_check_runs = Mock(return_value=check_runs, side_effect=check_runs_error)
+        else:
+
+            def _dispatch_by_status(*_args: Any, status: str = "", **_kwargs: Any) -> list[Mock]:
+                return queued_runs if status == QUEUED_STR else check_runs
+
+            commit.get_check_runs = Mock(side_effect=_dispatch_by_status)
+
         if app_api is not None:
             app_api.get_repo = Mock(side_effect=app_repo_error, return_value=app_repo)
-        app_repo.get_commit.return_value = Mock(
-            get_check_runs=Mock(return_value=check_runs, side_effect=check_runs_error)
-        )
+        app_repo.get_commit.return_value = commit
         github_repo = Mock()
         if github_client is not None:
             github_client.get_repo = Mock(side_effect=github_repo_error)
             github_client.get_repo.return_value = github_repo
-        github_repo.get_pulls.return_value = [Mock(number=123, head=Mock(sha=head_sha))]
+        github_repo.get_pulls.return_value = pulls if pulls is not None else [Mock(number=123, head=Mock(sha=head_sha))]
+        if scan_mocks is not None:
+            scan_mocks["app_repo"] = app_repo
 
         with patch(
             "webhook_server.utils.github_repository_settings.get_repository_github_app_api",
@@ -1093,15 +1111,13 @@ class TestCollectInterruptedCheckRuns:
         return result
 
     def test_collect_repository_interrupted_check_runs_recovers_in_place(self) -> None:
-        """A server-owned in_progress run is edited in place (no create_check_run) and returned for recovery."""
+        """A server-owned in_progress run is queued for in-place recovery: no create and no edit during the scan."""
         check_run = _make_check_run("tox", 5)
 
         with patch("webhook_server.utils.github_repository_settings.LOGGER") as mock_logger:
             result = self._scan([check_run])
 
         assert result[0] is True
-        assert result[1].endswith("Startup check-run recovery scan complete (1 PR(s) queued)")
-        assert result[2] == mock_logger.info
         assert result[3] == [
             InterruptedPullRequest(
                 repository="owner/test-repo",
@@ -1110,12 +1126,9 @@ class TestCollectInterruptedCheckRuns:
                 checks=[InterruptedCheckRun(check_name="tox", check_run_id=5)],
             )
         ]
-        edit_kwargs = check_run.edit.call_args.kwargs
-        assert edit_kwargs["status"] == IN_PROGRESS_STR
-        assert edit_kwargs["external_id"] == STARTUP_RECOVERED_EXTERNAL_ID
-        assert "name" not in edit_kwargs
-        assert "head_sha" not in edit_kwargs
-        assert edit_kwargs["output"]["title"] == "tox restarting after server restart"
+        # The scan never edits first-time runs: stamping with STARTUP_RECOVERED_EXTERNAL_ID happens later
+        # in _recover_pull_request, after PR verification, so a pre-execution crash keeps the retry budget.
+        check_run.edit.assert_not_called()
         assert mock_logger.warning.called
 
     @pytest.mark.parametrize(
@@ -1151,15 +1164,67 @@ class TestCollectInterruptedCheckRuns:
         assert recovered == expected_checks
         recovered_names = {check.check_name for check in recovered}
         for run in check_runs:
-            if any(run.id == check.check_run_id for check in recovered):
-                assert run.edit.call_args.kwargs["status"] == IN_PROGRESS_STR
-            elif run.name in recovered_names:
+            if run.name in recovered_names and all(check.check_run_id != run.id for check in recovered):
                 cancelled_kwargs = run.edit.call_args.kwargs
                 assert cancelled_kwargs["status"] == "completed"
                 assert cancelled_kwargs["conclusion"] == "cancelled"
                 assert cancelled_kwargs["output"]["title"] == f"{run.name} superseded"
             else:
+                # Recovered, foreign-app and verified runs are never edited during the scan (Qodo #1):
+                # the one-retry stamp is applied only later, in _recover_pull_request.
                 run.edit.assert_not_called()
+
+    def test_collect_repository_interrupted_check_runs_dedups_prs_sharing_head_sha(self) -> None:
+        """Two open PRs sharing one head SHA are scanned once; the lowest PR number is kept, no double-queueing."""
+        check_run = _make_check_run("tox", 5)
+        pulls = [Mock(number=101, head=Mock(sha="abc123")), Mock(number=99, head=Mock(sha="abc123"))]
+        scan_mocks: dict[str, Mock] = {}
+
+        result = self._scan([check_run], pulls=pulls, scan_mocks=scan_mocks)
+
+        assert result[0] is True
+        assert result[3] == [
+            InterruptedPullRequest(
+                repository="owner/test-repo",
+                pr_number=99,
+                head_sha="abc123",
+                checks=[InterruptedCheckRun(check_name="tox", check_run_id=5)],
+            )
+        ]
+        # The shared head SHA is fetched and queried exactly once: no duplicate scan of the same commit
+        assert scan_mocks["app_repo"].get_commit.call_count == 1
+        assert scan_mocks["app_repo"].get_commit.return_value.get_check_runs.call_count == 2
+        check_run.edit.assert_not_called()
+
+    def test_collect_repository_interrupted_check_runs_queries_in_progress_and_queued(self) -> None:
+        """IN_PROGRESS and QUEUED are each queried with filter=all, deduped by id; queued runs recovered."""
+        kept_in_progress = _make_check_run("tox", 10)
+        kept_queued = _make_check_run("build-container", 7, status=QUEUED_STR)
+        older_queued_dup = _make_check_run("tox", 2, status=QUEUED_STR)
+        verified_queued = _make_check_run(VERIFIED_LABEL_STR, 9, status=QUEUED_STR)
+        in_progress_runs = [kept_in_progress, kept_queued]
+        queued_runs = [older_queued_dup, kept_queued, verified_queued]
+        scan_mocks: dict[str, Mock] = {}
+
+        result = self._scan(in_progress_runs, queued_runs=queued_runs, scan_mocks=scan_mocks)
+
+        get_check_runs = scan_mocks["app_repo"].get_commit.return_value.get_check_runs
+        assert {call.kwargs["status"] for call in get_check_runs.call_args_list} == {IN_PROGRESS_STR, QUEUED_STR}
+        assert {call.kwargs["filter"] for call in get_check_runs.call_args_list} == {"all"}
+
+        assert result[0] is True
+        assert result[3][0].checks == [
+            InterruptedCheckRun(check_name="tox", check_run_id=10),
+            InterruptedCheckRun(check_name="build-container", check_run_id=7),
+        ]
+        # The app-owned queued run occurring in both queries is recovered only once (dedup by cr.id)
+        cancelled_kwargs = older_queued_dup.edit.call_args.kwargs
+        assert cancelled_kwargs["status"] == "completed"
+        assert cancelled_kwargs["conclusion"] == "cancelled"
+        assert cancelled_kwargs["output"]["title"] == "tox superseded"
+        verified_queued.edit.assert_not_called()
+        kept_in_progress.edit.assert_not_called()
+        kept_queued.edit.assert_not_called()
 
     def test_collect_repository_interrupted_check_runs_circuit_breaker(self) -> None:
         """An already-recovered run is failed in place instead of being queued for re-execution."""
@@ -1243,24 +1308,25 @@ class TestCollectInterruptedCheckRuns:
         assert result[2] == mock_logger.debug
         assert mock_logger.warning.called
 
-    def test_collect_repository_interrupted_check_runs_edit_error_skips(self) -> None:
-        """A failed edit is logged and skipped without crashing the scan for other check runs."""
-        failing = _make_check_run("tox", 5)
-        failing.edit = Mock(side_effect=RuntimeError("edit failed"))
-        healthy = _make_check_run("build-container", 6)
+    def test_collect_repository_interrupted_check_runs_cancel_error_skips(self) -> None:
+        """A failed cancel of an older duplicate is logged; the newest run is still queued for recovery."""
+        older = _make_check_run("tox", 1)
+        older.edit = Mock(side_effect=RuntimeError("cancel failed"))
+        newest = _make_check_run("tox", 2)
 
         with patch("webhook_server.utils.github_repository_settings.LOGGER") as mock_logger:
-            result = self._scan([failing, healthy])
+            result = self._scan([older, newest])
 
+        assert result[0] is True
         assert result[3] == [
             InterruptedPullRequest(
                 repository="owner/test-repo",
                 pr_number=123,
                 head_sha="abc123",
-                checks=[InterruptedCheckRun(check_name="build-container", check_run_id=6)],
+                checks=[InterruptedCheckRun(check_name="tox", check_run_id=2)],
             )
         ]
-        assert healthy.edit.call_args.kwargs["external_id"] == STARTUP_RECOVERED_EXTERNAL_ID
+        assert newest.edit.call_count == 0
         assert mock_logger.exception.called
 
     def test_collect_repository_interrupted_check_runs_cancel_and_breaker_errors_logged(self) -> None:
@@ -1274,7 +1340,7 @@ class TestCollectInterruptedCheckRuns:
         assert [check for pr in result[3] for check in pr.checks] == [
             InterruptedCheckRun(check_name="tox", check_run_id=2)
         ]
-        assert newest.edit.call_args.kwargs["external_id"] == STARTUP_RECOVERED_EXTERNAL_ID
+        assert newest.edit.call_count == 0
         assert mock_logger.exception.called
 
         broken = _make_check_run("tox", 1, external_id=STARTUP_RECOVERED_EXTERNAL_ID)
