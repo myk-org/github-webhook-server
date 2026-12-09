@@ -2742,6 +2742,8 @@ class TestPullRequestHandler:
             f"git -C {clone_q} diff --binary {shlex.quote('old_mb')}..{before_q}",
             f"git -C {clone_q} diff --binary {shlex.quote('new_mb')}..{after_q}",
         ]
+        diff_cmds = [cmd for cmd in commands if " diff " in cmd]
+        assert len(diff_cmds) == 2 and all("--binary" in cmd for cmd in diff_cmds)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
