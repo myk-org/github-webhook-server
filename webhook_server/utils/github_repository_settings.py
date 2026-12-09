@@ -16,6 +16,7 @@ from github.GithubException import GithubException, UnknownObjectException
 from github.Label import Label
 from github.PullRequest import PullRequest
 from github.Repository import Repository
+from requests.exceptions import RequestException
 
 from webhook_server.libs.config import Config
 from webhook_server.utils.constants import (
@@ -51,6 +52,7 @@ DEFAULT_BRANCH_PROTECTION = {
 }
 
 LOGGER = get_logger_with_params()
+_OPTIONAL_SECURITY_ERRORS: tuple[type[Exception], ...] = (GithubException, RequestException, *TRANSIENT_API_ERRORS)
 _github_app_slug_cache: dict[int, str] = {}
 _github_app_slug_lock = threading.Lock()
 
@@ -101,21 +103,23 @@ def set_branch_protection(
 
 def _format_api_error(ex: Exception) -> str:
     if not isinstance(ex, GithubException):
-        return f"{type(ex).__name__}: {ex}"
-
-    status = getattr(ex, "status", "")
-    data = ex.data
-    if isinstance(data, dict):
-        body: Any = data.get("message") or data.get("data") or (data if data else "")
+        formatted = f"{type(ex).__name__}: {ex}"
     else:
-        body = data
-    if isinstance(body, bytes):
-        body = body.decode("utf-8", errors="replace")
-    if (body is None or body == "") and ex.message:
-        body = ex.message
-    if body is not None and body != "":
-        return f"HTTP {status}: {body}" if status else str(body)
-    return f"HTTP {status} (empty body)" if status else str(ex)
+        status = getattr(ex, "status", "")
+        data = ex.data
+        if isinstance(data, dict):
+            body: Any = data.get("message") or data.get("data") or (data if data else "")
+        else:
+            body = data
+        if isinstance(body, bytes):
+            body = body.decode("utf-8", errors="replace")
+        if (body is None or body == "") and ex.message:
+            body = ex.message
+        if body is not None and body != "":
+            formatted = f"HTTP {status}: {body}" if status else str(body)
+        else:
+            formatted = f"HTTP {status} (empty body)" if status else str(ex)
+    return formatted.replace("\r", "\\r").replace("\n", "\\n")
 
 
 def set_repository_settings(repository: Repository, api_user: str) -> None:
@@ -144,7 +148,7 @@ def set_repository_settings(repository: Repository, api_user: str) -> None:
             logger=LOGGER,
             log_prefix=log_prefix,
         )
-    except (GithubException, *TRANSIENT_API_ERRORS) as ex:
+    except _OPTIONAL_SECURITY_ERRORS as ex:
         LOGGER.warning(
             f"{log_prefix} Failed to read code-scanning default setup, skipping update ({_format_api_error(ex)})"
         )
@@ -162,7 +166,7 @@ def set_repository_settings(repository: Repository, api_user: str) -> None:
                     logger=LOGGER,
                     log_prefix=log_prefix,
                 )
-            except (GithubException, *TRANSIENT_API_ERRORS) as ex:
+            except _OPTIONAL_SECURITY_ERRORS as ex:
                 LOGGER.warning(f"{log_prefix} Failed to disable code-scanning default setup ({_format_api_error(ex)})")
 
     try:
@@ -179,7 +183,7 @@ def set_repository_settings(repository: Repository, api_user: str) -> None:
             logger=LOGGER,
             log_prefix=log_prefix,
         )
-    except (GithubException, *TRANSIENT_API_ERRORS) as ex:
+    except _OPTIONAL_SECURITY_ERRORS as ex:
         LOGGER.warning(f"{log_prefix} Failed to update security_and_analysis settings ({_format_api_error(ex)})")
 
 

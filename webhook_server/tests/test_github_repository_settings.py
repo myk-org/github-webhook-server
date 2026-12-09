@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 import yaml
 from github.GithubException import GithubException, UnknownObjectException
+from requests.exceptions import ReadTimeout
 
 from webhook_server.libs.config import Config
 from webhook_server.utils.constants import (
@@ -305,6 +306,36 @@ class TestSetRepositorySettings:
         assert f"HTTP {status}" in warnings
         assert "code-scanning unavailable" in warnings
         assert "Failed to update security_and_analysis" not in warnings
+
+    @patch("webhook_server.utils.github_retry.time.sleep")
+    @patch("webhook_server.utils.github_repository_settings.LOGGER")
+    def test_set_repository_settings_multiline_error_body_stays_single_line(
+        self, mock_logger: Mock, mock_sleep: Mock
+    ) -> None:
+        """A multiline ReadTimeout body is newline-escaped, so warning attribution stays on one line."""
+        mock_repository = Mock()
+        mock_repository.name = "test-repo"
+        mock_repository.private = False
+        mock_repository.url = "https://api.github.com/repos/test/repo"
+
+        def _request_json(method: str, url: str, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+            if method == "GET":
+                return {}, {"state": "configured"}
+            raise ReadTimeout("line1\nline2")
+
+        mock_repository._requester.requestJsonAndCheck.side_effect = _request_json
+
+        set_repository_settings(mock_repository, "test-user")  # does not raise
+
+        warnings = [str(call.args[0]) for call in mock_logger.warning.call_args_list]
+        security_warnings = [warning for warning in warnings if "Failed to" in warning]
+        assert security_warnings
+        for warning in security_warnings:
+            assert "\n" not in warning
+            assert "\r" not in warning
+        joined = " ".join(security_warnings)
+        assert "ReadTimeout" in joined
+        assert "line1\\nline2" in joined
 
 
 def _config(security_checks: dict[str, Any] | None = None) -> Mock:
@@ -1105,6 +1136,70 @@ class TestSetRepository:
         assert "security settings rejected" in warnings
 
     @pytest.mark.parametrize(
+        "fail_code_scanning_get",
+        [True, False],
+        ids=["get-read-timeout", "patch-read-timeouts"],
+    )
+    @patch("webhook_server.utils.github_repository_settings.LOGGER")
+    @patch("webhook_server.utils.github_repository_settings._get_github_repo_api")
+    @patch("webhook_server.utils.github_repository_settings.set_branch_protection")
+    @patch("webhook_server.utils.github_repository_settings.get_branch_sampler")
+    @patch("webhook_server.utils.github_repository_settings.set_repository_labels")
+    @patch("webhook_server.utils.github_retry.time.sleep")
+    def test_set_repository_read_timeout_on_security_calls_does_not_block_branch_protection(
+        self,
+        mock_sleep: Mock,
+        mock_set_repo_labels: Mock,
+        mock_get_branch: Mock,
+        mock_set_branch_protection: Mock,
+        mock_get_repo: Mock,
+        mock_logger: Mock,
+        fail_code_scanning_get: bool,
+    ) -> None:
+        """A ReadTimeout on any optional security-settings call warns but branch protection still runs."""
+        mock_repo = Mock()
+        mock_repo.name = "test-repo"
+        mock_repo.private = False
+        mock_repo.url = "https://api.github.com/repos/test/repo"
+        mock_get_repo.return_value = mock_repo
+        mock_get_branch.return_value = Mock()
+
+        def _request_json(method: str, url: str, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+            if method == "GET":
+                if fail_code_scanning_get:
+                    raise ReadTimeout("timed out")
+                return {}, {"state": "configured"}
+            raise ReadTimeout("timed out")
+
+        mock_repo._requester.requestJsonAndCheck.side_effect = _request_json
+
+        mock_config = Mock()
+        mock_config.get_value.side_effect = lambda value, return_on_none, extra_dict=None: {
+            "protected-branches": {"main": {}},
+            "default-status-checks": [],
+        }.get(value, return_on_none)
+        mock_config.repository_local_data.return_value = {}
+
+        result = set_repository(
+            repository_name="test-repo",
+            data={"name": "owner/test-repo"},
+            apis_dict={"test-repo": {"api": Mock(), "user": "test-user"}},
+            branch_protection={"strict": True},
+            config=mock_config,
+        )
+
+        assert result[0] is True
+        mock_set_branch_protection.assert_called_once()
+        mock_logger.exception.assert_not_called()
+        warnings = " ".join(str(c) for c in mock_logger.warning.call_args_list)
+        assert "ReadTimeout" in warnings
+        if fail_code_scanning_get:
+            assert "Failed to read code-scanning default setup" in warnings
+        else:
+            assert "Failed to disable code-scanning default setup" in warnings
+        assert "Failed to update security_and_analysis settings" in warnings
+
+    @pytest.mark.parametrize(
         ("body", "expected"),
         [
             ({"data": "<html>500 Internal Server Error</html>"}, "<html>500 Internal Server Error</html>"),
@@ -1146,6 +1241,40 @@ class TestSetRepository:
         assert "myk-org/test-repo" in result[1]
         assert "HTTP 500" in result[1]
         assert expected in result[1]
+        mock_logger.exception.assert_called_once_with(result[1])
+
+    @patch("webhook_server.utils.github_repository_settings.LOGGER")
+    @patch("webhook_server.utils.github_repository_settings._get_github_repo_api")
+    @patch("webhook_server.utils.github_repository_settings.set_repository_labels")
+    @patch("webhook_server.utils.github_retry.time.sleep")
+    def test_set_repository_multiline_error_body_logged_single_line(
+        self,
+        mock_sleep: Mock,
+        mock_set_repo_labels: Mock,
+        mock_get_repo: Mock,
+        mock_logger: Mock,
+    ) -> None:
+        """A multiline error body is newline-escaped so every log line keeps its attribution."""
+        mock_repo = Mock()
+        mock_repo.name = "test-repo"
+        mock_repo.private = False
+        mock_repo.edit.side_effect = GithubException(
+            500, {"data": "<html>\r\n<body>\n500 Internal Server Error\n</body>\n</html>"}, None
+        )
+        mock_get_repo.return_value = mock_repo
+
+        result = set_repository(
+            repository_name="test-repo",
+            data={"name": "myk-org/test-repo"},
+            apis_dict={"test-repo": {"api": Mock(), "user": "test-user"}},
+            branch_protection={},
+            config=_config(),
+        )
+
+        assert result[0] is False
+        assert "\n" not in result[1]
+        assert "\r" not in result[1]
+        assert "<html>\\r\\n<body>\\n500 Internal Server Error\\n</body>\\n</html>" in result[1]
         mock_logger.exception.assert_called_once_with(result[1])
 
     @pytest.mark.parametrize(
