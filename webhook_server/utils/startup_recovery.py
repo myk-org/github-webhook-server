@@ -18,6 +18,7 @@ from webhook_server.utils.constants import (
     CAN_BE_MERGED_STR,
     FAILURE_STR,
     IN_PROGRESS_STR,
+    QUEUED_STR,
     STARTUP_RECOVERED_EXTERNAL_ID,
     STARTUP_RECOVERY_FILE_ENV,
 )
@@ -296,6 +297,20 @@ async def _seed_active_check_runs(
                 logger=github_webhook.logger,
                 log_prefix=github_webhook.log_prefix,
             )
+            live_status = await github_api_call(
+                getattr,
+                check_run_obj,
+                "status",
+                logger=github_webhook.logger,
+                log_prefix=github_webhook.log_prefix,
+            )
+            live_external_id = await github_api_call(
+                getattr,
+                check_run_obj,
+                "external_id",
+                logger=github_webhook.logger,
+                log_prefix=github_webhook.log_prefix,
+            )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -304,6 +319,46 @@ async def _seed_active_check_runs(
                 f"(id={check.check_run_id}) for startup recovery"
             )
             continue
+
+        if live_status not in (IN_PROGRESS_STR, QUEUED_STR):
+            github_webhook.logger.info(
+                f"{github_webhook.log_prefix} Check run '{check.check_name}' (id={check.check_run_id}) "
+                f"is already {live_status}; skipping startup recovery"
+            )
+            continue
+
+        if live_external_id == STARTUP_RECOVERED_EXTERNAL_ID:
+            github_webhook.logger.warning(
+                f"{github_webhook.log_prefix} Check run '{check.check_name}' (id={check.check_run_id}) "
+                f"was already recovered once; marking as {FAILURE_STR} to prevent restart loop"
+            )
+            try:
+                await github_api_call(
+                    check_run_obj.edit,
+                    status="completed",
+                    conclusion=FAILURE_STR,
+                    output={
+                        "title": f"{check.check_name} interrupted by server restart",
+                        "summary": "Automatic startup recovery already ran once for this check run.",
+                        "text": (
+                            f"The webhook server restarted again while `{check.check_name}` was in progress. "
+                            "Automatic recovery is limited to one retry to prevent crash loops. "
+                            f"Run `/retest {check.check_name}` (or `/check-can-merge` for `can-be-merged`) "
+                            "to trigger it manually."
+                        ),
+                    },
+                    logger=github_webhook.logger,
+                    log_prefix=github_webhook.log_prefix,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                github_webhook.logger.exception(
+                    f"{github_webhook.log_prefix} Failed to fail circuit-broken check run "
+                    f"'{check.check_name}' (id={check.check_run_id})"
+                )
+            continue
+
         github_webhook.active_check_runs[(head_sha, check.check_name)] = check_run_obj
 
 
@@ -605,8 +660,10 @@ async def recover_interrupted_pull_requests(
     manifest_path: str | None = None,
 ) -> None:
     """Re-execute check runs interrupted by a server restart with bounded concurrency."""
+    completed_normally = False
     try:
         if not interrupted_prs:
+            completed_normally = True
             return
 
         logger = get_logger_with_params()
@@ -627,7 +684,15 @@ async def recover_interrupted_pull_requests(
                     exc_info=(type(result), result, result.__traceback__),
                 )
         logger.info(f"Completed startup recovery for {len(interrupted_prs)} pull request(s)")
-    finally:
+        completed_normally = True
+    except asyncio.CancelledError:
         if manifest_path:
+            base_path, sep, _ = manifest_path.rpartition(".claimed-")
+            if sep and base_path:
+                with contextlib.suppress(OSError):
+                    os.replace(manifest_path, base_path)
+        raise
+    finally:
+        if manifest_path and completed_normally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(manifest_path)

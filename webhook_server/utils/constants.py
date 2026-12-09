@@ -1,5 +1,6 @@
 import types
 from collections.abc import Mapping
+from typing import Final
 
 OTHER_MAIN_BRANCH: str = "master"
 LIVE_BASE_REF_PREFIX: str = "refs/webhook-base"
@@ -11,6 +12,13 @@ SUCCESS_STR: str = "success"
 FAILURE_STR: str = "failure"
 IN_PROGRESS_STR: str = "in_progress"
 QUEUED_STR: str = "queued"
+# A required check is satisfied only by these conclusions; every other value — including an
+# unfamiliar one such as `stale` — blocks the merge. A missing conclusion is blocking too.
+NON_BLOCKING_CHECK_CONCLUSIONS: Final[frozenset[str]] = frozenset({
+    SUCCESS_STR,
+    "neutral",
+    "skipped",
+})
 # A check command has no timeout by default; without one a hung tox/pre-commit/custom check holds
 # its check run in_progress until someone notices. Generous so a genuinely slow suite still runs.
 CHECK_COMMAND_TIMEOUT_SECONDS: int = 3600

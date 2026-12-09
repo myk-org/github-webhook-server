@@ -1034,13 +1034,20 @@ class TestSetRepository:
 
 
 def _make_check_run(
-    name: str, run_id: int, *, app_id: int = 12345, external_id: str | None = None, status: str = IN_PROGRESS_STR
+    name: str,
+    run_id: int,
+    *,
+    app_id: int = 12345,
+    conclusion: str | None = None,
+    external_id: str | None = None,
+    status: str = IN_PROGRESS_STR,
 ) -> Mock:
     """Return a mock check run owned by github app 12345, in_progress by default."""
     run = Mock()
     run.name = name
     run.id = run_id
     run.status = status
+    run.conclusion = conclusion
     run.app = Mock(id=app_id)
     run.external_id = external_id
     return run
@@ -1224,11 +1231,23 @@ class TestCollectInterruptedCheckRuns:
         kept_in_progress.edit.assert_not_called()
         kept_queued.edit.assert_not_called()
 
-    def test_collect_repository_interrupted_check_runs_completed_newest_cancels_older_pending(self) -> None:
-        """A newest completed run cancels older in_progress/queued duplicates without queueing recovery."""
+    @pytest.mark.parametrize(
+        ("newest_conclusion", "expected_older_conclusion"),
+        [
+            pytest.param("success", "skipped", id="newest-success-skips-older"),
+            pytest.param("neutral", "skipped", id="newest-neutral-skips-older"),
+            pytest.param("skipped", "skipped", id="newest-skipped-skips-older"),
+            pytest.param("failure", "cancelled", id="newest-failure-cancels-older"),
+        ],
+    )
+    def test_collect_repository_interrupted_check_runs_completed_newest_concludes_older_pending(
+        self, newest_conclusion: str, expected_older_conclusion: str
+    ) -> None:
+        """A newest completed run concludes older in_progress/queued duplicates without queueing recovery:
+        passing conclusions (NON_BLOCKING_CHECK_CONCLUSIONS) skip them; failing conclusions cancel them."""
         older_in_progress = _make_check_run("tox", 1, status=IN_PROGRESS_STR)
         older_queued = _make_check_run("tox", 2, status=QUEUED_STR)
-        newest_completed = _make_check_run("tox", 3, status="completed")
+        newest_completed = _make_check_run("tox", 3, status="completed", conclusion=newest_conclusion)
 
         result = self._scan([older_in_progress, older_queued, newest_completed])
 
@@ -1237,11 +1256,11 @@ class TestCollectInterruptedCheckRuns:
         assert result[3] == []
         newest_completed.edit.assert_not_called()
         for older in (older_in_progress, older_queued):
-            cancelled_kwargs = older.edit.call_args.kwargs
-            assert cancelled_kwargs["status"] == "completed"
-            assert cancelled_kwargs["conclusion"] == "cancelled"
-            assert cancelled_kwargs["output"]["title"] == "tox superseded"
-            assert cancelled_kwargs["output"]["summary"] == (
+            concluded_kwargs = older.edit.call_args.kwargs
+            assert concluded_kwargs["status"] == "completed"
+            assert concluded_kwargs["conclusion"] == expected_older_conclusion
+            assert concluded_kwargs["output"]["title"] == "tox superseded"
+            assert concluded_kwargs["output"]["summary"] == (
                 "Superseded by a newer completed check run during startup recovery."
             )
 

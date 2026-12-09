@@ -8,7 +8,7 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from github.CheckRun import CheckRun
 from github.CommitStatus import CommitStatus
@@ -25,6 +25,7 @@ from webhook_server.utils.constants import (
     FAILURE_STR,
     IN_PROGRESS_STR,
     MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
+    NON_BLOCKING_CHECK_CONCLUSIONS,
     PYTHON_MODULE_INSTALL_STR,
     QUEUED_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
@@ -75,13 +76,6 @@ GENERIC_ERROR_ANCHORS = ("error:", "Error:", "ERROR:")
 ERROR_ANCHOR_TIERS = (SECTION_ERROR_ANCHORS, TRACEBACK_ANCHORS, VERDICT_ANCHORS, GENERIC_ERROR_ANCHORS)
 # How far a verdict-line anchor reaches back for the explanation that precedes it.
 VERDICT_CONTEXT_LINES = 30
-# A required check is satisfied only by these conclusions; every other value — including an
-# unfamiliar one such as `stale` — blocks the merge. A missing conclusion is blocking too.
-NON_BLOCKING_CHECK_CONCLUSIONS: Final[frozenset[str]] = frozenset({
-    SUCCESS_STR,
-    "neutral",
-    "skipped",
-})
 # The list of what failed, sitting near the end of a pytest log. Kept as a block so hundreds of
 # failures stay countable instead of being cut in the middle by a byte-counted tail.
 FAILED_LIST_ANCHOR = "=== short test summary info ==="

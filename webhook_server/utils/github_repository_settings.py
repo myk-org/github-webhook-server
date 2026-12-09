@@ -27,6 +27,7 @@ from webhook_server.utils.constants import (
     DEFAULT_SUSPICIOUS_PATHS,
     FAILURE_STR,
     IN_PROGRESS_STR,
+    NON_BLOCKING_CHECK_CONCLUSIONS,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
     QUEUED_STR,
@@ -710,6 +711,11 @@ def collect_repository_interrupted_check_runs(
             runs.sort(key=lambda cr: cr.id if isinstance(cr.id, int) else 0, reverse=True)
             newest = runs[0]
             newest_is_pending = newest.status in (IN_PROGRESS_STR, QUEUED_STR)
+            older_conclusion = (
+                "skipped"
+                if not newest_is_pending and newest.conclusion in NON_BLOCKING_CHECK_CONCLUSIONS
+                else "cancelled"
+            )
             older_summary = (
                 "Superseded by a newer check run during startup recovery."
                 if newest_is_pending
@@ -723,7 +729,7 @@ def collect_repository_interrupted_check_runs(
                     github_api_call_sync(
                         older_run.edit,
                         status="completed",
-                        conclusion="cancelled",
+                        conclusion=older_conclusion,
                         output={
                             "title": f"{older_run.name} superseded",
                             "summary": older_summary,
@@ -733,7 +739,8 @@ def collect_repository_interrupted_check_runs(
                     )
                 except Exception:
                     LOGGER.exception(
-                        f"{pr_log_prefix} Failed to cancel duplicate check run '{older_run.name}' (id={older_run.id})"
+                        f"{pr_log_prefix} Failed to conclude duplicate check run "
+                        f"'{older_run.name}' (id={older_run.id}) as {older_conclusion}"
                     )
 
             if not newest_is_pending:

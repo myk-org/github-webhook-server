@@ -17,6 +17,7 @@ from webhook_server.utils.constants import (
     CAN_BE_MERGED_STR,
     FAILURE_STR,
     IN_PROGRESS_STR,
+    QUEUED_STR,
     STARTUP_RECOVERED_EXTERNAL_ID,
     STARTUP_RECOVERY_FILE_ENV,
     TOX_STR,
@@ -73,6 +74,9 @@ def _make_github_webhook(
     for check in item.checks:
         run = Mock()
         run.name = check.check_name
+        # _seed_active_check_runs inspects live status/external_id before seeding
+        run.status = IN_PROGRESS_STR
+        run.external_id = None
         if check.check_run_id in check_run_edit_errors:
             run.edit = Mock(side_effect=RuntimeError("edit failed"))
         check_run_mocks[check.check_run_id] = run
@@ -331,6 +335,68 @@ class TestRecoverInterruptedPullRequests:
         wh.repository.get_pull.assert_not_called()
         wh.cleanup.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        ("live_status", "edit_fails"),
+        [
+            pytest.param(IN_PROGRESS_STR, False, id="in-progress-failed-in-place"),
+            pytest.param(QUEUED_STR, False, id="queued-failed-in-place"),
+            pytest.param(IN_PROGRESS_STR, True, id="circuit-breaker-edit-error-logged"),
+        ],
+    )
+    async def test_circuit_broken_check_run_concluded_in_place_never_reseeded(
+        self, stack: dict[str, Mock], live_status: str, edit_fails: bool
+    ) -> None:
+        """A still-pending run already stamped startup-recovered is concluded as failure in place
+        (1-retry circuit breaker), never seeded, and an edit error is logged without crashing."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(
+            item,
+            supported_retests=[TOX_STR],
+            check_run_edit_errors=frozenset({1}) if edit_fails else frozenset(),
+        )
+        check_run_mocks[1].status = live_status
+        check_run_mocks[1].external_id = STARTUP_RECOVERED_EXTERNAL_ID
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        stack["runner_cls"].assert_not_called()
+        stack["pull_request_cls"].assert_not_called()
+        assert wh.active_check_runs == {}
+        assert any("already recovered once" in call.args[0] for call in wh.logger.warning.call_args_list)
+        if edit_fails:
+            assert any(
+                "Failed to fail circuit-broken check run" in call.args[0] for call in wh.logger.exception.call_args_list
+            )
+        else:
+            circuit_kwargs = check_run_mocks[1].edit.call_args.kwargs
+            assert circuit_kwargs["status"] == "completed"
+            assert circuit_kwargs["conclusion"] == FAILURE_STR
+            assert circuit_kwargs["output"]["title"] == f"{TOX_STR} interrupted by server restart"
+        wh.cleanup.assert_awaited_once()
+
+    async def test_completed_live_check_run_is_skipped_never_reseeded(self, stack: dict[str, Mock]) -> None:
+        """A check run already completed on GitHub is skipped: never seeded, never edited, never reopened."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        check_run_mocks[1].status = "completed"
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])  # must not raise
+
+        stack["runner_cls"].assert_not_called()
+        wh._clone_repository.assert_not_awaited()
+        check_run_mocks[1].edit.assert_not_called()  # never reopened, never concluded
+        assert wh.active_check_runs == {}
+        assert any("is already completed" in call.args[0] for call in wh.logger.info.call_args_list)
+        wh.cleanup.assert_awaited_once()
+
     async def test_failed_seed_check_run_is_skipped(self, stack: dict[str, Mock]) -> None:
         """A check run that failed to re-fetch is skipped; sibling checks still re-execute."""
         item = _item([(TOX_STR, 1), (CAN_BE_MERGED_STR, 2)])
@@ -549,6 +615,40 @@ class TestRecoverInterruptedPullRequests:
         finally:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(f"{path}.claimed-{os.getpid()}")
+            os.environ.pop(STARTUP_RECOVERY_FILE_ENV, None)
+
+    async def test_cancellation_restores_claimed_manifest_for_reclaim(
+        self, stack: dict[str, Mock], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CancelledError restores the claimed manifest to its base path (not deleted!) and re-raises,
+        so a subsequent claim_startup_recovery_manifest() immediately reclaims it."""
+        monkeypatch.delenv(STARTUP_RECOVERY_FILE_ENV, raising=False)
+        item = _item([(TOX_STR, 1)])
+        wh, _, _check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        wh.repository_by_github_app.get_check_run = Mock(side_effect=asyncio.CancelledError)
+        path = write_startup_recovery_manifest([item])
+        assert path is not None
+        try:
+            claimed_path, interrupted_prs = claim_startup_recovery_manifest()
+            assert interrupted_prs == [item]
+
+            with (
+                patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+                patch("asyncio.to_thread", new=_inline_to_thread),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                await recover_interrupted_pull_requests(interrupted_prs, manifest_path=claimed_path)
+
+            assert not os.path.exists(claimed_path)
+            assert os.path.exists(path)  # renamed back to the base path, NOT deleted
+
+            reclaimed_path, reclaimed_prs = claim_startup_recovery_manifest()
+            assert reclaimed_path is not None
+            assert reclaimed_prs == [item]  # immediately reclaimed for the next worker
+        finally:
+            for suffix in (f".claimed-{os.getpid()}", ""):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(f"{path}{suffix}")
             os.environ.pop(STARTUP_RECOVERY_FILE_ENV, None)
 
     async def test_unhandled_gather_exception_logged_with_exc_info(self, stack: dict[str, Mock]) -> None:
