@@ -1,8 +1,11 @@
-"""Comprehensive tests for structured logger functionality."""
+"""Tests for structured logger functionality."""
+
+from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
@@ -12,359 +15,206 @@ from webhook_server.utils.context import WebhookContext
 from webhook_server.utils.structured_logger import StructuredLogWriter, write_webhook_log
 
 
+def _read_jsonl_entries(tmp_path: Path) -> list[dict[str, Any]]:
+    """Read all JSONL entries written to today's webhook log file."""
+    log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
+    assert log_file.exists(), f"Expected log file {log_file} to exist"
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").strip().splitlines()]
+
+
+@pytest.fixture
+def mock_config(tmp_path: Path) -> Mock:
+    """Create a mock Config with temporary data directory."""
+    config = Mock(spec=Config)
+    config.data_dir = str(tmp_path)
+    return config
+
+
+@pytest.fixture
+def mock_logger() -> Mock:
+    """Create a mock logger."""
+    return Mock()
+
+
+@pytest.fixture
+def log_writer(mock_config: Mock, mock_logger: Mock) -> StructuredLogWriter:
+    """Create StructuredLogWriter instance with mocks."""
+    return StructuredLogWriter(config=mock_config, logger=mock_logger)
+
+
+@pytest.fixture
+def sample_context() -> WebhookContext:
+    """Create a sample WebhookContext for testing."""
+    return WebhookContext(
+        hook_id="test-hook-123",
+        event_type="pull_request",
+        repository="org/repo",
+        repository_full_name="org/repo",
+        action="opened",
+        sender="test-user",
+        pr_number=42,
+        pr_title="Test PR",
+        pr_author="pr-author",
+        api_user="api-bot",
+    )
+
+
 class TestStructuredLogWriter:
     """Test suite for StructuredLogWriter class."""
 
-    @pytest.fixture
-    def mock_config(self, tmp_path: Path) -> Mock:
-        """Create a mock Config with temporary data directory."""
-        config = Mock(spec=Config)
-        config.data_dir = str(tmp_path)
-        return config
-
-    @pytest.fixture
-    def mock_logger(self) -> Mock:
-        """Create a mock logger."""
-        return Mock()
-
-    @pytest.fixture
-    def log_writer(self, mock_config: Mock, mock_logger: Mock) -> StructuredLogWriter:
-        """Create StructuredLogWriter instance with mocks."""
-        return StructuredLogWriter(config=mock_config, logger=mock_logger)
-
-    @pytest.fixture
-    def sample_context(self) -> WebhookContext:
-        """Create a sample WebhookContext for testing."""
-        return WebhookContext(
-            hook_id="test-hook-123",
-            event_type="pull_request",
-            repository="org/repo",
-            repository_full_name="org/repo",
-            action="opened",
-            sender="test-user",
-            pr_number=42,
-            pr_title="Test PR",
-            pr_author="pr-author",
-            api_user="api-bot",
-        )
-
-    def test_init_creates_log_directory(self, tmp_path: Path, mock_config: Mock, mock_logger: Mock) -> None:
-        """Test that __init__ creates the log directory."""
-        # Arrange
+    def test_init_directory_and_default_logger(self, tmp_path: Path, mock_config: Mock, mock_logger: Mock) -> None:
+        """__init__ creates missing log dir, reuses existing dir, and creates default logger if omitted."""
         log_dir = tmp_path / "logs"
         assert not log_dir.exists()
 
-        # Act
         writer = StructuredLogWriter(config=mock_config, logger=mock_logger)
-
-        # Assert
-        assert log_dir.exists()
         assert log_dir.is_dir()
-        assert writer.config == mock_config
-        assert writer.logger == mock_logger
         assert writer.log_dir == log_dir
+        assert writer.logger is mock_logger
 
-    def test_init_with_existing_log_directory(self, tmp_path: Path, mock_config: Mock, mock_logger: Mock) -> None:
-        """Test that __init__ works when log directory already exists."""
-        # Arrange
-        log_dir = tmp_path / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        assert log_dir.exists()
+        default_writer = StructuredLogWriter(config=mock_config)
+        assert default_writer.log_dir == log_dir
+        assert default_writer.logger is not None
 
-        # Act
-        writer = StructuredLogWriter(config=mock_config, logger=mock_logger)
+    def test_get_log_file_path_dates(self, log_writer: StructuredLogWriter, tmp_path: Path) -> None:
+        """_get_log_file_path formats default and explicit UTC dates into distinct filenames."""
+        expected_today = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
+        assert log_writer._get_log_file_path() == expected_today
 
-        # Assert
-        assert writer.log_dir == log_dir
-        assert log_dir.exists()
+        path1 = log_writer._get_log_file_path(date=datetime(2026, 1, 5, 12, 30, tzinfo=UTC))
+        path2 = log_writer._get_log_file_path(date=datetime(2026, 1, 6, 0, 0, tzinfo=UTC))
+        assert path1 == tmp_path / "logs" / "webhooks_2026-01-05.json"
+        assert path2 == tmp_path / "logs" / "webhooks_2026-01-06.json"
+        assert path1 != path2
 
-    def test_init_without_logger_creates_default(self, mock_config: Mock) -> None:
-        """Test that __init__ creates a default logger if not provided."""
-        # Act
-        writer = StructuredLogWriter(config=mock_config)
-
-        # Assert
-        assert writer.logger is not None
-
-    def test_get_log_file_path_default_date(self, log_writer: StructuredLogWriter, tmp_path: Path) -> None:
-        """Test _get_log_file_path returns correct path with default (current) date."""
-        # Arrange
-        expected_date_str = datetime.now(UTC).strftime("%Y-%m-%d")
-        expected_path = tmp_path / "logs" / f"webhooks_{expected_date_str}.json"
-
-        # Act
-        result = log_writer._get_log_file_path()
-
-        # Assert
-        assert result == expected_path
-
-    def test_get_log_file_path_with_specific_date(self, log_writer: StructuredLogWriter, tmp_path: Path) -> None:
-        """Test _get_log_file_path returns correct path with specific date."""
-        # Arrange
-        test_date = datetime(2026, 1, 5, 12, 30, 45, tzinfo=UTC)
-        expected_path = tmp_path / "logs" / "webhooks_2026-01-05.json"
-
-        # Act
-        result = log_writer._get_log_file_path(date=test_date)
-
-        # Assert
-        assert result == expected_path
-
-    def test_write_log_writes_valid_json(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
+    def test_write_log_full_context_timing_steps_and_immutability(
+        self,
+        log_writer: StructuredLogWriter,
+        sample_context: WebhookContext,
+        mock_logger: Mock,
+        tmp_path: Path,
     ) -> None:
-        """Test write_log writes valid JSON to correct file."""
-        # Act
-        log_writer.write_log(sample_context)
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        assert log_file.exists()
-
-        # Read and validate JSON (pretty-printed format with blank line separator)
-        with open(log_file) as f:
-            content = f.read().strip()
-            # Pretty-printed JSON is multi-line, parse the entire content as one JSON object
-            log_entry = json.loads(content)
-            assert log_entry["type"] == "webhook_summary"
-            assert log_entry["hook_id"] == "test-hook-123"
-            assert log_entry["event_type"] == "pull_request"
-            assert log_entry["repository"] == "org/repo"
-            assert log_entry["action"] == "opened"
-            assert log_entry["sender"] == "test-user"
-
-    def test_write_log_sets_completed_at(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
-    ) -> None:
-        """Test write_log sets completed_at timestamp in timing."""
-        # Arrange - context without completed_at
+        """write_log writes summary with timing, PR details, workflow steps, logs debug, and does not mutate context."""
+        sample_context.started_at = datetime.now(UTC) - timedelta(seconds=5)
+        sample_context.start_step("clone_repository", branch="main")
+        sample_context.complete_step("clone_repository", commit_sha="abc123")
         assert sample_context.completed_at is None
 
-        # Act
         log_writer.write_log(sample_context)
 
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
+        assert sample_context.completed_at is None
+        entry = _read_jsonl_entries(tmp_path)[0]
+        assert entry["type"] == "webhook_summary"
+        assert entry["hook_id"] == "test-hook-123"
+        assert entry["event_type"] == "pull_request"
+        assert entry["repository"] == "org/repo"
+        assert entry["action"] == "opened"
+        assert entry["sender"] == "test-user"
+        assert entry["pr"] == {"number": 42, "title": "Test PR", "author": "pr-author"}
+        assert entry["workflow_steps"]["clone_repository"]["status"] == "completed"
+        assert entry["workflow_steps"]["clone_repository"]["commit_sha"] == "abc123"
 
-        assert "timing" in log_entry
-        assert log_entry["timing"]["completed_at"] is not None
-        # Verify it's a valid ISO format timestamp
-        completed_at = datetime.fromisoformat(log_entry["timing"]["completed_at"])
+        completed_at = datetime.fromisoformat(entry["timing"]["completed_at"])
         assert completed_at.tzinfo is not None
+        assert 4900 <= entry["timing"]["duration_ms"] <= 6000
 
-    def test_write_log_calculates_duration(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
+        mock_logger.debug.assert_called_once()
+        assert "test-hook-123" in str(mock_logger.debug.call_args)
+
+    def test_write_log_append_unicode_and_minimal_contexts(
+        self, log_writer: StructuredLogWriter, tmp_path: Path
     ) -> None:
-        """Test write_log calculates duration_ms when started_at is available."""
-        # Arrange - set started_at to 5 seconds ago
-        sample_context.started_at = datetime.now(UTC) - timedelta(seconds=5)
-
-        # Act
-        log_writer.write_log(sample_context)
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert "timing" in log_entry
-        assert log_entry["timing"]["duration_ms"] is not None
-        # Duration should be approximately 5000ms (allowing some tolerance)
-        assert 4900 <= log_entry["timing"]["duration_ms"] <= 6000
-
-    def test_write_log_does_not_mutate_context(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext
-    ) -> None:
-        """Test write_log does not mutate the original context."""
-        # Arrange - capture original state
-        original_completed_at = sample_context.completed_at
-
-        # Act
-        log_writer.write_log(sample_context)
-
-        # Assert - context unchanged
-        assert sample_context.completed_at == original_completed_at
-
-    def test_write_log_multiple_entries_append(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
-    ) -> None:
-        """Test multiple writes append to same file (JSONL format)."""
-        # Arrange
-        context2 = WebhookContext(
-            hook_id="test-hook-456",
-            event_type="issue_comment",
+        """Multiple writes append JSONL lines, preserve Unicode, and handle contexts without PR or timing."""
+        unicode_ctx = WebhookContext(
+            hook_id="hook-unicode",
+            event_type="pull_request",
+            repository="org/repo",
+            repository_full_name="org/repo",
+            pr_number=1,
+            pr_title="测试 🚀 émojis",
+            sender="用户",
+        )
+        no_pr_ctx = WebhookContext(
+            hook_id="hook-push",
+            event_type="push",
             repository="org/repo2",
             repository_full_name="org/repo2",
         )
+        no_timing_ctx = Mock(spec=WebhookContext)
+        no_timing_ctx.hook_id = "hook-no-timing"
+        no_timing_ctx.event_type = "push"
+        no_timing_ctx.repository = "org/repo"
+        no_timing_ctx.started_at = None
+        no_timing_ctx.completed_at = None
+        no_timing_ctx.to_dict = Mock(return_value={"hook_id": "hook-no-timing", "event_type": "push"})
 
-        # Act
-        log_writer.write_log(sample_context)
-        log_writer.write_log(context2)
+        log_writer.write_log(unicode_ctx)
+        log_writer.write_log(no_pr_ctx)
+        log_writer.write_log(no_timing_ctx)
 
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            content = f.read().strip()
+        entries = _read_jsonl_entries(tmp_path)
+        assert len(entries) == 3
+        assert entries[0]["pr"]["title"] == "测试 🚀 émojis"
+        assert entries[0]["sender"] == "用户"
+        assert entries[1]["hook_id"] == "hook-push"
+        assert entries[1]["pr"] is None
+        assert entries[2]["hook_id"] == "hook-no-timing"
 
-        # Split by single newline to separate JSONL entries
-        json_lines = content.split("\n")
-        assert len(json_lines) == 2
-
-        entry1 = json.loads(json_lines[0])
-        entry2 = json.loads(json_lines[1])
-
-        assert entry1["hook_id"] == "test-hook-123"
-        assert entry2["hook_id"] == "test-hook-456"
-
-    def test_write_log_with_workflow_steps(
+    def test_write_log_with_error_details(
         self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
     ) -> None:
-        """Test write_log includes workflow steps from context."""
-        # Arrange
-        sample_context.start_step("clone_repository", branch="main")
-        sample_context.complete_step("clone_repository", commit_sha="abc123")
-
-        # Act
-        log_writer.write_log(sample_context)
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert "workflow_steps" in log_entry
-        assert "clone_repository" in log_entry["workflow_steps"]
-        assert log_entry["workflow_steps"]["clone_repository"]["status"] == "completed"
-        assert log_entry["workflow_steps"]["clone_repository"]["commit_sha"] == "abc123"
-
-    def test_write_log_with_error(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
-    ) -> None:
-        """Test write_log includes error details from context."""
-        # Arrange
+        """write_log records failed status and error details from context."""
         sample_context.success = False
-        sample_context.error = {
-            "type": "ValueError",
-            "message": "Something went wrong",
-            "traceback": "Traceback...",
-        }
+        sample_context.error = {"type": "ValueError", "message": "Something went wrong", "traceback": "Traceback..."}
 
-        # Act
         log_writer.write_log(sample_context)
 
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
+        entry = _read_jsonl_entries(tmp_path)[0]
+        assert entry["success"] is False
+        assert entry["error"]["type"] == "ValueError"
+        assert entry["error"]["message"] == "Something went wrong"
 
-        assert log_entry["success"] is False
-        assert log_entry["error"] is not None
-        assert log_entry["error"]["type"] == "ValueError"
-        assert log_entry["error"]["message"] == "Something went wrong"
-
-    def test_write_log_with_pr_details(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
+    @pytest.mark.parametrize("has_fcntl", [True, False])
+    def test_write_log_file_locking(
+        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path, has_fcntl: bool
     ) -> None:
-        """Test write_log includes PR details when available."""
-        # Act
-        log_writer.write_log(sample_context)
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert log_entry["pr"] is not None
-        assert log_entry["pr"]["number"] == 42
-        assert log_entry["pr"]["title"] == "Test PR"
-        assert log_entry["pr"]["author"] == "pr-author"
-
-    def test_write_log_without_pr_details(self, log_writer: StructuredLogWriter, tmp_path: Path) -> None:
-        """Test write_log handles context without PR details."""
-        # Arrange
-        context = WebhookContext(
-            hook_id="test-hook-789",
-            event_type="push",
-            repository="org/repo",
-            repository_full_name="org/repo",
-        )
-
-        # Act
-        log_writer.write_log(context)
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert log_entry["pr"] is None
-
-    @patch("webhook_server.utils.structured_logger.HAS_FCNTL", new=False)
-    def test_write_log_without_fcntl(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
-    ) -> None:
-        """Test write_log works on platforms without fcntl (Windows)."""
-        # Act
-        log_writer.write_log(sample_context)
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        assert log_file.exists()
-
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert log_entry["hook_id"] == "test-hook-123"
-
-    @patch("webhook_server.utils.structured_logger.HAS_FCNTL", new=True)
-    @patch("fcntl.flock")
-    def test_write_log_uses_file_locking(
-        self, mock_flock: Mock, log_writer: StructuredLogWriter, sample_context: WebhookContext
-    ) -> None:
-        """Test write_log uses file locking when fcntl is available."""
-        # Act
-        log_writer.write_log(sample_context)
-
-        # Assert - flock called for both temp file and log file
-        assert mock_flock.call_count >= 2  # At least lock and unlock
-
-    def test_write_log_handles_exception_gracefully(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, mock_logger: Mock
-    ) -> None:
-        """Test write_log handles exceptions and logs them."""
-        # Arrange - make tempfile.mkstemp fail
-        with patch("tempfile.mkstemp", side_effect=OSError("Disk full")):
-            # Act
+        """Uses fcntl.flock when available and writes cleanly when unavailable."""
+        with (
+            patch("webhook_server.utils.structured_logger.HAS_FCNTL", new=has_fcntl),
+            patch("fcntl.flock") as mock_flock,
+        ):
             log_writer.write_log(sample_context)
+            if has_fcntl:
+                assert mock_flock.call_count >= 2
+            else:
+                mock_flock.assert_not_called()
 
-            # Assert
-            mock_logger.exception.assert_called_once()
-            assert "Failed to write webhook log entry" in str(mock_logger.exception.call_args)
+        assert _read_jsonl_entries(tmp_path)[0]["hook_id"] == "test-hook-123"
 
-    def test_write_log_logs_success(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, mock_logger: Mock
+    def test_write_log_error_handling_and_temp_cleanup(
+        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, mock_logger: Mock, tmp_path: Path
     ) -> None:
-        """Test write_log logs debug message on success."""
-        # Act
-        log_writer.write_log(sample_context)
+        """Handles mkstemp failures, cleans up temp files on fsync failure, and ignores unlink errors."""
+        with patch("tempfile.mkstemp", side_effect=OSError("Disk full")):
+            log_writer.write_log(sample_context)
+        mock_logger.exception.assert_called_once()
+        assert "Failed to write webhook log entry" in str(mock_logger.exception.call_args)
 
-        # Assert
-        mock_logger.debug.assert_called_once()
-        debug_msg = str(mock_logger.debug.call_args)
-        assert "test-hook-123" in debug_msg
-        assert "pull_request" in debug_msg
+        with patch("os.fsync", side_effect=OSError("Sync failed")):
+            log_writer.write_log(sample_context)
+        assert list((tmp_path / "logs").glob(".webhooks_*.tmp")) == []
 
-    def test_write_error_log_with_partial_context(
+        with patch("os.unlink", side_effect=OSError("Permission denied")):
+            log_writer.write_log(sample_context)
+        assert _read_jsonl_entries(tmp_path)[0]["hook_id"] == "test-hook-123"
+
+    def test_write_error_log_with_and_without_context(
         self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
     ) -> None:
-        """Test write_error_log with partial context."""
-        # Arrange
-        sample_context.success = True  # Initially success
+        """Handles partial context, preserves existing error, and creates minimal entry without context."""
+        # 1. Partial context without prior error
+        sample_context.success = True
         sample_context.error = None
-
-        # Act
         log_writer.write_error_log(
             hook_id="test-hook-123",
             event_type="pull_request",
@@ -373,53 +223,8 @@ class TestStructuredLogWriter:
             context=sample_context,
         )
 
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert log_entry["type"] == "webhook_summary"
-        assert log_entry["success"] is False
-        assert log_entry["error"] is not None
-        assert log_entry["error"]["message"] == "Early failure"
-
-    def test_write_error_log_without_context(self, log_writer: StructuredLogWriter, tmp_path: Path) -> None:
-        """Test write_error_log creates minimal entry when no context available."""
-        # Act
-        log_writer.write_error_log(
-            hook_id="test-hook-error",
-            event_type="push",
-            repository="org/repo",
-            error_message="Critical error",
-            context=None,
-        )
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert log_entry["type"] == "webhook_summary"
-        assert log_entry["hook_id"] == "test-hook-error"
-        assert log_entry["event_type"] == "push"
-        assert log_entry["repository"] == "org/repo"
-        assert log_entry["success"] is False
-        assert log_entry["error"]["message"] == "Critical error"
-        assert log_entry["pr"] is None
-        assert log_entry["action"] is None
-
-    def test_write_error_log_preserves_existing_error(
-        self, log_writer: StructuredLogWriter, sample_context: WebhookContext, tmp_path: Path
-    ) -> None:
-        """Test write_error_log preserves existing error in context."""
-        # Arrange
-        sample_context.error = {
-            "type": "ExistingError",
-            "message": "Original error",
-            "traceback": "Original traceback",
-        }
-
-        # Act
+        # 2. Context with existing error (must be preserved)
+        sample_context.error = {"type": "ExistingError", "message": "Original error", "traceback": "Original tb"}
         log_writer.write_error_log(
             hook_id="test-hook-123",
             event_type="pull_request",
@@ -428,36 +233,35 @@ class TestStructuredLogWriter:
             context=sample_context,
         )
 
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        # Original error preserved
-        assert log_entry["error"]["type"] == "ExistingError"
-        assert log_entry["error"]["message"] == "Original error"
-
-    @patch("webhook_server.utils.structured_logger.HAS_FCNTL", new=True)
-    @patch("fcntl.flock")
-    def test_write_error_log_uses_file_locking(self, mock_flock: Mock, log_writer: StructuredLogWriter) -> None:
-        """Test write_error_log uses file locking when fcntl is available."""
-        # Act
+        # 3. No context
         log_writer.write_error_log(
-            hook_id="test-hook",
+            hook_id="test-hook-error",
             event_type="push",
             repository="org/repo",
-            error_message="Error message",
+            error_message="Critical error",
             context=None,
         )
 
-        # Assert
-        assert mock_flock.call_count >= 1
+        partial_entry, preserved_entry, minimal_entry = _read_jsonl_entries(tmp_path)
+        assert partial_entry["success"] is False
+        assert partial_entry["error"]["message"] == "Early failure"
 
-    def test_write_error_log_handles_exception(self, log_writer: StructuredLogWriter, mock_logger: Mock) -> None:
-        """Test write_error_log handles exceptions gracefully."""
-        # Arrange - make open fail
-        with patch("builtins.open", side_effect=OSError("Disk full")):
-            # Act
+        assert preserved_entry["error"]["type"] == "ExistingError"
+        assert preserved_entry["error"]["message"] == "Original error"
+
+        assert minimal_entry["type"] == "webhook_summary"
+        assert minimal_entry["hook_id"] == "test-hook-error"
+        assert minimal_entry["success"] is False
+        assert minimal_entry["error"]["message"] == "Critical error"
+        assert minimal_entry["pr"] is None
+        assert minimal_entry["action"] is None
+
+    def test_write_error_log_locking_and_io_error(self, log_writer: StructuredLogWriter, mock_logger: Mock) -> None:
+        """write_error_log locks when HAS_FCNTL is True and logs exception on write failure."""
+        with (
+            patch("webhook_server.utils.structured_logger.HAS_FCNTL", new=True),
+            patch("fcntl.flock") as mock_flock,
+        ):
             log_writer.write_error_log(
                 hook_id="test-hook",
                 event_type="push",
@@ -465,213 +269,54 @@ class TestStructuredLogWriter:
                 error_message="Error message",
                 context=None,
             )
+            assert mock_flock.call_count >= 1
 
-            # Assert
-            mock_logger.exception.assert_called_once()
+        with patch("builtins.open", side_effect=OSError("Disk full")):
+            log_writer.write_error_log(
+                hook_id="test-hook",
+                event_type="push",
+                repository="org/repo",
+                error_message="Error message",
+                context=None,
+            )
+        mock_logger.exception.assert_called_once()
 
 
 class TestWriteWebhookLogFunction:
     """Test suite for write_webhook_log module-level function."""
 
-    @pytest.fixture
-    def sample_context(self) -> WebhookContext:
-        """Create a sample WebhookContext for testing."""
-        return WebhookContext(
-            hook_id="test-hook-func",
-            event_type="pull_request",
-            repository="org/repo",
-            repository_full_name="org/repo",
-        )
-
-    def test_write_webhook_log_with_provided_context(self, sample_context: WebhookContext, tmp_path: Path) -> None:
-        """Test write_webhook_log uses provided context."""
-        # Arrange
-        with patch("webhook_server.utils.structured_logger.Config") as mock_config_class:
-            mock_config = Mock()
-            mock_config.data_dir = str(tmp_path)
-            mock_config_class.return_value = mock_config
-
-            # Act
+    def test_write_webhook_log_context_sources(self, sample_context: WebhookContext, tmp_path: Path) -> None:
+        """Uses explicit context or ContextVar, and raises ValueError when neither is available."""
+        with patch("webhook_server.utils.structured_logger.Config") as mock_config_cls:
+            mock_config_cls.return_value = Mock(data_dir=str(tmp_path))
             write_webhook_log(context=sample_context)
-
-            # Assert
-            log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-            assert log_file.exists()
-
-            with open(log_file) as f:
-                log_entry = json.loads(f.read().strip())
-
-            assert log_entry["hook_id"] == "test-hook-func"
-
-    def test_write_webhook_log_uses_context_var(self, sample_context: WebhookContext, tmp_path: Path) -> None:
-        """Test write_webhook_log gets context from ContextVar when not provided."""
-        # Arrange
-        with patch("webhook_server.utils.structured_logger.Config") as mock_config_class:
-            mock_config = Mock()
-            mock_config.data_dir = str(tmp_path)
-            mock_config_class.return_value = mock_config
 
             with patch("webhook_server.utils.structured_logger.get_context", return_value=sample_context):
-                # Act
                 write_webhook_log()
 
-                # Assert
-                log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-                assert log_file.exists()
+        entries = _read_jsonl_entries(tmp_path)
+        assert len(entries) == 2
+        assert all(entry["hook_id"] == "test-hook-123" for entry in entries)
 
-                with open(log_file) as f:
-                    log_entry = json.loads(f.read().strip())
-
-                assert log_entry["hook_id"] == "test-hook-func"
-
-    def test_write_webhook_log_raises_when_no_context(self) -> None:
-        """Test write_webhook_log raises ValueError when no context available."""
-        # Arrange
-        with patch("webhook_server.utils.structured_logger.get_context", return_value=None):
-            # Act & Assert
-            with pytest.raises(ValueError, match="No webhook context available"):
-                write_webhook_log()
-
-    def test_write_webhook_log_creates_config_and_logger(self, sample_context: WebhookContext) -> None:
-        """Test write_webhook_log creates Config and logger instances."""
-        # Arrange
         with (
-            patch("webhook_server.utils.structured_logger.Config") as mock_config_class,
-            patch("webhook_server.utils.structured_logger.get_logger") as mock_get_logger,
-            patch("webhook_server.utils.structured_logger.StructuredLogWriter") as mock_writer_class,
+            patch("webhook_server.utils.structured_logger.get_context", return_value=None),
+            pytest.raises(ValueError, match="No webhook context available"),
         ):
-            mock_config = Mock()
-            mock_logger = Mock()
-            mock_writer = Mock()
+            write_webhook_log()
 
-            mock_config_class.return_value = mock_config
-            mock_get_logger.return_value = mock_logger
-            mock_writer_class.return_value = mock_writer
-
-            # Act
+    def test_write_webhook_log_wires_config_and_logger(self, sample_context: WebhookContext) -> None:
+        """write_webhook_log instantiates Config, logger, and StructuredLogWriter."""
+        with (
+            patch("webhook_server.utils.structured_logger.Config") as mock_config_cls,
+            patch("webhook_server.utils.structured_logger.get_logger") as mock_get_logger,
+            patch("webhook_server.utils.structured_logger.StructuredLogWriter") as mock_writer_cls,
+        ):
             write_webhook_log(context=sample_context)
 
-            # Assert
-            mock_config_class.assert_called_once_with()
+            mock_config_cls.assert_called_once_with()
             mock_get_logger.assert_called_once_with(name="structured_logger")
-            mock_writer_class.assert_called_once_with(config=mock_config, logger=mock_logger)
-            mock_writer.write_log.assert_called_once_with(sample_context)
-
-
-class TestEdgeCases:
-    """Test edge cases and error conditions."""
-
-    @pytest.fixture
-    def mock_config(self, tmp_path: Path) -> Mock:
-        """Create a mock Config with temporary data directory."""
-        config = Mock(spec=Config)
-        config.data_dir = str(tmp_path)
-        return config
-
-    def test_write_log_with_unicode_content(self, mock_config: Mock, tmp_path: Path) -> None:
-        """Test write_log handles Unicode content correctly."""
-        # Arrange
-        writer = StructuredLogWriter(config=mock_config)
-        context = WebhookContext(
-            hook_id="test-unicode",
-            event_type="pull_request",
-            repository="org/repo",
-            repository_full_name="org/repo",
-            pr_number=1,
-            pr_title="测试 🚀 émojis",
-            sender="用户",
-        )
-
-        # Act
-        writer.write_log(context)
-
-        # Assert
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        with open(log_file, encoding="utf-8") as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert log_entry["pr"]["title"] == "测试 🚀 émojis"
-        assert log_entry["sender"] == "用户"
-
-    def test_write_log_temp_file_cleanup_on_error(self, mock_config: Mock, tmp_path: Path) -> None:
-        """Test temporary file is cleaned up even when an error occurs."""
-        # Arrange
-        writer = StructuredLogWriter(config=mock_config)
-        context = WebhookContext(
-            hook_id="test-cleanup",
-            event_type="pull_request",
-            repository="org/repo",
-            repository_full_name="org/repo",
-        )
-
-        # Count temp files before
-        temp_files_before = list((tmp_path / "logs").glob(".webhooks_*.tmp"))
-
-        # Act - cause an error during write
-        with patch("os.fsync", side_effect=OSError("Sync failed")):
-            writer.write_log(context)
-
-        # Assert - no temp files left behind
-        temp_files_after = list((tmp_path / "logs").glob(".webhooks_*.tmp"))
-        assert len(temp_files_after) == len(temp_files_before)
-
-    def test_write_log_handles_missing_timing_in_context_dict(self, mock_config: Mock, tmp_path: Path) -> None:
-        """Test write_log handles context without timing key."""
-        # Arrange
-        writer = StructuredLogWriter(config=mock_config)
-        context = Mock(spec=WebhookContext)
-        context.hook_id = "test"
-        context.event_type = "push"
-        context.repository = "org/repo"
-        context.started_at = None
-        context.completed_at = None
-        context.to_dict = Mock(return_value={"hook_id": "test", "event_type": "push"})
-
-        # Act
-        writer.write_log(context)
-
-        # Assert - should not raise exception
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        assert log_file.exists()
-
-    def test_different_dates_create_different_files(self, mock_config: Mock, tmp_path: Path) -> None:
-        """Test that logs for different dates go to different files."""
-        # Arrange
-        _ = tmp_path  # Intentionally unused, provided by pytest fixture
-        writer = StructuredLogWriter(config=mock_config)
-        date1 = datetime(2026, 1, 5, tzinfo=UTC)
-        date2 = datetime(2026, 1, 6, tzinfo=UTC)
-
-        # Act
-        path1 = writer._get_log_file_path(date=date1)
-        path2 = writer._get_log_file_path(date=date2)
-
-        # Assert
-        assert path1 != path2
-        assert path1.name == "webhooks_2026-01-05.json"
-        assert path2.name == "webhooks_2026-01-06.json"
-
-    def test_write_log_handles_temp_file_deletion_error(self, mock_config: Mock, tmp_path: Path) -> None:
-        """Test that write_log handles temp file deletion errors gracefully."""
-        # Arrange
-        writer = StructuredLogWriter(config=mock_config)
-        context = WebhookContext(
-            hook_id="test-cleanup-error",
-            event_type="pull_request",
-            repository="org/repo",
-            repository_full_name="org/repo",
-        )
-
-        # Mock os.unlink to raise OSError
-        with patch("os.unlink", side_effect=OSError("Permission denied")):
-            # Act - should not raise exception
-            writer.write_log(context)
-
-        # Assert - log file still created successfully
-        log_file = tmp_path / "logs" / f"webhooks_{datetime.now(UTC).strftime('%Y-%m-%d')}.json"
-        assert log_file.exists()
-
-        with open(log_file) as f:
-            log_entry = json.loads(f.read().strip())
-
-        assert log_entry["hook_id"] == "test-cleanup-error"
+            mock_writer_cls.assert_called_once_with(
+                config=mock_config_cls.return_value,
+                logger=mock_get_logger.return_value,
+            )
+            mock_writer_cls.return_value.write_log.assert_called_once_with(sample_context)

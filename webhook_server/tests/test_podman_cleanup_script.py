@@ -62,21 +62,17 @@ def assert_untouched(runtime_dir: Path, tmp_path: Path) -> None:
     assert (tmp_path / "podman.log").read_text().split()  # every podman call went to the stub
 
 
-def test_removes_dead_pid_file(runtime_dir: Path, pid_path: Path, stub_bin: Path, tmp_path: Path, clean_storage: None):
-    pid_path.write_text("0")
-
-    result = run_script(runtime_dir, stub_bin, tmp_path)
-
-    assert result.returncode == 0, result.stderr
-    assert "Removing stale pause pid" in result.stdout
-    assert not pid_path.exists()
-    assert_untouched(runtime_dir, tmp_path)
+def _spawn(argv: list[str]) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-@pytest.mark.parametrize("content", ["", "\n"])
-def test_removes_empty_pid_file(
+@pytest.mark.parametrize(
+    "content",
+    [pytest.param("0", id="dead-pid"), pytest.param("", id="empty"), pytest.param("\n", id="newline")],
+)
+def test_removes_stale_pid_file(
     runtime_dir: Path, pid_path: Path, stub_bin: Path, tmp_path: Path, clean_storage: None, content: str
-):
+) -> None:
     pid_path.write_text(content)
 
     result = run_script(runtime_dir, stub_bin, tmp_path)
@@ -87,13 +83,9 @@ def test_removes_empty_pid_file(
     assert_untouched(runtime_dir, tmp_path)
 
 
-def _spawn(argv: list[str]) -> subprocess.Popen[bytes]:
-    return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
 def test_removes_pid_file_of_live_non_pause_process(
     runtime_dir: Path, pid_path: Path, stub_bin: Path, tmp_path: Path, clean_storage: None
-):
+) -> None:
     proc = _spawn(["sleep", "60"])
     try:
         pid_path.write_text(str(proc.pid))
@@ -111,7 +103,7 @@ def test_removes_pid_file_of_live_non_pause_process(
 
 def test_keeps_pid_file_of_live_pause_process(
     runtime_dir: Path, pid_path: Path, stub_bin: Path, tmp_path: Path, clean_storage: None
-):
+) -> None:
     # "pause" in argv makes /proc/<pid>/cmdline match the script's pause check.
     proc = _spawn([sys.executable, "-c", "import time; time.sleep(60)", "pause"])
     try:
@@ -128,7 +120,7 @@ def test_keeps_pid_file_of_live_pause_process(
     assert_untouched(runtime_dir, tmp_path)
 
 
-def test_no_pid_file_exits_zero(runtime_dir: Path, stub_bin: Path, tmp_path: Path, clean_storage: None):
+def test_no_pid_file_exits_zero(runtime_dir: Path, stub_bin: Path, tmp_path: Path, clean_storage: None) -> None:
     result = run_script(runtime_dir, stub_bin, tmp_path)
 
     assert result.returncode == 0, result.stderr

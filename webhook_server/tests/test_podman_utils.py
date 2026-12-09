@@ -59,69 +59,80 @@ def _fake_proc(monkeypatch: pytest.MonkeyPatch, pid: str, *, cmdline: str, comm:
     monkeypatch.setattr(Path, "read_text", fake_read_text)
 
 
-class TestIsPodmanBug:
-    """Test is_podman_bug()."""
-
-    @pytest.mark.parametrize("bug", PODMAN_BUGS)
-    def test_true_for_known_bugs(self, bug: str) -> None:
-        assert is_podman_bug(err=f"some output\n{bug}\n") is True
-
-    @pytest.mark.parametrize(
-        "err",
-        ["", "Some other error message", "Error: current boot ID", "cannot re-exec process"],
-    )
-    def test_false_otherwise(self, err: str) -> None:
-        assert is_podman_bug(err=err) is False
-
-
-class TestPausePidPath:
-    """Test pause_pid_path() runtime dir resolution."""
-
-    @pytest.mark.parametrize(
-        "xdg_runtime_dir",
-        [
-            pytest.param("/tmp/fake-xdg-runtime", id="xdg-runtime-dir-set"),
-            pytest.param(None, id="fallback-to-run-user-uid"),
-        ],
-    )
-    def test_path(self, monkeypatch: pytest.MonkeyPatch, xdg_runtime_dir: str | None) -> None:
-        if xdg_runtime_dir is None:
-            monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-            expected = f"/run/user/{os.getuid()}"
-        else:
-            monkeypatch.setenv("XDG_RUNTIME_DIR", xdg_runtime_dir)
-            expected = xdg_runtime_dir
-        assert pause_pid_path() == Path(expected, "libpod/tmp/pause.pid")
+@pytest.mark.parametrize(
+    ("err", "expected"),
+    [
+        *[pytest.param(f"some output\n{bug}\n", True, id=f"bug-{idx}") for idx, bug in enumerate(PODMAN_BUGS)],
+        pytest.param("", False, id="empty"),
+        pytest.param("Some other error message", False, id="other-error"),
+        pytest.param("Error: current boot ID", False, id="partial-boot-id"),
+        pytest.param("cannot re-exec process", False, id="partial-reexec"),
+    ],
+)
+def test_is_podman_bug(err: str, expected: bool) -> None:
+    assert is_podman_bug(err=err) is expected
 
 
-class TestIsLivePauseProcess:
-    """Test is_live_pause_process() against fake /proc entries."""
+@pytest.mark.parametrize(
+    "xdg_runtime_dir",
+    [
+        pytest.param("/tmp/fake-xdg-runtime", id="xdg-runtime-dir-set"),
+        pytest.param(None, id="fallback-to-run-user-uid"),
+    ],
+)
+def test_pause_pid_path(monkeypatch: pytest.MonkeyPatch, xdg_runtime_dir: str | None) -> None:
+    if xdg_runtime_dir is None:
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+        expected = f"/run/user/{os.getuid()}"
+    else:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", xdg_runtime_dir)
+        expected = xdg_runtime_dir
+    assert pause_pid_path() == Path(expected, "libpod/tmp/pause.pid")
 
-    def test_live_catatonit(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _fake_proc(monkeypatch, "4242", cmdline="catatonit\x00-P\x00", comm="catatonit\n")
-        assert is_live_pause_process(pid="4242") is True
 
-    def test_live_process_with_pause_in_cmdline(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _fake_proc(monkeypatch, "4242", cmdline="podman\x00pause\x00", comm="podman\n")
-        assert is_live_pause_process(pid="4242") is True
-
-    def test_live_non_pause_process(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _fake_proc(monkeypatch, "4242", cmdline="sleep\x00100\x00", comm="sleep\n")
-        assert is_live_pause_process(pid="4242") is False
-
-    def test_dead_process(self) -> None:
-        assert is_live_pause_process(pid="0") is False
+@pytest.mark.parametrize(
+    ("pid", "proc_info", "expected"),
+    [
+        pytest.param("4242", ("catatonit\x00-P\x00", "catatonit\n"), True, id="live-catatonit"),
+        pytest.param("4242", ("podman\x00pause\x00", "podman\n"), True, id="live-pause-cmdline"),
+        pytest.param("4242", ("sleep\x00100\x00", "sleep\n"), False, id="live-non-pause"),
+        pytest.param("0", None, False, id="dead-process"),
+    ],
+)
+def test_is_live_pause_process(
+    monkeypatch: pytest.MonkeyPatch, pid: str, proc_info: tuple[str, str] | None, expected: bool
+) -> None:
+    if proc_info is not None:
+        _fake_proc(monkeypatch, pid, cmdline=proc_info[0], comm=proc_info[1])
+    assert is_live_pause_process(pid=pid) is expected
 
 
 class TestRepairPodmanState:
     """Test repair_podman_state() removals."""
 
-    def test_namespace_error_removes_only_pid_file(self, mock_rmtree: Mock, pid_path: Path) -> None:
-        pid_path.write_text("0")
+    @pytest.mark.parametrize(
+        ("content", "proc_info"),
+        [
+            pytest.param("0", None, id="dead-pid"),
+            pytest.param("", None, id="empty"),
+            pytest.param("  \n", None, id="whitespace"),
+            pytest.param("\n", None, id="newline"),
+            pytest.param("4242", ("sleep\x00100\x00", "sleep\n"), id="live-non-pause"),
+        ],
+    )
+    def test_namespace_error_removes_stale_pid_file(
+        self,
+        mock_rmtree: Mock,
+        pid_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        content: str,
+        proc_info: tuple[str, str] | None,
+    ) -> None:
+        pid_path.write_text(content)
+        if proc_info is not None:
+            _fake_proc(monkeypatch, content, cmdline=proc_info[0], comm=proc_info[1])
 
-        removed = repair_podman_state(err=NAMESPACE_REEXEC_ERROR)
-
-        assert removed == [str(pid_path)]
+        assert repair_podman_state(err=NAMESPACE_REEXEC_ERROR) == [str(pid_path)]
         assert not pid_path.exists()
         mock_rmtree.assert_not_called()
 
@@ -136,7 +147,7 @@ class TestRepairPodmanState:
         assert not pid_path.exists()
 
     @pytest.mark.parametrize(
-        "cmdline, comm",
+        ("cmdline", "comm"),
         [
             pytest.param("catatonit\x00-P\x00", "catatonit\n", id="catatonit-comm"),
             pytest.param("podman\x00pause\x00", "podman\n", id="pause-cmdline"),
@@ -148,33 +159,8 @@ class TestRepairPodmanState:
         pid_path.write_text("4242")
         _fake_proc(monkeypatch, "4242", cmdline=cmdline, comm=comm)
 
-        removed = repair_podman_state(err=NAMESPACE_REEXEC_ERROR)
-
-        assert removed == []
+        assert repair_podman_state(err=NAMESPACE_REEXEC_ERROR) == []
         assert pid_path.read_text() == "4242"
-
-    def test_removes_pid_file_for_dead_process(self, mock_rmtree: Mock, pid_path: Path) -> None:
-        pid_path.write_text("0")
-
-        assert repair_podman_state(err=NAMESPACE_REEXEC_ERROR) == [str(pid_path)]
-        assert not pid_path.exists()
-
-    def test_removes_pid_file_for_live_non_pause_process(
-        self, mock_rmtree: Mock, pid_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        pid_path.write_text("4242")
-        _fake_proc(monkeypatch, "4242", cmdline="sleep\x00100\x00", comm="sleep\n")
-
-        assert repair_podman_state(err=NAMESPACE_REEXEC_ERROR) == [str(pid_path)]
-        assert not pid_path.exists()
-
-    @pytest.mark.parametrize("content", ["", "  \n", "\n"])
-    def test_removes_empty_pid_file(self, mock_rmtree: Mock, pid_path: Path, content: str) -> None:
-        """An empty pid file is stale by definition, matching scripts/podman-cleanup.sh."""
-        pid_path.write_text(content)
-
-        assert repair_podman_state(err=NAMESPACE_REEXEC_ERROR) == [str(pid_path)]
-        assert not pid_path.exists()
         mock_rmtree.assert_not_called()
 
     def test_missing_pid_file_is_a_noop(self, mock_rmtree: Mock, pid_path: Path) -> None:
@@ -195,7 +181,5 @@ class TestRepairPodmanState:
         monkeypatch.setattr(shutil, "rmtree", failing_rmtree)
         monkeypatch.setattr(Path, "unlink", failing_unlink)
 
-        removed = repair_podman_state(err=BOOT_ID_MISMATCH_ERROR)
-
-        assert removed == list(_STORAGE_DIRS)
+        assert repair_podman_state(err=BOOT_ID_MISMATCH_ERROR) == list(_STORAGE_DIRS)
         assert pid_path.read_text() == "0"
