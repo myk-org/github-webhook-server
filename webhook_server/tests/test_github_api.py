@@ -6,7 +6,7 @@ import threading
 from collections.abc import Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import pytest
 from github import GithubException
@@ -1174,7 +1174,11 @@ class TestGithubWebhook:
             ):
                 await gh.cleanup()
 
-        mock_rmtree.assert_called_once_with("/tmp/fake-clone-dir", ignore_errors=True)
+        # Other tests' GithubWebhook objects can be GC'd inside this patch window; their
+        # __del__ rmtree of the mkdtemp dir the constructor now makes lands on the same
+        # patched mock. Only this instance's controlled dir is under test.
+        expected_call = call("/tmp/fake-clone-dir", ignore_errors=True)
+        assert mock_rmtree.call_args_list.count(expected_call) == 1
         if rmtree_fails:
             mock_logger.warning.assert_called()
         else:

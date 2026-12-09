@@ -431,10 +431,12 @@ class TestCheckRunHandler:
         output: dict[str, str] | None,
         expect_info: bool,
     ) -> None:
+        wh = check_run_handler.github_webhook
+        wh.active_check_runs = {}
         with (
             patch("asyncio.to_thread", new=_inline_to_thread),
             patch.object(
-                check_run_handler.github_webhook.repository_by_github_app, "create_check_run", return_value=None
+                check_run_handler.github_webhook.repository_by_github_app, "create_check_run", return_value=Mock()
             ),
             patch.object(check_run_handler.github_webhook.logger, "info") as mock_info,
         ):
@@ -442,6 +444,147 @@ class TestCheckRunHandler:
                 check_run="test-check", status=status, conclusion=conclusion, output=output
             )
             assert mock_info.called is expect_info
+        # Only a non-concluded created check run is tracked for later in-place edits
+        assert (("test-sha", "test-check") in wh.active_check_runs) is (conclusion == "")
+
+    @pytest.mark.asyncio
+    async def test_set_check_run_status_inplace_lifecycle(self, check_run_handler: CheckRunHandler) -> None:
+        """First non-concluded status creates and stores; later transitions edit in place and pop on conclusion."""
+        wh = check_run_handler.github_webhook
+        wh.active_check_runs = {}
+        created = Mock()
+        wh.repository_by_github_app.create_check_run = Mock(return_value=created)
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            assert await check_run_handler.set_check_run_status(check_run="tox", status=QUEUED_STR) is True
+        wh.repository_by_github_app.create_check_run.assert_called_once_with(
+            name="tox", head_sha="test-sha", status=QUEUED_STR
+        )
+        assert wh.active_check_runs[("test-sha", "tox")] is created
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            assert await check_run_handler.set_check_run_status(check_run="tox", status=IN_PROGRESS_STR) is True
+            assert await check_run_handler.set_check_run_status(check_run="tox", conclusion=SUCCESS_STR) is True
+        created.edit.assert_any_call(status=IN_PROGRESS_STR)
+        assert created.edit.call_args.kwargs == {"conclusion": SUCCESS_STR, "status": "completed"}
+        assert wh.repository_by_github_app.create_check_run.call_count == 1
+        assert ("test-sha", "tox") not in wh.active_check_runs
+
+        # After conclusion popped the run, a later fresh status creates a new check run
+        fresh = Mock()
+        wh.repository_by_github_app.create_check_run = Mock(return_value=fresh)
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            assert await check_run_handler.set_check_run_status(check_run="tox", status=QUEUED_STR) is True
+        assert wh.active_check_runs[("test-sha", "tox")] is fresh
+        fresh.edit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_overlapping_status_calls_serialize_via_check_run_lock(
+        self, check_run_handler: CheckRunHandler
+    ) -> None:
+        """Two overlapping calls for the same (head_sha, check run) serialize via _check_run_locks:
+        only one create_check_run is issued; the second caller edits that run in place."""
+        wh = check_run_handler.github_webhook
+        wh.active_check_runs = {}
+        wh._check_run_locks = {}
+        created = Mock()
+        create_entered = asyncio.Event()
+        create_gate = asyncio.Event()
+        wh.repository_by_github_app.create_check_run = Mock(return_value=created)
+
+        async def _gated_to_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            # Hold the first caller inside the lock while the second one arrives
+            if fn is wh.repository_by_github_app.create_check_run:
+                create_entered.set()
+                await create_gate.wait()
+            return fn(*args, **kwargs)
+
+        with patch("asyncio.to_thread", new=_gated_to_thread):
+            first = asyncio.create_task(check_run_handler.set_check_run_status(check_run="tox", status=QUEUED_STR))
+            await create_entered.wait()
+            # Without the lock, the second caller would also miss active_check_runs and create a duplicate
+            second = asyncio.create_task(
+                check_run_handler.set_check_run_status(check_run="tox", status=IN_PROGRESS_STR)
+            )
+            await asyncio.sleep(0)  # let the second call park on the per-run lock
+
+            create_gate.set()
+            assert await asyncio.gather(first, second) == [True, True]
+
+        wh.repository_by_github_app.create_check_run.assert_called_once()
+        assert created.edit.call_count == 1
+        assert created.edit.call_args.kwargs["status"] == IN_PROGRESS_STR
+        assert wh.active_check_runs == {("test-sha", "tox"): created}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("external_id", [MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID, None], ids=["override", "none"])
+    async def test_set_check_run_status_edit_external_id(
+        self, check_run_handler: CheckRunHandler, external_id: str | None
+    ) -> None:
+        """In-place edit forwards an explicit external_id and never overwrites one with None."""
+        wh = check_run_handler.github_webhook
+        existing = Mock()
+        wh.active_check_runs = {("test-sha", CAN_BE_MERGED_STR): existing}
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            assert await check_run_handler.set_check_success(name=CAN_BE_MERGED_STR, external_id=external_id) is True
+
+        kwargs = existing.edit.call_args.kwargs
+        assert kwargs["conclusion"] == SUCCESS_STR
+        assert kwargs["status"] == "completed"
+        assert "name" not in kwargs
+        assert "head_sha" not in kwargs
+        if external_id is None:
+            assert "external_id" not in kwargs
+        else:
+            assert kwargs["external_id"] == external_id
+        wh.repository_by_github_app.create_check_run.assert_not_called()
+        assert ("test-sha", CAN_BE_MERGED_STR) not in wh.active_check_runs
+
+    @pytest.mark.asyncio
+    async def test_set_check_run_status_inplace_failure_fallback(self, check_run_handler: CheckRunHandler) -> None:
+        """A rejected in-place edit retries with capped output and failure conclusion, then pops the run."""
+        wh = check_run_handler.github_webhook
+        existing = Mock(edit=Mock(side_effect=[RuntimeError("summary exceeds a maximum bytesize of 65535"), None]))
+        wh.active_check_runs = {("test-sha", "tox"): existing}
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            result = await check_run_handler.set_check_run_status(
+                check_run="tox",
+                conclusion=FAILURE_STR,
+                output={"title": "Tox", "summary": "reason", "text": "x" * 70000},
+            )
+
+        assert result is False
+        assert existing.edit.call_count == 2
+        retry_kwargs = existing.edit.call_args.kwargs
+        assert retry_kwargs["conclusion"] == FAILURE_STR
+        assert retry_kwargs["status"] == "completed"
+        assert retry_kwargs["output"] == {"title": "Tox", "summary": "reason"}
+        assert ("test-sha", "tox") not in wh.active_check_runs
+        wh.repository_by_github_app.create_check_run.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel_stage", ["first-call", "retry"], ids=["cancel-on-edit", "cancel-on-retry"])
+    async def test_set_check_run_status_reraises_cancelled_error(
+        self, check_run_handler: CheckRunHandler, cancel_stage: str
+    ) -> None:
+        """CancelledError from the edit or its failure fallback always propagates."""
+        wh = check_run_handler.github_webhook
+        existing = Mock()
+        wh.active_check_runs = {("test-sha", "tox"): existing}
+        if cancel_stage == "first-call":
+            existing.edit = Mock(side_effect=asyncio.CancelledError)
+        else:
+            existing.edit = Mock(side_effect=[RuntimeError("rejected"), asyncio.CancelledError])
+
+        with (
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await check_run_handler.set_check_run_status(
+                check_run="tox", conclusion=FAILURE_STR, output={"title": "Tox"}
+            )
 
     @pytest.mark.asyncio
     async def test_set_check_run_status_fallback_and_errors(self, check_run_handler: CheckRunHandler) -> None:
