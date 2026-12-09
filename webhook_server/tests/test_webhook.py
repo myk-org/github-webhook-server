@@ -20,8 +20,7 @@ class TestProcessGithubWebhook:
     @pytest.fixture
     def apis_dict(self) -> dict[str, dict[str, Any]]:
         """Sample APIs dictionary for testing."""
-        mock_api = Mock()
-        return {"test-repo": {"api": mock_api, "user": "test-user"}}
+        return {"test-repo": {"api": Mock(), "user": "test-user"}}
 
     @pytest.fixture
     def mock_repo(self) -> Mock:
@@ -31,267 +30,78 @@ class TestProcessGithubWebhook:
         repo.create_hook = Mock()
         return repo
 
+    @pytest.mark.parametrize(
+        ("data", "secret", "expected_config", "expected_events"),
+        [
+            pytest.param(
+                {"name": "owner/test-repo", "events": ["push", "pull_request"]},
+                None,
+                {"url": "http://example.com", "content_type": "json"},
+                ["push", "pull_request"],
+                id="explicit-events-no-secret",
+            ),
+            pytest.param(
+                {"name": "owner/test-repo", "events": ["push", "pull_request"]},
+                "test-secret",  # pragma: allowlist secret
+                {
+                    "url": "http://example.com",
+                    "content_type": "json",
+                    "secret": "test-secret",  # pragma: allowlist secret
+                },
+                ["push", "pull_request"],
+                id="with-secret",
+            ),
+            pytest.param(
+                {"name": "owner/test-repo"},
+                None,
+                {"url": "http://example.com", "content_type": "json"},
+                ["*"],
+                id="default-events",
+            ),
+        ],
+    )
     @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_success_no_existing_hooks(
+    def test_create_new_hook(
         self,
         mock_get_repo_api: Mock,
-        sample_data: dict[str, Any],
         apis_dict: dict[str, dict[str, Any]],
         mock_repo: Mock,
+        data: dict[str, Any],
+        secret: str | None,
+        expected_config: dict[str, str],
+        expected_events: list[str],
     ) -> None:
-        """Test successful webhook creation when no existing hooks exist."""
+        """Test creating a new webhook when none exists (with/without secret and default events)."""
         mock_get_repo_api.return_value = mock_repo
 
         success, message, _ = process_github_webhook(
-            repository_name="test-repo", data=sample_data, webhook_ip="http://example.com", apis_dict=apis_dict
+            repository_name="test-repo",
+            data=data,
+            webhook_ip="http://example.com",
+            apis_dict=apis_dict,
+            secret=secret,
         )
 
         assert success is True
         assert "Create webhook is done" in message
         assert "test-user" in message
         assert "owner/test-repo" in message
-
-        # Verify webhook creation was called
         mock_repo.create_hook.assert_called_once_with(
             name="web",
-            config={"url": "http://example.com", "content_type": "json"},
-            events=["push", "pull_request"],
+            config=expected_config,
+            events=expected_events,
             active=True,
         )
 
     @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_success_with_secret(
+    def test_existing_hook_same_config_leaves_other_hooks_untouched(
         self,
         mock_get_repo_api: Mock,
         sample_data: dict[str, Any],
         apis_dict: dict[str, dict[str, Any]],
         mock_repo: Mock,
     ) -> None:
-        """Test successful webhook creation with secret."""
-        mock_get_repo_api.return_value = mock_repo
-
-        success, _, _ = process_github_webhook(
-            repository_name="test-repo",
-            data=sample_data,
-            webhook_ip="http://example.com",
-            apis_dict=apis_dict,
-            secret="test-secret",  # pragma: allowlist secret
-        )
-
-        assert success is True
-
-        # Verify webhook creation was called with secret
-        mock_repo.create_hook.assert_called_once_with(
-            name="web",
-            config={
-                "url": "http://example.com",
-                "content_type": "json",
-                "secret": "test-secret",  # pragma: allowlist secret
-            },
-            events=["push", "pull_request"],
-            active=True,
-        )
-
-    @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_default_events(
-        self, mock_get_repo_api: Mock, apis_dict: dict[str, dict[str, Any]], mock_repo: Mock
-    ) -> None:
-        """Test webhook creation with default events when none specified."""
-        mock_get_repo_api.return_value = mock_repo
-        data_without_events = {"name": "owner/test-repo"}
-
-        success, _, _ = process_github_webhook(
-            repository_name="test-repo", data=data_without_events, webhook_ip="http://example.com", apis_dict=apis_dict
-        )
-
-        assert success is True
-
-        # Verify default events are used
-        mock_repo.create_hook.assert_called_once_with(
-            name="web",
-            config={"url": "http://example.com", "content_type": "json"},
-            events=["*"],  # Default events
-            active=True,
-        )
-
-    @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_existing_hook_same_config(
-        self,
-        mock_get_repo_api: Mock,
-        sample_data: dict[str, Any],
-        apis_dict: dict[str, dict[str, Any]],
-        mock_repo: Mock,
-    ) -> None:
-        """Test when webhook already exists with same configuration and events."""
-        # Mock existing hook with matching URL and same events
-        existing_hook = Mock()
-        existing_hook.config = {"url": "http://example.com", "content_type": "json"}
-        existing_hook.events = ["push", "pull_request"]
-        mock_repo.get_hooks.return_value = [existing_hook]
-        mock_get_repo_api.return_value = mock_repo
-
-        success, message, _ = process_github_webhook(
-            repository_name="test-repo", data=sample_data, webhook_ip="http://example.com", apis_dict=apis_dict
-        )
-
-        assert success is True
-        assert "Hook already exists" in message
-        assert "test-user" in message
-
-        # Verify no new hook was created and no edit was called
-        mock_repo.create_hook.assert_not_called()
-        existing_hook.delete.assert_not_called()
-        existing_hook.edit.assert_not_called()
-
-    @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_secret_mismatch_deletes_old_hook(
-        self,
-        mock_get_repo_api: Mock,
-        sample_data: dict[str, Any],
-        apis_dict: dict[str, dict[str, Any]],
-        mock_repo: Mock,
-    ) -> None:
-        """Test deletion of old webhook when secret configuration changes."""
-        # Mock existing hook without secret, but we're adding a secret
-        existing_hook = Mock()
-        existing_hook.config = {
-            "url": "http://example.com",
-            "content_type": "json",
-            # No secret in existing hook
-        }
-        mock_repo.get_hooks.return_value = [existing_hook]
-        mock_get_repo_api.return_value = mock_repo
-
-        success, _, _ = process_github_webhook(
-            repository_name="test-repo",
-            data=sample_data,
-            webhook_ip="http://example.com",
-            apis_dict=apis_dict,
-            secret="new-secret",  # pragma: allowlist secret
-        )
-
-        assert success is True
-
-        # Verify old hook was deleted
-        existing_hook.delete.assert_called_once()
-
-        # Verify new hook was created with secret
-        mock_repo.create_hook.assert_called_once_with(
-            name="web",
-            config={
-                "url": "http://example.com",
-                "content_type": "json",
-                "secret": "new-secret",  # pragma: allowlist secret
-            },
-            events=["push", "pull_request"],
-            active=True,
-        )
-
-    @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_secret_removal_deletes_old_hook(
-        self,
-        mock_get_repo_api: Mock,
-        sample_data: dict[str, Any],
-        apis_dict: dict[str, dict[str, Any]],
-        mock_repo: Mock,
-    ) -> None:
-        """Test deletion of old webhook when secret is removed."""
-        # Mock existing hook with secret, but we're removing it
-        existing_hook = Mock()
-        existing_hook.config = {
-            "url": "http://example.com",
-            "content_type": "json",
-            "secret": "old-secret",  # pragma: allowlist secret
-        }
-        mock_repo.get_hooks.return_value = [existing_hook]
-        mock_get_repo_api.return_value = mock_repo
-
-        success, _, _ = process_github_webhook(
-            repository_name="test-repo",
-            data=sample_data,
-            webhook_ip="http://example.com",
-            apis_dict=apis_dict,
-            secret=None,  # Removing secret
-        )
-
-        assert success is True
-
-        # Verify old hook was deleted
-        existing_hook.delete.assert_called_once()
-
-        # Verify new hook was created without secret
-        mock_repo.create_hook.assert_called_once_with(
-            name="web",
-            config={"url": "http://example.com", "content_type": "json"},
-            events=["push", "pull_request"],
-            active=True,
-        )
-
-    def test_process_github_webhook_missing_api(self, sample_data: dict[str, Any]) -> None:
-        """Test error handling when GitHub API is missing."""
-        apis_dict_no_api = {
-            "test-repo": {
-                "user": "test-user"
-                # Missing "api" key
-            }
-        }
-
-        success, message, _ = process_github_webhook(
-            repository_name="test-repo", data=sample_data, webhook_ip="http://example.com", apis_dict=apis_dict_no_api
-        )
-
-        assert success is False
-        assert "Failed to get github api" in message
-        assert "owner/test-repo" in message
-
-    @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_repository_not_found(
-        self, mock_get_repo_api: Mock, sample_data: dict[str, Any], apis_dict: dict[str, dict[str, Any]]
-    ) -> None:
-        """Test error handling when repository cannot be found."""
-        mock_get_repo_api.return_value = None
-
-        success, message, _ = process_github_webhook(
-            repository_name="test-repo", data=sample_data, webhook_ip="http://example.com", apis_dict=apis_dict
-        )
-
-        assert success is False
-        assert "Could not find repository" in message
-        assert "owner/test-repo" in message
-        assert "test-user" in message
-
-    @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_hooks_listing_error(
-        self,
-        mock_get_repo_api: Mock,
-        sample_data: dict[str, Any],
-        apis_dict: dict[str, dict[str, Any]],
-        mock_repo: Mock,
-    ) -> None:
-        """Test error handling when listing hooks fails."""
-        mock_repo.get_hooks.side_effect = Exception("Permission denied")
-        mock_get_repo_api.return_value = mock_repo
-
-        success, message, _ = process_github_webhook(
-            repository_name="test-repo", data=sample_data, webhook_ip="http://example.com", apis_dict=apis_dict
-        )
-
-        assert success is False
-        assert "Could not list webhook" in message
-        assert "Permission denied" in message
-        assert "check token permissions" in message
-        assert "test-user" in message
-
-    @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_multiple_existing_hooks(
-        self,
-        mock_get_repo_api: Mock,
-        sample_data: dict[str, Any],
-        apis_dict: dict[str, dict[str, Any]],
-        mock_repo: Mock,
-    ) -> None:
-        """Test handling of multiple existing hooks, only matching ones are affected."""
-        # Mock multiple existing hooks
+        """Test existing matching hook is left intact and non-matching hooks are ignored."""
         matching_hook = Mock()
         matching_hook.config = {"url": "http://example.com", "content_type": "json"}
         matching_hook.events = ["push", "pull_request"]
@@ -303,17 +113,78 @@ class TestProcessGithubWebhook:
         mock_get_repo_api.return_value = mock_repo
 
         success, message, _ = process_github_webhook(
-            repository_name="test-repo", data=sample_data, webhook_ip="http://example.com", apis_dict=apis_dict
+            repository_name="test-repo",
+            data=sample_data,
+            webhook_ip="http://example.com",
+            apis_dict=apis_dict,
         )
 
         assert success is True
         assert "Hook already exists" in message
-
-        # Verify no hooks were deleted, edited, or created
+        assert "test-user" in message
         matching_hook.delete.assert_not_called()
         matching_hook.edit.assert_not_called()
         non_matching_hook.delete.assert_not_called()
         mock_repo.create_hook.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("existing_config", "new_secret", "expected_config"),
+        [
+            pytest.param(
+                {"url": "http://example.com", "content_type": "json"},
+                "new-secret",  # pragma: allowlist secret
+                {
+                    "url": "http://example.com",
+                    "content_type": "json",
+                    "secret": "new-secret",  # pragma: allowlist secret
+                },
+                id="secret-added",
+            ),
+            pytest.param(
+                {
+                    "url": "http://example.com",
+                    "content_type": "json",
+                    "secret": "old-secret",  # pragma: allowlist secret
+                },
+                None,
+                {"url": "http://example.com", "content_type": "json"},
+                id="secret-removed",
+            ),
+        ],
+    )
+    @patch("webhook_server.utils.webhook.get_github_repo_api")
+    def test_secret_change_recreates_hook(
+        self,
+        mock_get_repo_api: Mock,
+        sample_data: dict[str, Any],
+        apis_dict: dict[str, dict[str, Any]],
+        mock_repo: Mock,
+        existing_config: dict[str, str],
+        new_secret: str | None,
+        expected_config: dict[str, str],
+    ) -> None:
+        """Test adding or removing webhook secret deletes the old hook and creates a replacement."""
+        existing_hook = Mock()
+        existing_hook.config = existing_config
+        mock_repo.get_hooks.return_value = [existing_hook]
+        mock_get_repo_api.return_value = mock_repo
+
+        success, _, _ = process_github_webhook(
+            repository_name="test-repo",
+            data=sample_data,
+            webhook_ip="http://example.com",
+            apis_dict=apis_dict,
+            secret=new_secret,
+        )
+
+        assert success is True
+        existing_hook.delete.assert_called_once()
+        mock_repo.create_hook.assert_called_once_with(
+            name="web",
+            config=expected_config,
+            events=["push", "pull_request"],
+            active=True,
+        )
 
     @pytest.mark.parametrize(
         ("hook_events", "config_events", "expect_update"),
@@ -325,7 +196,7 @@ class TestProcessGithubWebhook:
         ],
     )
     @patch("webhook_server.utils.webhook.get_github_repo_api")
-    def test_process_github_webhook_existing_hook_event_update(
+    def test_existing_hook_event_update(
         self,
         mock_get_repo_api: Mock,
         apis_dict: dict[str, dict[str, Any]],
@@ -342,17 +213,14 @@ class TestProcessGithubWebhook:
         mock_repo.get_hooks.return_value = [existing_hook]
         mock_get_repo_api.return_value = mock_repo
 
-        data: dict[str, Any] = {"name": "owner/test-repo", "events": config_events}
-
         success, message, _ = process_github_webhook(
             repository_name="test-repo",
-            data=data,
+            data={"name": "owner/test-repo", "events": config_events},
             webhook_ip="http://example.com",
             apis_dict=apis_dict,
         )
 
         assert success is True
-
         if expect_update:
             assert "Hook updated with new events" in message
             existing_hook.edit.assert_called_once_with(
@@ -367,6 +235,66 @@ class TestProcessGithubWebhook:
             existing_hook.delete.assert_not_called()
 
         mock_repo.create_hook.assert_not_called()
+
+    def test_missing_api_returns_failure(self, sample_data: dict[str, Any]) -> None:
+        """Test error handling when GitHub API is missing."""
+        success, message, _ = process_github_webhook(
+            repository_name="test-repo",
+            data=sample_data,
+            webhook_ip="http://example.com",
+            apis_dict={"test-repo": {"user": "test-user"}},
+        )
+
+        assert success is False
+        assert "Failed to get github api" in message
+        assert "owner/test-repo" in message
+
+    @patch("webhook_server.utils.webhook.get_github_repo_api")
+    def test_repository_not_found_returns_failure(
+        self,
+        mock_get_repo_api: Mock,
+        sample_data: dict[str, Any],
+        apis_dict: dict[str, dict[str, Any]],
+    ) -> None:
+        """Test error handling when repository cannot be found."""
+        mock_get_repo_api.return_value = None
+
+        success, message, _ = process_github_webhook(
+            repository_name="test-repo",
+            data=sample_data,
+            webhook_ip="http://example.com",
+            apis_dict=apis_dict,
+        )
+
+        assert success is False
+        assert "Could not find repository" in message
+        assert "owner/test-repo" in message
+        assert "test-user" in message
+
+    @patch("webhook_server.utils.webhook.get_github_repo_api")
+    def test_hooks_listing_error_returns_failure(
+        self,
+        mock_get_repo_api: Mock,
+        sample_data: dict[str, Any],
+        apis_dict: dict[str, dict[str, Any]],
+        mock_repo: Mock,
+    ) -> None:
+        """Test error handling when listing hooks fails."""
+        mock_repo.get_hooks.side_effect = Exception("Permission denied")
+        mock_get_repo_api.return_value = mock_repo
+
+        success, message, _ = process_github_webhook(
+            repository_name="test-repo",
+            data=sample_data,
+            webhook_ip="http://example.com",
+            apis_dict=apis_dict,
+        )
+
+        assert success is False
+        assert "Could not list webhook" in message
+        assert "Permission denied" in message
+        assert "check token permissions" in message
+        assert "test-user" in message
 
 
 class TestCreateWebhook:
@@ -390,84 +318,50 @@ class TestCreateWebhook:
         """Sample APIs dictionary for testing."""
         return {"repo1": {"api": Mock(), "user": "user1"}, "repo2": {"api": Mock(), "user": "user2"}}
 
+    @pytest.mark.parametrize(
+        "secret",
+        [
+            pytest.param(None, id="no-secret"),
+            pytest.param("test-secret", id="with-secret"),  # pragma: allowlist secret
+        ],
+    )
+    @patch("webhook_server.utils.webhook.LOGGER")
     @patch("webhook_server.utils.webhook.get_future_results")
     @patch("webhook_server.utils.webhook.ThreadPoolExecutor")
     @patch("webhook_server.utils.webhook.process_github_webhook")
-    def test_create_webhook_success(
+    def test_create_webhook_submits_all_repositories(
         self,
         mock_process_webhook: Mock,
         mock_thread_pool: Mock,
         mock_get_results: Mock,
+        mock_logger: Mock,
         mock_config: Mock,
         apis_dict: dict[str, dict[str, Any]],
+        secret: str | None,
     ) -> None:
-        """Test successful webhook creation for multiple repositories."""
-        # Mock ThreadPoolExecutor and futures
+        """Test webhook creation submits one future per repository and forwards secret."""
         mock_executor = Mock()
         mock_thread_pool.return_value.__enter__.return_value = mock_executor
-
-        future1 = Mock(spec=Future)
-        future2 = Mock(spec=Future)
+        future1, future2 = Mock(spec=Future), Mock(spec=Future)
         mock_executor.submit.side_effect = [future1, future2]
 
-        create_webhook(config=mock_config, apis_dict=apis_dict)
+        create_webhook(config=mock_config, apis_dict=apis_dict, secret=secret)
 
-        # Verify ThreadPoolExecutor was used
+        mock_logger.info.assert_called_with("Preparing webhook configuration")
         mock_thread_pool.assert_called_once()
-
-        # Verify submit was called for each repository
-        assert mock_executor.submit.call_count == 2
-
-        # Verify process_github_webhook was referenced (not called directly)
         calls = mock_executor.submit.call_args_list
         assert len(calls) == 2
-
-        # Check first repository call
-        first_call = calls[0]
-        assert first_call[0][0] == mock_process_webhook
-        first_kwargs = first_call[1]
-        assert first_kwargs["repository_name"] == "repo1"
-        assert first_kwargs["data"]["name"] == "owner/repo1"
-        assert first_kwargs["webhook_ip"] == "http://example.com"
-        assert first_kwargs["apis_dict"] == apis_dict
-        assert first_kwargs["secret"] is None
-
-        # Check second repository call
-        second_call = calls[1]
-        assert second_call[0][0] == mock_process_webhook
-        second_kwargs = second_call[1]
-        assert second_kwargs["repository_name"] == "repo2"
-        assert second_kwargs["data"]["name"] == "owner/repo2"
-
-        # Verify get_future_results was called with the futures
-        mock_get_results.assert_called_once()
-        futures_arg = mock_get_results.call_args[1]["futures"]
-        assert future1 in futures_arg
-        assert future2 in futures_arg
-
-    @patch("webhook_server.utils.webhook.get_future_results")
-    @patch("webhook_server.utils.webhook.ThreadPoolExecutor")
-    @patch("webhook_server.utils.webhook.process_github_webhook")
-    def test_create_webhook_with_secret(
-        self,
-        mock_process_webhook: Mock,
-        mock_thread_pool: Mock,
-        mock_get_results: Mock,
-        mock_config: Mock,
-        apis_dict: dict[str, dict[str, Any]],
-    ) -> None:
-        """Test webhook creation with secret."""
-        mock_executor = Mock()
-        mock_thread_pool.return_value.__enter__.return_value = mock_executor
-        mock_executor.submit.return_value = Mock(spec=Future)
-
-        create_webhook(config=mock_config, apis_dict=apis_dict, secret="test-secret")  # pragma: allowlist secret
-
-        # Verify secret was passed to all repository calls
-        calls = mock_executor.submit.call_args_list
-        for call in calls:
-            kwargs = call[1]
-            assert kwargs["secret"] == "test-secret"  # pragma: allowlist secret
+        assert calls[0][0][0] == mock_process_webhook
+        assert calls[0][1] == {
+            "repository_name": "repo1",
+            "data": {"name": "owner/repo1", "events": ["push"]},
+            "webhook_ip": "http://example.com",
+            "apis_dict": apis_dict,
+            "secret": secret,
+        }
+        assert calls[1][1]["repository_name"] == "repo2"
+        assert calls[1][1]["secret"] == secret
+        mock_get_results.assert_called_once_with(futures=[future1, future2])
 
     @patch("webhook_server.utils.webhook.get_future_results")
     @patch("webhook_server.utils.webhook.ThreadPoolExecutor")
@@ -479,42 +373,13 @@ class TestCreateWebhook:
         mock_get_results: Mock,
         apis_dict: dict[str, dict[str, Any]],
     ) -> None:
-        """Test webhook creation with no repositories."""
+        """Test webhook creation with no repositories submits nothing."""
         config = Mock()
         config.root_data = {"webhook-ip": "http://example.com", "repositories": {}}
-
         mock_executor = Mock()
         mock_thread_pool.return_value.__enter__.return_value = mock_executor
 
         create_webhook(config=config, apis_dict=apis_dict)
 
-        # Verify no repository processing was attempted
         mock_executor.submit.assert_not_called()
-
-        # Verify get_future_results was still called with empty list
-        mock_get_results.assert_called_once()
-        futures_arg = mock_get_results.call_args[1]["futures"]
-        assert len(futures_arg) == 0
-
-    @patch("webhook_server.utils.webhook.get_future_results")
-    @patch("webhook_server.utils.webhook.ThreadPoolExecutor")
-    @patch("webhook_server.utils.webhook.process_github_webhook")
-    @patch("webhook_server.utils.webhook.LOGGER")
-    def test_create_webhook_logging(
-        self,
-        mock_logger: Mock,
-        mock_process_webhook: Mock,
-        mock_thread_pool: Mock,
-        mock_get_results: Mock,
-        mock_config: Mock,
-        apis_dict: dict[str, dict[str, Any]],
-    ) -> None:
-        """Test that proper logging occurs during webhook creation."""
-        mock_executor = Mock()
-        mock_thread_pool.return_value.__enter__.return_value = mock_executor
-        mock_executor.submit.return_value = Mock(spec=Future)
-
-        create_webhook(config=mock_config, apis_dict=apis_dict)
-
-        # Verify initial logging message
-        mock_logger.info.assert_called_with("Preparing webhook configuration")
+        mock_get_results.assert_called_once_with(futures=[])

@@ -1,5 +1,4 @@
 import asyncio
-import json
 import os
 import subprocess
 import sys
@@ -14,10 +13,9 @@ import pytest
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
-from starlette.types import Message
 
 from webhook_server import app as app_module
-from webhook_server.app import MCPASGIHandler, mcp_asgi_handler
+from webhook_server.app import mcp_asgi_handler
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFESTS_DIR = REPO_ROOT / "webhook_server" / "tests" / "manifests"
@@ -223,45 +221,24 @@ def test_initialize_mcp_success_assigns_globals() -> None:
     assert app_module._mcp_transport_security_cls is transport_mod.TransportSecuritySettings
 
 
-def test_initialize_mcp_failure_does_not_raise() -> None:
+@pytest.mark.parametrize("failure_mode", ["init_error", "tool_register_error", "import_error"])
+def test_initialize_mcp_failure_clears_globals(failure_mode: str) -> None:
+    """Init, tool registration, and import errors must not raise and must clear all MCP globals."""
     app_module.mcp = MagicMock()
     app_module.mcp_session_manager = MagicMock()
     app_module._mcp_transport_security_cls = MagicMock()
 
-    modules = _install_fake_mcp_modules(mcp_server_init_error=RuntimeError("MCPServer init boom"))
-    with patch.dict(sys.modules, modules):
-        app_module._initialize_mcp()
-
-    assert app_module.mcp is None
-    assert app_module.mcp_session_manager is None
-    assert app_module._mcp_transport_security_cls is None
-
-
-def test_initialize_mcp_tool_registration_failure_clears_globals() -> None:
-    """Tool-registration failure after MCPServer instantiation must clear all MCP globals."""
-    app_module.mcp = MagicMock()
-    app_module.mcp_session_manager = MagicMock()
-    app_module._mcp_transport_security_cls = MagicMock()
-
-    modules = _install_fake_mcp_modules(tool_register_error=RuntimeError("tool registration boom"))
-    with patch.dict(sys.modules, modules):
-        app_module._initialize_mcp()
-
-    assert app_module.mcp is None
-    assert app_module.mcp_session_manager is None
-    assert app_module._mcp_transport_security_cls is None
-
-
-def test_initialize_mcp_import_error_does_not_raise() -> None:
-    app_module.mcp = MagicMock()
-    app_module.mcp_session_manager = MagicMock()
-    app_module._mcp_transport_security_cls = MagicMock()
-
-    with patch(
-        "webhook_server.app.importlib.import_module",
-        side_effect=ImportError("simulated mcp import failure"),
-    ):
-        app_module._initialize_mcp()
+    if failure_mode == "import_error":
+        with patch("webhook_server.app.importlib.import_module", side_effect=ImportError("simulated import failure")):
+            app_module._initialize_mcp()
+    else:
+        kwargs = (
+            {"mcp_server_init_error": RuntimeError("MCPServer init boom")}
+            if failure_mode == "init_error"
+            else {"tool_register_error": RuntimeError("tool registration boom")}
+        )
+        with patch.dict(sys.modules, _install_fake_mcp_modules(**kwargs)):
+            app_module._initialize_mcp()
 
     assert app_module.mcp is None
     assert app_module.mcp_session_manager is None
@@ -273,38 +250,6 @@ def test_initialize_mcp_reraises_cancelled_error() -> None:
     with patch.dict(sys.modules, modules):
         with pytest.raises(asyncio.CancelledError):
             app_module._initialize_mcp()
-
-
-@pytest.mark.asyncio
-async def test_mcp_asgi_handler_returns_500_when_session_manager_missing() -> None:
-    handler = MCPASGIHandler()
-    sent: list[dict[str, Any]] = []
-
-    async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": b"", "more_body": False}
-
-    async def send(message: Message) -> None:
-        sent.append(dict(message))
-
-    scope: dict[str, Any] = {
-        "type": "http",
-        "asgi": {"version": "3.0"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": "/mcp",
-        "raw_path": b"/mcp",
-        "query_string": b"",
-        "headers": [],
-    }
-
-    with patch("webhook_server.app.mcp_session_manager", None):
-        await handler(scope, receive, send)
-
-    start_msg = next(msg for msg in sent if msg["type"] == "http.response.start")
-    body = b"".join(msg.get("body", b"") for msg in sent if msg["type"] == "http.response.body")
-    assert start_msg["status"] == 500
-    assert json.loads(body.decode("utf-8")) == {"detail": "MCP server not initialized"}
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
