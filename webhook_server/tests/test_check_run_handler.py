@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -2436,6 +2437,62 @@ class TestCheckRunHandler:
                 check_run_handler.release_manual_merge_lock(manual_fd)
 
         mock_pull_request.merge.assert_called_once_with(merge_method="squash", sha="new-sha")
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_holds_locks_on_cancel_until_thread_exits(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Cancellation during auto-merge holds both locks while pull_request.merge runs, then releases both."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        mock_pull_request.merged = False
+        merge_started = threading.Event()
+        allow_merge_finish = threading.Event()
+        locks_released = threading.Event()
+
+        def _blocking_merge(**_kwargs: Any) -> Mock:
+            merge_started.set()
+            allow_merge_finish.wait(timeout=2.0)
+            return Mock(merged=True)
+
+        mock_pull_request.merge.side_effect = _blocking_merge
+        orig_release_manual = check_run_handler.release_manual_merge_lock
+
+        def _track_release_manual(lock_fd: int) -> None:
+            orig_release_manual(lock_fd)
+            locks_released.set()
+
+        try:
+            with patch.object(
+                check_run_handler,
+                "release_manual_merge_lock",
+                side_effect=_track_release_manual,
+            ):
+                task = asyncio.create_task(
+                    check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+                )
+                assert await asyncio.to_thread(merge_started.wait, 2.0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                # Both locks MUST still be held while the executor thread is running pull_request.merge()
+                auto_lock_path = check_run_handler._get_automerge_lock_path(pr_number=42)
+                assert CheckRunHandler._acquire_automerge_lock(auto_lock_path) is None
+                contender_manual, _ = await check_run_handler.acquire_manual_merge_lock(pr_number=42, timeout=0.0)
+                assert contender_manual is None
+                assert not locks_released.is_set()
+
+                # Once the executor thread returns, BOTH locks must be released immediately
+                allow_merge_finish.set()
+                assert await asyncio.to_thread(locks_released.wait, 2.0)
+                after_auto = CheckRunHandler._acquire_automerge_lock(auto_lock_path)
+                assert after_auto is not None
+                CheckRunHandler._release_automerge_lock(after_auto)
+                after_manual, _ = await check_run_handler.acquire_manual_merge_lock(pr_number=42, timeout=0.0)
+                assert after_manual is not None
+                orig_release_manual(after_manual)
+        finally:
+            allow_merge_finish.set()
 
 
 class TestCheckRunRepositoryCloning:

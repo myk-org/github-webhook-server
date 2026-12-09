@@ -168,9 +168,13 @@ class ThreadInFlightTracker:
         self._caller_done = False
         self._cleaned = False
 
-    def enter_thread(self) -> None:
+    def try_enter_thread(self) -> bool:
+        """Enter the tracked section unless the caller already finished or cancelled before start."""
         with self._lock:
+            if self._caller_done:
+                return False
             self._active_threads += 1
+            return True
 
     def exit_thread(self) -> None:
         should_clean = False
@@ -209,6 +213,8 @@ def reset_thread_tracker(token: contextvars.Token[ThreadInFlightTracker | None])
 
 
 def _run_tracked[T](tracker: ThreadInFlightTracker, func: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    if not tracker.try_enter_thread():
+        raise asyncio.CancelledError("Caller finished before executor thread started")
     try:
         return func(*args, **kwargs)
     finally:
@@ -256,13 +262,7 @@ async def github_api_call[T](
         try:
             if tracker is None:
                 return await asyncio.to_thread(func, *args, **kwargs)
-            tracker.enter_thread()
-            try:
-                coro = asyncio.to_thread(_run_tracked, tracker, func, *args, **kwargs)
-            except BaseException:
-                tracker.exit_thread()
-                raise
-            return await coro
+            return await asyncio.to_thread(_run_tracked, tracker, func, *args, **kwargs)
         except asyncio.CancelledError:
             raise
         except Exception as ex:

@@ -33,7 +33,12 @@ from webhook_server.utils.constants import (
     TOX_STR,
     VERIFIED_LABEL_STR,
 )
-from webhook_server.utils.github_retry import github_api_call
+from webhook_server.utils.github_retry import (
+    ThreadInFlightTracker,
+    bind_thread_tracker,
+    github_api_call,
+    reset_thread_tracker,
+)
 from webhook_server.utils.helpers import strip_ansi_codes
 
 if TYPE_CHECKING:
@@ -471,6 +476,14 @@ class CheckRunHandler:
                         return False
 
                     lock_fd: int | None = None
+
+                    def _release_automerge_locks() -> None:
+                        if lock_fd is not None:
+                            self._release_automerge_lock(lock_fd)
+                        self.release_manual_merge_lock(manual_lock_fd)
+
+                    lock_tracker = ThreadInFlightTracker(_release_automerge_locks)
+                    tracker_token = bind_thread_tracker(lock_tracker)
                     try:
                         try:
                             lock_path = self._get_automerge_lock_path(pr_number=pull_request.number)
@@ -636,9 +649,8 @@ class CheckRunHandler:
                             self.ctx.complete_step("check_run_handler")
                         return False
                     finally:
-                        if lock_fd is not None:
-                            self._release_automerge_lock(lock_fd)
-                        self.release_manual_merge_lock(manual_lock_fd)
+                        reset_thread_tracker(tracker_token)
+                        lock_tracker.mark_caller_done()
 
             else:
                 self.logger.debug(f"{self.log_prefix} check run is {CAN_BE_MERGED_STR}, skipping")
