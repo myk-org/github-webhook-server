@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -30,6 +31,49 @@ def _prepare_clone(clone: Path, owners: dict[str, dict[str, object]]) -> None:
         path = clone / rel_path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.dump(content))
+
+
+def _pr_file(filename: str) -> Mock:
+    """A `PullRequestFile` stand-in carrying only the filename the fallback reads."""
+    file = Mock()
+    file.filename = filename
+    return file
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run a git command in `repo`; returns stripped stdout (fails the test on git errors)."""
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+    return result.stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> str:
+    """Init a repo on branch `main` with an empty root commit; returns the root commit SHA."""
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "pytest")
+    _git(repo, "config", "user.email", "pytest@example.com")
+    _git(repo, "commit", "--allow-empty", "-m", "M0")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _commit_file(repo: Path, filename: str, message: str, *, branch: str | None = None) -> str:
+    """Commit a file named `filename` (contents = filename); returns the new HEAD SHA."""
+    if branch is not None:
+        _git(repo, "checkout", branch)
+    (repo / filename).write_text(f"content of {filename}\n")
+    _git(repo, "add", filename)
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _set_pr_refs(handler: OwnersFileHandler, repo: Path, base_sha: str, head_sha: str) -> None:
+    """Point the handler's webhook at a real git repo with the given base/head SHAs."""
+    webhook = handler.github_webhook
+    webhook.pr_base_ref = "main"
+    webhook.pr_base_sha = base_sha
+    webhook.pr_head_sha = head_sha
+    webhook.clone_repo_dir = str(repo)
+    webhook.mask_sensitive = True
 
 
 async def _run_vouch(
@@ -141,33 +185,252 @@ class TestOwnersFileHandler:
 
     @pytest.mark.asyncio
     async def test_list_changed_files(self, owners_file_handler: OwnersFileHandler, tmp_path: Path) -> None:
-        """Test list_changed_files reads SHAs from GithubWebhook instance."""
-        # SHAs are stored on the GithubWebhook instance during process()
+        """Test list_changed_files diffs against the live base ref, not the payload base SHA."""
+        # SHAs and refs are stored on the GithubWebhook instance during process()
+        owners_file_handler.github_webhook.pr_base_ref = "main"
         owners_file_handler.github_webhook.pr_base_sha = "base123abc"
         owners_file_handler.github_webhook.pr_head_sha = "head456def"
-
-        # Set up handler properties
         owners_file_handler.github_webhook.clone_repo_dir = str(tmp_path)
         owners_file_handler.github_webhook.mask_sensitive = True
 
-        # Mock run_command to return git diff output
+        # Mock run_command: head is not an ancestor of the base ref, diff lists two files
         with patch(
             "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
         ) as mock_run_command:
-            mock_run_command.return_value = (True, "file1.py\nfile2.py\n", "")
+            mock_run_command.side_effect = [
+                (False, "", ""),  # merge-base --is-ancestor: not an ancestor
+                (True, "file1.py\nfile2.py\n", ""),  # diff --name-only
+            ]
 
             result = await owners_file_handler.list_changed_files()
 
             # Verify result
             assert result == ["file1.py", "file2.py"]
 
-            # Verify run_command was called with correct git command
-            mock_run_command.assert_called_once_with(
-                command=f"git -C {tmp_path} diff --name-only base123abc...head456def",
-                log_prefix="[TEST]",
-                verify_stderr=False,
-                mask_sensitive=True,
-            )
+            # Verify both git commands were called in order
+            assert mock_run_command.await_args_list == [
+                call(
+                    command=f"git -C {tmp_path} merge-base --is-ancestor head456def refs/remotes/origin/main",
+                    log_prefix="[TEST]",
+                    verify_stderr=False,
+                    mask_sensitive=True,
+                ),
+                call(
+                    command=f"git -C {tmp_path} diff --name-only refs/remotes/origin/main...head456def",
+                    log_prefix="[TEST]",
+                    verify_stderr=False,
+                    mask_sensitive=True,
+                ),
+            ]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_stale_base_sha_after_rebase(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Stale pr_base_sha (M0) must not pollute the diff after the PR is rebased onto the advanced base (M1)."""
+        repo = tmp_path
+        m0 = _init_git_repo(repo)
+        _commit_file(repo, "unrelated.py", "base advances to M1", branch="main")
+        _git(repo, "checkout", "-b", "pr-branch")
+        head_sha = _commit_file(repo, "pr_file.py", "PR rebased onto M1")
+        _git(repo, "checkout", "main")
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
+
+        assert await owners_file_handler.list_changed_files() == ["pr_file.py"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_new_base_commits_do_not_pollute(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Commits added to base after the PR branched off must not show up as PR changes."""
+        repo = tmp_path
+        m0 = _init_git_repo(repo)
+        _git(repo, "checkout", "-b", "pr-branch")
+        head_sha = _commit_file(repo, "pr_file.py", "PR change")
+        _git(repo, "checkout", "main")
+        _commit_file(repo, "new_base_file.py", "base advances to M1")
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
+
+        assert await owners_file_handler.list_changed_files() == ["pr_file.py"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_already_merged_merge_commit(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Merged PR (head is ancestor of base ref) falls back to pr_base_sha...head_sha, not an empty diff."""
+        repo = tmp_path
+        m0 = _init_git_repo(repo)
+        _git(repo, "checkout", "-b", "pr-branch")
+        head_sha = _commit_file(repo, "pr_file.py", "PR change")
+        _git(repo, "checkout", "main")
+        _git(repo, "merge", "--no-ff", "pr-branch", "-m", "merge PR")
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
+
+        assert await owners_file_handler.list_changed_files() == ["pr_file.py"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_already_merged_squash_merge(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Squash-merged PR (head is not an ancestor) still reports the PR's files via three-dot diff."""
+        repo = tmp_path
+        m0 = _init_git_repo(repo)
+        _git(repo, "checkout", "-b", "pr-branch")
+        head_sha = _commit_file(repo, "pr_file.py", "PR change")
+        _git(repo, "checkout", "main")
+        _git(repo, "merge", "--squash", "pr-branch")
+        _git(repo, "commit", "-m", "squash PR")
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
+
+        assert await owners_file_handler.list_changed_files() == ["pr_file.py"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_no_merge_base_falls_back_to_github_api(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """When git finds no merge base, fall back to pull_request.get_files() without a two-dot diff."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.get_files.return_value = [_pr_file("file1.py"), _pr_file("file2.py")]
+        webhook.pull_request = pull_request
+
+        with patch(
+            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
+        ) as mock_run_command:
+            mock_run_command.side_effect = [
+                (False, "", ""),  # merge-base --is-ancestor: not an ancestor
+                (False, "", "fatal: refs/remotes/origin/main...head456def: no merge base"),
+            ]
+
+            result = await owners_file_handler.list_changed_files()
+
+        assert result == ["file1.py", "file2.py"]
+        pull_request.get_files.assert_called_once()
+        # Only the merge-base check and the three-dot diff ran; no two-dot fallback diff
+        commands = [c.kwargs["command"] for c in mock_run_command.await_args_list]
+        assert commands == [
+            f"git -C {tmp_path} merge-base --is-ancestor head456def refs/remotes/origin/main",
+            f"git -C {tmp_path} diff --name-only refs/remotes/origin/main...head456def",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_no_merge_base_pull_request_not_set(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """No-merge-base fallback with no pull_request must raise, not return fake data."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        webhook.pull_request = None
+
+        with patch(
+            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
+        ) as mock_run_command:
+            mock_run_command.side_effect = [
+                (False, "", ""),  # merge-base --is-ancestor: not an ancestor
+                (False, "", "fatal: refs/remotes/origin/main...head456def: no merge base"),
+            ]
+
+            with pytest.raises(RuntimeError, match="pull_request is not set"):
+                await owners_file_handler.list_changed_files()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_git_diff_error_raises(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """A git diff failure that is not 'no merge base' must raise, not hit the API fallback."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.get_files.return_value = [_pr_file("file1.py")]
+        webhook.pull_request = pull_request
+
+        with patch(
+            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
+        ) as mock_run_command:
+            mock_run_command.side_effect = [
+                (False, "", ""),  # merge-base --is-ancestor: not an ancestor
+                (False, "", "fatal: bad object head456def"),
+            ]
+
+            with pytest.raises(RuntimeError, match="git diff command failed"):
+                await owners_file_handler.list_changed_files()
+
+        pull_request.get_files.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_missing_head_sha_falls_back_to_api(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Missing pr_head_sha skips git entirely and falls back to pull_request.get_files()."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = ""
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.get_files.return_value = [_pr_file("file1.py")]
+        webhook.pull_request = pull_request
+
+        with patch(
+            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
+        ) as mock_run_command:
+            result = await owners_file_handler.list_changed_files()
+
+        assert result == ["file1.py"]
+        mock_run_command.assert_not_called()
+        pull_request.get_files.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_merged_pr_empty_base_sha_falls_back_to_api(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Merged PR with empty pr_base_sha has no diff base and falls back to pull_request.get_files()."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = ""
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.get_files.return_value = [_pr_file("file1.py")]
+        webhook.pull_request = pull_request
+
+        with patch(
+            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
+        ) as mock_run_command:
+            mock_run_command.return_value = (True, "", "")  # merge-base --is-ancestor: ancestor
+
+            result = await owners_file_handler.list_changed_files()
+
+        assert result == ["file1.py"]
+        pull_request.get_files.assert_called_once()
+        # Only the merge-base check ran; no diff against an empty base
+        commands = [c.kwargs["command"] for c in mock_run_command.await_args_list]
+        assert commands == [
+            f"git -C {tmp_path} merge-base --is-ancestor head456def refs/remotes/origin/main",
+        ]
 
     def test_validate_owners_content_valid(self, owners_file_handler: OwnersFileHandler) -> None:
         """Test _validate_owners_content with valid content."""

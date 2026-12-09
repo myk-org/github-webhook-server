@@ -464,6 +464,7 @@ class TestGithubWebhook:
         # Add base SHA to the payload (head SHA already present)
         pull_request_payload["pull_request"]["base"]["sha"] = "base-sha-from-payload"
         pull_request_payload["pull_request"]["head"]["sha"] = "head-sha-from-payload"
+        pull_request_payload["pull_request"]["base"]["ref"] = "release-from-payload"
 
         with (
             patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}),
@@ -488,8 +489,8 @@ class TestGithubWebhook:
             mock_pr = Mock()
             mock_pr.draft = False
             mock_pr.user.login = "testuser"
-            mock_pr.base.ref = "main"
-            # These API SHAs should NOT be used (payload takes priority)
+            # These API values should NOT be used (payload takes priority)
+            mock_pr.base.ref = "api-base-ref-should-not-be-used"
             mock_pr.base.sha = "api-base-sha-should-not-be-used"
             mock_pr.head.sha = "api-head-sha-should-not-be-used"
             mock_commit = Mock()
@@ -506,9 +507,11 @@ class TestGithubWebhook:
             ):
                 await webhook.process()
 
-                # Verify SHAs came from webhook payload, not live API
+                # Verify SHAs and base ref came from webhook payload, not live API
                 assert webhook.pr_base_sha == "base-sha-from-payload"
                 assert webhook.pr_head_sha == "head-sha-from-payload"
+                assert webhook.pr_base_ref == "release-from-payload"
+                assert webhook.pull_request is mock_pr
 
     @pytest.mark.asyncio
     async def test_pr_sha_storage_fallback_for_non_pr_events(self, issue_comment_payload: dict[str, Any]) -> None:
@@ -541,8 +544,8 @@ class TestGithubWebhook:
             mock_pr = Mock()
             mock_pr.draft = False
             mock_pr.user.login = "testuser"
-            mock_pr.base.ref = "main"
-            # These API SHAs SHOULD be used (no payload SHAs for issue_comment)
+            # These API values SHOULD be used (no payload values for issue_comment)
+            mock_pr.base.ref = "api-base-ref-fallback"
             mock_pr.base.sha = "api-base-sha-fallback"
             mock_pr.head.sha = "api-head-sha-fallback"
             mock_commit = Mock()
@@ -559,9 +562,11 @@ class TestGithubWebhook:
             ):
                 await webhook.process()
 
-                # Verify SHAs came from API fallback (no payload SHAs for issue_comment)
+                # Verify SHAs and base ref came from API fallback (no payload values for issue_comment)
                 assert webhook.pr_base_sha == "api-base-sha-fallback"
                 assert webhook.pr_head_sha == "api-head-sha-fallback"
+                assert webhook.pr_base_ref == "api-base-ref-fallback"
+                assert webhook.pull_request is mock_pr
 
     @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
     @patch("webhook_server.libs.github_api.get_repository_github_app_api")
@@ -3148,6 +3153,13 @@ class TestGithubWebhook:
                                     f"got: {base_fetch_commands}"
                                 )
 
+                                # Base ref must be fetched by exact refspec so the live base branch is available
+                                base_refspec = "+refs/heads/release-1.0:refs/remotes/origin/release-1.0"
+                                assert base_refspec in base_fetch_commands[0], (
+                                    f"Base fetch command should contain refspec '{base_refspec}', "
+                                    f"got: {base_fetch_commands[0]}"
+                                )
+
                                 # Verify PR ref fetch command contains the expected refspec
                                 pr_refspec = "+refs/pull/123/head:refs/remotes/origin/pr/123"
                                 pr_fetch_commands = [cmd for cmd in executed_commands if pr_refspec in cmd]
@@ -3169,6 +3181,10 @@ class TestGithubWebhook:
                                     f"PR ref fetch (index {pr_fetch_index}). "
                                     f"Commands: {executed_commands}"
                                 )
+
+                                # Base ref and PR object are stored for later live base diffing
+                                assert gh.pr_base_ref == "release-1.0"
+                                assert gh.pull_request is mock_pr
 
     @patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"})
     @patch("webhook_server.libs.github_api.get_github_repo_api")
@@ -3977,6 +3993,7 @@ class TestPullRequestWithoutCommits:
         assert webhook.last_committer == "unknown"
         assert webhook.last_committer_id == 0
         assert webhook.pr_base_sha == ""
+        assert webhook.pr_base_ref == ""
         assert webhook.pr_head_sha == ""
         # No clone, no owners handling, no handlers
         mock_clone.assert_not_awaited()
