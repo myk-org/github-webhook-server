@@ -154,6 +154,8 @@ class TestWebhookContext:
         """Test to_dict serialization for completed PR context, incomplete context, and failed context."""
         ctx = _make_ctx(
             hook_id="hook-8",
+            repository="repo",
+            repository_full_name="owner/repo",
             action="opened",
             sender="testuser",
             pr_number=123,
@@ -170,6 +172,9 @@ class TestWebhookContext:
 
         data = ctx.to_dict()
         assert data["hook_id"] == "hook-8"
+        assert data["repository"] == "repo"
+        assert data["repository_full_name"] == "owner/repo"
+        assert data["api_user"] == "bot-user"
         assert data["pr"] == {"number": 123, "title": "Add feature", "author": "contributor"}
         assert data["timing"] == {
             "started_at": mock_datetime.isoformat(),
@@ -251,14 +256,22 @@ class TestWebhookContext:
         assert ctx._derive_status() == expected
 
     @pytest.mark.parametrize(
-        ("kwargs", "expected_present", "expected_absent"),
+        ("kwargs", "expected_values", "expected_absent"),
         [
-            pytest.param({"can_merge": True, "reason": "ok"}, ["can_merge"], ["reason"], id="can-merge-true"),
+            pytest.param({"can_merge": True, "reason": "ok"}, {"can_merge": True}, ["reason"], id="can-merge-true"),
             pytest.param(
-                {"can_merge": False, "reason": "missing approver"}, ["can_merge", "reason"], [], id="can-merge-false"
+                {"can_merge": False, "reason": "missing approver"},
+                {"can_merge": False, "reason": "missing approver"},
+                [],
+                id="can-merge-false",
             ),
-            pytest.param({"success": True, "reason": "ok"}, ["success"], ["reason"], id="success-true"),
-            pytest.param({"success": False, "reason": "bad"}, ["success", "reason"], [], id="success-false"),
+            pytest.param({"success": True, "reason": "ok"}, {"success": True}, ["reason"], id="success-true"),
+            pytest.param(
+                {"success": False, "reason": "bad"},
+                {"success": False, "reason": "bad"},
+                [],
+                id="success-false",
+            ),
             pytest.param(
                 {
                     "verbose_fields": ["build_log", "debug_info"],
@@ -267,7 +280,7 @@ class TestWebhookContext:
                     "debug_info": "dbg",
                     "image_tag": "v1",
                 },
-                ["image_tag"],
+                {"success": True, "image_tag": "v1"},
                 ["build_log", "debug_info"],
                 id="custom-verbose-filtered-on-success",
             ),
@@ -279,28 +292,43 @@ class TestWebhookContext:
                     "debug_info": "tb",
                     "image_tag": "v1",
                 },
-                ["image_tag", "build_log", "debug_info"],
+                {"success": False, "image_tag": "v1", "build_log": "err", "debug_info": "tb"},
                 [],
                 id="custom-verbose-kept-on-failure",
             ),
             pytest.param(
-                {"build_success": True, "reason": "ok"}, ["build_success"], ["reason"], id="suffix-success-true"
+                {"build_success": True, "reason": "ok"},
+                {"build_success": True},
+                ["reason"],
+                id="suffix-success-true",
             ),
             pytest.param(
-                {"build_failed": False, "reason": "ok"}, ["build_failed"], ["reason"], id="suffix-failed-false"
+                {"build_failed": False, "reason": "ok"},
+                {"build_failed": False},
+                ["reason"],
+                id="suffix-failed-false",
             ),
             pytest.param(
-                {"build_success": False, "reason": "fail"}, ["build_success", "reason"], [], id="suffix-success-false"
+                {"build_success": False, "reason": "fail"},
+                {"build_success": False, "reason": "fail"},
+                [],
+                id="suffix-success-false",
             ),
             pytest.param(
-                {"build_failed": True, "reason": "fail"}, ["build_failed", "reason"], [], id="suffix-failed-true"
+                {"build_failed": True, "reason": "fail"},
+                {"build_failed": True, "reason": "fail"},
+                [],
+                id="suffix-failed-true",
             ),
             pytest.param(
-                {"count": 5, "reason": "processed"}, ["count"], ["reason"], id="default-success-no-indicators"
+                {"count": 5, "reason": "processed"},
+                {"count": 5},
+                ["reason"],
+                id="default-success-no-indicators",
             ),
             pytest.param(
                 {"verbose_fields": [], "can_merge": True, "reason": "kept"},
-                ["can_merge", "reason"],
+                {"can_merge": True, "reason": "kept"},
                 [],
                 id="empty-verbose-fields-no-filter",
             ),
@@ -313,13 +341,13 @@ class TestWebhookContext:
                     "debug": "x",
                     "count": 10,
                 },
-                ["can_merge", "count"],
+                {"can_merge": True, "count": 10},
                 ["reason", "details", "debug"],
                 id="multi-verbose-filtered",
             ),
             pytest.param(
                 {"can_merge": True, "error": "boom", "reason": "kept"},
-                ["can_merge", "error", "reason"],
+                {"can_merge": True, "error": "boom", "reason": "kept"},
                 [],
                 id="error-overrides-can-merge",
             ),
@@ -328,16 +356,16 @@ class TestWebhookContext:
     def test_complete_step_smart_filtering(
         self,
         kwargs: dict[str, Any],
-        expected_present: list[str],
+        expected_values: dict[str, Any],
         expected_absent: list[str],
     ) -> None:
-        """Test complete_step filters verbose fields on success and preserves them on failure."""
+        """Test complete_step filters verbose fields on success and preserves exact values on failure."""
         ctx = _make_ctx()
         ctx.start_step("step")
         ctx.complete_step("step", **kwargs)
         step = ctx.workflow_steps["step"]
-        for key in expected_present:
-            assert key in step
+        for key, expected_val in expected_values.items():
+            assert step[key] == expected_val
         for key in expected_absent:
             assert key not in step
 

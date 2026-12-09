@@ -359,8 +359,14 @@ class TestCreateWebhook:
             "apis_dict": apis_dict,
             "secret": secret,
         }
-        assert calls[1][1]["repository_name"] == "repo2"
-        assert calls[1][1]["secret"] == secret
+        assert calls[1][0][0] == mock_process_webhook
+        assert calls[1][1] == {
+            "repository_name": "repo2",
+            "data": {"name": "owner/repo2", "events": ["pull_request"]},
+            "webhook_ip": "http://example.com",
+            "apis_dict": apis_dict,
+            "secret": secret,
+        }
         mock_get_results.assert_called_once_with(futures=[future1, future2])
 
     @patch("webhook_server.utils.webhook.get_future_results")

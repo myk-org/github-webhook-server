@@ -606,6 +606,7 @@ class TestAnalyzerHelpers:
         assert "(no direct mapping found)" in prompt
         assert "```python\ndef test_a(): assert True\n```" in prompt
         assert "## Additional Instructions" in prompt
+        assert "Run integration tests too." in prompt
 
         minimal = _build_ai_prompt(pr_diff="diff", test_mappings=[], test_contents={}, custom_prompt="")
         assert "## Test File Contents" not in minimal
@@ -909,10 +910,12 @@ class TestCallTestOracle:
         assert fetch_env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
         assert fetch_env["GIT_CONFIG_VALUE_0"] == f"AUTHORIZATION: basic {expected_auth_b64}"
         assert "checkout FETCH_HEAD" in cmds[2]
+        assert calls[2].kwargs["timeout"] == _GIT_NETWORK_TIMEOUT_SECONDS
         for call in calls:
             assert call.kwargs["redact_secrets"] == [TEST_GITHUB_TOKEN, expected_auth_b64]
             assert call.kwargs["mask_sensitive"] is True
 
+        mock_call_ai.assert_awaited_once()
         assert mock_call_ai.await_args is not None
         ai_kwargs = mock_call_ai.await_args.kwargs
         assert (ai_kwargs["tools"], ai_kwargs["ai_provider"], ai_kwargs["ai_model"], ai_kwargs["timeout_minutes"]) == (
@@ -924,6 +927,7 @@ class TestCallTestOracle:
         assert ai_kwargs["cwd"] == str(checkout_dir)
         assert "tests/test_auth.py" in ai_kwargs["prompt"]
 
+        mock_pull_request.create_review_comment.assert_called_once()
         review_kwargs = mock_pull_request.create_review_comment.call_args.kwargs
         assert (review_kwargs["commit"], review_kwargs["path"], review_kwargs["subject_type"]) == (
             "000000000000",

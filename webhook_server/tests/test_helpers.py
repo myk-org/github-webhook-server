@@ -730,27 +730,46 @@ class TestHelpers:
 
     @pytest.mark.asyncio
     async def test_run_command_no_zombie_processes(self) -> None:
-        """Concurrent timeouts, OSErrors, and failures leave zero new zombie processes."""
-        try:
-            proc = sp.run(["ps", "aux"], capture_output=True, text=True, timeout=5)
-            initial_zombies = proc.stdout.count("<defunct>")
-        except Exception:
-            pytest.skip("ps command not available")
-
+        """Concurrent timeouts, OSErrors, and failures reap every child spawned by this process."""
+        started_pids: list[int] = []
         tasks = [
-            *(run_command("sleep 10", log_prefix="[TEST]", timeout=0.5) for _ in range(5)),
-            run_command("nonexistent_cmd", log_prefix="[TEST]"),
-            run_command("false", log_prefix="[TEST]"),
+            *(
+                run_command("sleep 10", log_prefix="[TEST]", timeout=0.5, on_start=started_pids.append)
+                for _ in range(5)
+            ),
+            run_command("nonexistent_cmd", log_prefix="[TEST]", on_start=started_pids.append),
+            run_command("false", log_prefix="[TEST]", on_start=started_pids.append),
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for result in results:
             if isinstance(result, tuple):
                 assert result[0] is False
 
-        await asyncio.sleep(0.5)
-        proc = sp.run(["ps", "aux"], capture_output=True, text=True, timeout=5)
-        final_zombies = proc.stdout.count("<defunct>")
-        assert final_zombies == initial_zombies, f"Zombie count grew from {initial_zombies} to {final_zombies}"
+        assert len(started_pids) >= 6
+
+        # Every child started by run_command must be reaped (no longer exists in the process table).
+        deadline = time.monotonic() + 5
+        for pid in started_pids:
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                assert time.monotonic() < deadline, f"Child process {pid} survived or remained a zombie"
+                await asyncio.sleep(0.05)
+
+        # Also verify this worker process itself has zero defunct direct children.
+        try:
+            proc = sp.run(["ps", "-o", "pid=,ppid=,stat=", "-e"], capture_output=True, text=True, timeout=5)
+        except Exception:
+            return
+        my_pid = str(os.getpid())
+        own_zombies = [
+            line.strip()
+            for line in proc.stdout.splitlines()
+            if len(parts := line.split()) >= 3 and parts[1] == my_pid and "Z" in parts[2]
+        ]
+        assert own_zombies == [], f"Defunct children of current worker {my_pid}: {own_zombies}"
 
     @pytest.mark.asyncio
     async def test_run_command_calls_on_start_and_on_finish_with_pid(self) -> None:

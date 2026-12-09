@@ -177,44 +177,66 @@ class TestConfigSchema:
         schema_validator.validate(cfg)
 
     @pytest.mark.parametrize(
-        ("mutator", "error_match"),
+        ("mutator", "expected_validator", "expected_path", "error_match"),
         [
-            pytest.param(lambda c: c.update({"log-level": "VERBOSE"}), "VERBOSE", id="invalid-log-level"),
-            pytest.param(lambda c: c.update({"merge-command-method": "fast-forward"}), "fast-forward", id="bad-merge"),
+            pytest.param(
+                lambda c: c.update({"log-level": "VERBOSE"}), "enum", ["log-level"], "VERBOSE", id="invalid-log-level"
+            ),
+            pytest.param(
+                lambda c: c.update({"merge-command-method": "fast-forward"}),
+                "enum",
+                ["merge-command-method"],
+                "fast-forward",
+                id="bad-merge",
+            ),
             pytest.param(
                 lambda c: c.update({"welcome-extra-info": "x" * 10241}),
+                "maxLength",
+                ["welcome-extra-info"],
                 "too long",
                 id="welcome-extra-info-too-long",
             ),
             pytest.param(
                 lambda c: c["repositories"]["test-repo"].update({"tox": {"args": ["-p", "-x"]}}),
+                "type",
+                ["repositories", "test-repo", "tox", "args"],
                 "string",
                 id="tox-args-array-rejected",
             ),
             pytest.param(
                 lambda c: c.update({"ai-features": {"ai-provider": "", "ai-model": "m"}}),
-                "ai-provider",
+                "minLength",
+                ["ai-features", "ai-provider"],
+                "",
                 id="global-ai-provider-empty",
             ),
             pytest.param(
                 lambda c: c["repositories"]["test-repo"].update({"ai-features": {"ai-provider": 123, "ai-model": "m"}}),
-                "123",
+                "type",
+                ["repositories", "test-repo", "ai-features", "ai-provider"],
+                "string",
                 id="repo-ai-provider-int",
             ),
             pytest.param(
                 lambda c: c.update({"test-oracle": {"ai-provider": "", "ai-model": "m"}}),
-                "ai-provider",
+                "minLength",
+                ["test-oracle", "ai-provider"],
+                "",
                 id="global-oracle-provider-empty",
             ),
             pytest.param(
                 lambda c: c["repositories"]["test-repo"].update({"test-oracle": {"ai-provider": 123, "ai-model": "m"}}),
-                "123",
+                "type",
+                ["repositories", "test-repo", "test-oracle", "ai-provider"],
+                "string",
                 id="repo-oracle-provider-int",
             ),
             pytest.param(
                 lambda c: c.update({
                     "test-oracle": {"server-url": "http://localhost:8000", "ai-provider": "claude", "ai-model": "m"}
                 }),
+                "additionalProperties",
+                ["test-oracle"],
                 "server-url",
                 id="global-oracle-rejects-server-url",
             ),
@@ -222,19 +244,25 @@ class TestConfigSchema:
                 lambda c: c["repositories"]["test-repo"].update({
                     "test-oracle": {"server-url": "http://localhost:8000", "ai-provider": "claude", "ai-model": "m"}
                 }),
+                "additionalProperties",
+                ["repositories", "test-repo", "test-oracle"],
                 "server-url",
                 id="repo-oracle-rejects-server-url",
             ),
             pytest.param(
                 lambda c: c.update({"test-oracle": {"ai-provider": "claude", "ai-model": "m", "timeout-minutes": 0}}),
-                "0",
+                "minimum",
+                ["test-oracle", "timeout-minutes"],
+                "minimum",
                 id="global-oracle-timeout-zero",
             ),
             pytest.param(
                 lambda c: c["repositories"]["test-repo"].update({
                     "test-oracle": {"ai-provider": "claude", "ai-model": "m", "timeout-minutes": 0}
                 }),
-                "0",
+                "minimum",
+                ["repositories", "test-repo", "test-oracle", "timeout-minutes"],
+                "minimum",
                 id="repo-oracle-timeout-zero",
             ),
         ],
@@ -244,14 +272,19 @@ class TestConfigSchema:
         valid_minimal_config: dict[str, Any],
         schema_validator: jsonschema.Draft7Validator,
         mutator: Any,
+        expected_validator: str,
+        expected_path: list[str],
         error_match: str,
     ) -> None:
-        """Schema validation rejects invalid types, enums, bounds, and disallowed properties."""
+        """Schema validation rejects invalid types, enums, bounds, and disallowed properties on exact fields."""
         cfg = deepcopy(valid_minimal_config)
         mutator(cfg)
         with pytest.raises(jsonschema.ValidationError) as exc_info:
             schema_validator.validate(cfg)
-        assert error_match in str(exc_info.value)
+        assert exc_info.value.validator == expected_validator
+        assert list(exc_info.value.path) == expected_path
+        if error_match:
+            assert error_match in str(exc_info.value)
 
     @pytest.mark.parametrize("level", ["global", "repository"])
     def test_labels_invalid_category_rejected(
