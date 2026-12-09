@@ -43,8 +43,8 @@ class TestPullRequestReviewHandler:
         ):
             await review_handler.process_pull_request_review_webhook_data(mock_pr)
 
-        mock_mgr.assert_not_awaited()
-        mock_lbl.assert_not_awaited()
+        mock_mgr.assert_not_called()
+        mock_lbl.assert_not_called()
         mock_oracle.assert_not_called()
 
     @pytest.mark.asyncio
@@ -90,7 +90,7 @@ class TestPullRequestReviewHandler:
                 pull_request=mock_pr, user_requested_label=APPROVE_STR, remove=False, reviewed_user=reviewer
             )
         else:
-            mock_lbl.assert_not_awaited()
+            mock_lbl.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

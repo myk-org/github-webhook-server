@@ -2729,8 +2729,10 @@ class TestPullRequestHandler:
         ):
             result = await handler._is_clean_rebase(mock_pr)
 
-        assert result is expected and mock_sha.call_count == 2
-        assert len(timeouts) == 5 and all(t == 60 for t in timeouts)
+        assert result is expected
+        assert mock_sha.call_count == 2
+        # Verify every git subprocess call carries the 60s timeout and both diffs pass --binary
+        assert timeouts == [60, 60, 60, 60, 60]
         clone_q, base_q = shlex.quote(handler.github_webhook.clone_repo_dir), shlex.quote(f"origin/{base_ref}")
         before_q, after_q = shlex.quote(before_sha), shlex.quote(after_sha)
         assert commands == [

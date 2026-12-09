@@ -94,11 +94,11 @@ class TestPushHandler:
         if expect_pypi:
             mock_upload.assert_awaited_once_with(tag_name=tag)
         else:
-            mock_upload.assert_not_awaited()
+            mock_upload.assert_not_called()
         if expect_container:
             mock_build.assert_awaited_once_with(push=True, set_check=False, tag=tag)
         else:
-            mock_build.assert_not_awaited()
+            mock_build.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("slack_url", ["https://hooks.slack.com/test", ""], ids=["with-slack", "without-slack"])
