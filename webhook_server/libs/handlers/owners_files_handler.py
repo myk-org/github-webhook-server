@@ -15,7 +15,7 @@ from github.Permissions import Permissions
 from github.PullRequest import PullRequest
 from github.Repository import Repository
 
-from webhook_server.utils.constants import COMMAND_ADD_ALLOWED_USER_STR, ROOT_APPROVERS_KEY
+from webhook_server.utils.constants import COMMAND_ADD_ALLOWED_USER_STR, LIVE_BASE_REF_PREFIX, ROOT_APPROVERS_KEY
 from webhook_server.utils.github_retry import github_api_call
 from webhook_server.utils.helpers import run_command
 
@@ -105,11 +105,51 @@ class OwnersFileHandler:
         if pull_request is None:
             raise RuntimeError("Cannot fall back to GitHub API get_files(): pull_request is not set on GithubWebhook")
 
+        expected_head_sha = self.github_webhook.pr_head_sha or await github_api_call(
+            lambda: pull_request.head.sha,
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+        expected_base_ref = self.github_webhook.pr_base_ref or await github_api_call(
+            lambda: pull_request.base.ref,
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+
         files = await github_api_call(
             lambda: list(pull_request.get_files()),
             logger=self.logger,
             log_prefix=self.log_prefix,
         )
+
+        pr_number = await github_api_call(
+            lambda: pull_request.number,
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+        live_pr = await github_api_call(
+            self.repository.get_pull,
+            pr_number,
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+        live_head_sha, live_base_ref, live_changed_files = await github_api_call(
+            lambda: (live_pr.head.sha, live_pr.base.ref, live_pr.changed_files),
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+        if live_head_sha != expected_head_sha or live_base_ref != expected_base_ref:
+            raise RuntimeError(
+                f"Pull request #{pr_number} changed during GitHub API get_files() fallback "
+                f"(expected base={expected_base_ref!r} head={expected_head_sha}, "
+                f"got base={live_base_ref!r} head={live_head_sha})"
+            )
+        if len(files) < live_changed_files:
+            raise RuntimeError(
+                f"GitHub API get_files() returned truncated file list for PR #{pr_number} "
+                f"({len(files)} of {live_changed_files} changed files)"
+            )
+
         changed_files = [file.filename for file in files]
         self.logger.debug(f"{self.log_prefix} Changed files (GitHub API fallback): {changed_files}")
         return changed_files
@@ -118,7 +158,7 @@ class OwnersFileHandler:
         """List changed files in the PR using git diff on cloned repository.
 
         Uses local git diff against the live base branch ref
-        (``refs/remotes/origin/{pr_base_ref}...{head_sha}``) so that when the PR
+        (``refs/webhook-base/{pr_base_ref}...{head_sha}``) so that when the PR
         branch is rebased or fast-forwarded past the stale webhook payload base
         SHA, only the PR's actual changes are reported. For merged PRs whose head
         is already an ancestor of the live base branch, falls back to the stored
@@ -145,7 +185,7 @@ class OwnersFileHandler:
                 return await self._list_changed_files_from_api()
 
             if base_ref:
-                live_base_ref = f"refs/remotes/origin/{base_ref}"
+                live_base_ref = f"{LIVE_BASE_REF_PREFIX}/{base_ref}"
                 is_ancestor, _, _ = await run_command(
                     command=(
                         f"git -C {repo_dir_q} merge-base --is-ancestor "
@@ -154,6 +194,7 @@ class OwnersFileHandler:
                     log_prefix=self.log_prefix,
                     verify_stderr=False,
                     mask_sensitive=self.github_webhook.mask_sensitive,
+                    log_error=False,
                 )
                 if is_ancestor:
                     self.logger.debug(

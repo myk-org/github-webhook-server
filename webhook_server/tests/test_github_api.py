@@ -464,7 +464,7 @@ class TestGithubWebhook:
         # Add base SHA to the payload (head SHA already present)
         pull_request_payload["pull_request"]["base"]["sha"] = "base-sha-from-payload"
         pull_request_payload["pull_request"]["head"]["sha"] = "head-sha-from-payload"
-        pull_request_payload["pull_request"]["base"]["ref"] = "release-from-payload"
+        pull_request_payload["pull_request"]["base"]["ref"] = "stale-payload-branch"
 
         with (
             patch.dict(os.environ, {"WEBHOOK_SERVER_DATA_DIR": "webhook_server/tests/manifests"}),
@@ -489,8 +489,9 @@ class TestGithubWebhook:
             mock_pr = Mock()
             mock_pr.draft = False
             mock_pr.user.login = "testuser"
-            # These API values should NOT be used (payload takes priority)
-            mock_pr.base.ref = "api-base-ref-should-not-be-used"
+            # Live API ref takes priority over payload for retargeted/renamed branches
+            mock_pr.base.ref = "live-target-branch"
+            # SHA values should NOT be used (payload takes priority)
             mock_pr.base.sha = "api-base-sha-should-not-be-used"
             mock_pr.head.sha = "api-head-sha-should-not-be-used"
             mock_commit = Mock()
@@ -507,10 +508,10 @@ class TestGithubWebhook:
             ):
                 await webhook.process()
 
-                # Verify SHAs and base ref came from webhook payload, not live API
+                # SHAs come from the webhook payload; base ref comes from the live API
                 assert webhook.pr_base_sha == "base-sha-from-payload"
                 assert webhook.pr_head_sha == "head-sha-from-payload"
-                assert webhook.pr_base_ref == "release-from-payload"
+                assert webhook.pr_base_ref == "live-target-branch"
                 assert webhook.pull_request is mock_pr
 
     @pytest.mark.asyncio
@@ -2623,7 +2624,9 @@ class TestGithubWebhook:
                                 command: str, log_prefix: str, **_kwargs: object
                             ) -> tuple[bool, str, str]:
                                 del log_prefix  # unused
-                                if "checkout main" in command:
+                                # PR checkout uses `git checkout -B main refs/webhook-base/main`,
+                                # so match checkout and branch separately
+                                if "checkout" in command and "main" in command:
                                     return (False, "", "Branch not found")
                                 return (True, "", "")
 
@@ -3121,6 +3124,9 @@ class TestGithubWebhook:
                             mock_pr.base = mock_base
                             mock_pr.number = 123
 
+                            # Pre-set a stale value to verify _clone_repository uses the live base.ref
+                            gh.pr_base_ref = "stale-branch"
+
                             # Track commands executed in order
                             executed_commands: list[str] = []
 
@@ -3160,6 +3166,21 @@ class TestGithubWebhook:
                                     f"got: {base_fetch_commands[0]}"
                                 )
 
+                                # And mirrored under refs/webhook-base for the PR checkout
+                                webhook_base_refspec = "+refs/heads/release-1.0:refs/webhook-base/release-1.0"
+                                assert webhook_base_refspec in base_fetch_commands[0], (
+                                    f"Base fetch command should contain refspec '{webhook_base_refspec}', "
+                                    f"got: {base_fetch_commands[0]}"
+                                )
+
+                                # PR checkout uses the webhook-base ref, not the remote ref
+                                checkout_refspec = "checkout -B release-1.0 refs/webhook-base/release-1.0"
+                                checkout_commands = [cmd for cmd in executed_commands if checkout_refspec in cmd]
+                                assert len(checkout_commands) == 1, (
+                                    f"Expected exactly one checkout command containing '{checkout_refspec}', "
+                                    f"got: {checkout_commands}"
+                                )
+
                                 # Verify PR ref fetch command contains the expected refspec
                                 pr_refspec = "+refs/pull/123/head:refs/remotes/origin/pr/123"
                                 pr_fetch_commands = [cmd for cmd in executed_commands if pr_refspec in cmd]
@@ -3182,7 +3203,8 @@ class TestGithubWebhook:
                                     f"Commands: {executed_commands}"
                                 )
 
-                                # Base ref and PR object are stored for later live base diffing
+                                # Base ref and PR object are stored for later live base diffing;
+                                # the stale value was replaced by the live base.ref
                                 assert gh.pr_base_ref == "release-1.0"
                                 assert gh.pull_request is mock_pr
 

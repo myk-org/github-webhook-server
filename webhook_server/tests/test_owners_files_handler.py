@@ -1,5 +1,7 @@
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
@@ -38,6 +40,21 @@ def _pr_file(filename: str) -> Mock:
     file = Mock()
     file.filename = filename
     return file
+
+
+def _to_thread_inline(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run github_api_call target inline without spawning a worker thread."""
+    return func(*args, **kwargs)
+
+
+def _mock_live_pr(head_sha: str, base_ref: str, changed_files: int, number: int = 42) -> Mock:
+    """A live `PullRequest` stand-in for the get_files() fallback consistency checks."""
+    pr = Mock()
+    pr.number = number
+    pr.head.sha = head_sha
+    pr.base.ref = base_ref
+    pr.changed_files = changed_files
+    return pr
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -210,13 +227,14 @@ class TestOwnersFileHandler:
             # Verify both git commands were called in order
             assert mock_run_command.await_args_list == [
                 call(
-                    command=f"git -C {tmp_path} merge-base --is-ancestor head456def refs/remotes/origin/main",
+                    command=f"git -C {tmp_path} merge-base --is-ancestor head456def refs/webhook-base/main",
                     log_prefix="[TEST]",
                     verify_stderr=False,
                     mask_sensitive=True,
+                    log_error=False,
                 ),
                 call(
-                    command=f"git -C {tmp_path} diff --name-only refs/remotes/origin/main...head456def",
+                    command=f"git -C {tmp_path} diff --name-only refs/webhook-base/main...head456def",
                     log_prefix="[TEST]",
                     verify_stderr=False,
                     mask_sensitive=True,
@@ -234,7 +252,7 @@ class TestOwnersFileHandler:
         _git(repo, "checkout", "-b", "pr-branch")
         head_sha = _commit_file(repo, "pr_file.py", "PR rebased onto M1")
         _git(repo, "checkout", "main")
-        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(repo, "update-ref", "refs/webhook-base/main", "HEAD")
 
         _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
 
@@ -251,7 +269,7 @@ class TestOwnersFileHandler:
         head_sha = _commit_file(repo, "pr_file.py", "PR change")
         _git(repo, "checkout", "main")
         _commit_file(repo, "new_base_file.py", "base advances to M1")
-        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(repo, "update-ref", "refs/webhook-base/main", "HEAD")
 
         _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
 
@@ -268,7 +286,7 @@ class TestOwnersFileHandler:
         head_sha = _commit_file(repo, "pr_file.py", "PR change")
         _git(repo, "checkout", "main")
         _git(repo, "merge", "--no-ff", "pr-branch", "-m", "merge PR")
-        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(repo, "update-ref", "refs/webhook-base/main", "HEAD")
 
         _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
 
@@ -286,7 +304,7 @@ class TestOwnersFileHandler:
         _git(repo, "checkout", "main")
         _git(repo, "merge", "--squash", "pr-branch")
         _git(repo, "commit", "-m", "squash PR")
-        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(repo, "update-ref", "refs/webhook-base/main", "HEAD")
 
         _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
 
@@ -304,15 +322,20 @@ class TestOwnersFileHandler:
         webhook.clone_repo_dir = str(tmp_path)
         webhook.mask_sensitive = True
         pull_request = Mock()
+        pull_request.number = 42
+        pull_request.head.sha = "head456def"
+        pull_request.base.ref = "main"
         pull_request.get_files.return_value = [_pr_file("file1.py"), _pr_file("file2.py")]
         webhook.pull_request = pull_request
+        owners_file_handler.repository.get_pull.return_value = _mock_live_pr("head456def", "main", 2)
 
-        with patch(
-            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
-        ) as mock_run_command:
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
             mock_run_command.side_effect = [
                 (False, "", ""),  # merge-base --is-ancestor: not an ancestor
-                (False, "", "fatal: refs/remotes/origin/main...head456def: no merge base"),
+                (False, "", "fatal: refs/webhook-base/main...head456def: no merge base"),
             ]
 
             result = await owners_file_handler.list_changed_files()
@@ -322,8 +345,8 @@ class TestOwnersFileHandler:
         # Only the merge-base check and the three-dot diff ran; no two-dot fallback diff
         commands = [c.kwargs["command"] for c in mock_run_command.await_args_list]
         assert commands == [
-            f"git -C {tmp_path} merge-base --is-ancestor head456def refs/remotes/origin/main",
-            f"git -C {tmp_path} diff --name-only refs/remotes/origin/main...head456def",
+            f"git -C {tmp_path} merge-base --is-ancestor head456def refs/webhook-base/main",
+            f"git -C {tmp_path} diff --name-only refs/webhook-base/main...head456def",
         ]
 
     @pytest.mark.asyncio
@@ -339,12 +362,13 @@ class TestOwnersFileHandler:
         webhook.mask_sensitive = True
         webhook.pull_request = None
 
-        with patch(
-            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
-        ) as mock_run_command:
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
             mock_run_command.side_effect = [
                 (False, "", ""),  # merge-base --is-ancestor: not an ancestor
-                (False, "", "fatal: refs/remotes/origin/main...head456def: no merge base"),
+                (False, "", "fatal: refs/webhook-base/main...head456def: no merge base"),
             ]
 
             with pytest.raises(RuntimeError, match="pull_request is not set"):
@@ -390,12 +414,17 @@ class TestOwnersFileHandler:
         webhook.clone_repo_dir = str(tmp_path)
         webhook.mask_sensitive = True
         pull_request = Mock()
+        pull_request.number = 42
+        pull_request.head.sha = "head456def"
+        pull_request.base.ref = "main"
         pull_request.get_files.return_value = [_pr_file("file1.py")]
         webhook.pull_request = pull_request
+        owners_file_handler.repository.get_pull.return_value = _mock_live_pr("head456def", "main", 1)
 
-        with patch(
-            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
-        ) as mock_run_command:
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
             result = await owners_file_handler.list_changed_files()
 
         assert result == ["file1.py"]
@@ -414,12 +443,17 @@ class TestOwnersFileHandler:
         webhook.clone_repo_dir = str(tmp_path)
         webhook.mask_sensitive = True
         pull_request = Mock()
+        pull_request.number = 42
+        pull_request.head.sha = "head456def"
+        pull_request.base.ref = "main"
         pull_request.get_files.return_value = [_pr_file("file1.py")]
         webhook.pull_request = pull_request
+        owners_file_handler.repository.get_pull.return_value = _mock_live_pr("head456def", "main", 1)
 
-        with patch(
-            "webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()
-        ) as mock_run_command:
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
             mock_run_command.return_value = (True, "", "")  # merge-base --is-ancestor: ancestor
 
             result = await owners_file_handler.list_changed_files()
@@ -429,8 +463,124 @@ class TestOwnersFileHandler:
         # Only the merge-base check ran; no diff against an empty base
         commands = [c.kwargs["command"] for c in mock_run_command.await_args_list]
         assert commands == [
-            f"git -C {tmp_path} merge-base --is-ancestor head456def refs/remotes/origin/main",
+            f"git -C {tmp_path} merge-base --is-ancestor head456def refs/webhook-base/main",
         ]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_pr_base_ref_collision_with_pr_ref(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """A base ref named pr/123 must diff against refs/webhook-base/pr/123 even when the PR head
+        fetch overwrote refs/remotes/origin/pr/123."""
+        repo = tmp_path
+        m0 = _init_git_repo(repo)
+        _commit_file(repo, "new_base_file.py", "base advances to M1", branch="main")
+        m1 = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "-b", "pr-branch")
+        head_sha = _commit_file(repo, "pr_file.py", "PR change")
+        _git(repo, "checkout", "main")
+        # The live base ref tracks M1 under refs/webhook-base; the PR #123 head fetch
+        # clobbers refs/remotes/origin/pr/123
+        _git(repo, "update-ref", "refs/webhook-base/pr/123", m1)
+        _git(repo, "update-ref", "refs/remotes/origin/pr/123", head_sha)
+
+        _set_pr_refs(owners_file_handler, repo, base_sha=m0, head_sha=head_sha)
+        owners_file_handler.github_webhook.pr_base_ref = "pr/123"
+
+        assert await owners_file_handler.list_changed_files() == ["pr_file.py"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_truncated_raises(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """A truncated get_files() result (fewer files than the live PR reports) must raise, not return partial data."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.number = 42
+        pull_request.head.sha = "head456def"
+        pull_request.base.ref = "main"
+        pull_request.get_files.return_value = [_pr_file("file1.py"), _pr_file("file2.py")]
+        webhook.pull_request = pull_request
+        owners_file_handler.repository.get_pull.return_value = _mock_live_pr("head456def", "main", 3500)
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
+            mock_run_command.side_effect = [
+                (False, "", ""),  # merge-base --is-ancestor: not an ancestor
+                (False, "", "fatal: refs/webhook-base/main...head456def: no merge base"),
+            ]
+
+            with pytest.raises(RuntimeError, match="truncated file list"):
+                await owners_file_handler.list_changed_files()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_head_changed_raises(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """A live PR head that moved past the webhook head SHA during get_files() must raise."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.number = 42
+        pull_request.head.sha = "head456def"
+        pull_request.base.ref = "main"
+        pull_request.get_files.return_value = [_pr_file("file1.py")]
+        webhook.pull_request = pull_request
+        owners_file_handler.repository.get_pull.return_value = _mock_live_pr("newer_sha", "main", 1)
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
+            mock_run_command.side_effect = [
+                (False, "", ""),  # merge-base --is-ancestor: not an ancestor
+                (False, "", "fatal: refs/webhook-base/main...head456def: no merge base"),
+            ]
+
+            with pytest.raises(RuntimeError, match="changed during GitHub API get_files"):
+                await owners_file_handler.list_changed_files()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_base_changed_raises(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """A live PR base that moved away from the webhook base ref during get_files() must raise."""
+        webhook = owners_file_handler.github_webhook
+        webhook.pr_base_ref = "main"
+        webhook.pr_base_sha = "base123abc"
+        webhook.pr_head_sha = "head456def"
+        webhook.clone_repo_dir = str(tmp_path)
+        webhook.mask_sensitive = True
+        pull_request = Mock()
+        pull_request.number = 42
+        pull_request.head.sha = "head456def"
+        pull_request.base.ref = "main"
+        pull_request.get_files.return_value = [_pr_file("file1.py")]
+        webhook.pull_request = pull_request
+        owners_file_handler.repository.get_pull.return_value = _mock_live_pr("head456def", "release-2.0", 1)
+
+        with (
+            patch("asyncio.to_thread", side_effect=_to_thread_inline),
+            patch("webhook_server.libs.handlers.owners_files_handler.run_command", new=AsyncMock()) as mock_run_command,
+        ):
+            mock_run_command.side_effect = [
+                (False, "", ""),  # merge-base --is-ancestor: not an ancestor
+                (False, "", "fatal: refs/webhook-base/main...head456def: no merge base"),
+            ]
+
+            with pytest.raises(RuntimeError, match="changed during GitHub API get_files"):
+                await owners_file_handler.list_changed_files()
 
     def test_validate_owners_content_valid(self, owners_file_handler: OwnersFileHandler) -> None:
         """Test _validate_owners_content with valid content."""
