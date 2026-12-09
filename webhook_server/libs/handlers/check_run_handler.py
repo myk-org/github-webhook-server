@@ -24,6 +24,7 @@ from webhook_server.utils.constants import (
     CONVENTIONAL_TITLE_STR,
     FAILURE_STR,
     IN_PROGRESS_STR,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
     PYTHON_MODULE_INSTALL_STR,
     QUEUED_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
@@ -316,14 +317,6 @@ class CheckRunHandler:
         with contextlib.suppress(OSError):
             os.close(lock_fd)
 
-    def acquire_pr_merge_lock(self, pr_number: int) -> int | None:
-        """Acquire the per-PR merge lock shared by auto-merge and `/merge`."""
-        return self._acquire_automerge_lock(self._get_automerge_lock_path(pr_number=pr_number))
-
-    def release_pr_merge_lock(self, lock_fd: int) -> None:
-        """Release the per-PR merge lock acquired by `acquire_pr_merge_lock`."""
-        self._release_automerge_lock(lock_fd)
-
     def is_server_check_run(self, check_run: CheckRun) -> bool:
         """Return True if the check run was created by this server's GitHub App.
 
@@ -385,6 +378,13 @@ class CheckRunHandler:
         )
 
         if check_run_name == CAN_BE_MERGED_STR:
+            if _check_run.get("external_id") == MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID:
+                self.logger.debug(
+                    f"{self.log_prefix} Skipping auto-merge for manual /merge {CAN_BE_MERGED_STR} check run"
+                )
+                if self.ctx:
+                    self.ctx.complete_step("check_run_handler")
+                return False
             if getattr(self, "labels_handler", None) and pull_request and check_run_conclusion == SUCCESS_STR:
                 if await self.labels_handler.label_exists_in_pull_request(
                     label=AUTOMERGE_LABEL_STR, pull_request=pull_request
@@ -537,7 +537,12 @@ class CheckRunHandler:
         """
         await self.set_check_run_status(check_run=name, status=IN_PROGRESS_STR)
 
-    async def set_check_success(self, name: str, output: CheckRunOutput | None = None) -> bool:
+    async def set_check_success(
+        self,
+        name: str,
+        output: CheckRunOutput | None = None,
+        external_id: str | None = None,
+    ) -> bool:
         """Set check run to success.
 
         Generic method for setting any check run (built-in or custom) to success status.
@@ -545,11 +550,16 @@ class CheckRunHandler:
         Args:
             name: The name of the check run (e.g., TOX_STR, PRE_COMMIT_STR, or custom check name)
             output: Optional output dictionary with title, summary, and text fields
+            external_id: Optional GitHub check run external_id tag
 
         Returns:
             True if the success check run write succeeded; False if the writer fell back to
             publishing a failure check run after a rejected success write.
         """
+        if external_id is not None:
+            return await self.set_check_run_status(
+                check_run=name, conclusion=SUCCESS_STR, output=output, external_id=external_id
+            )
         return await self.set_check_run_status(check_run=name, conclusion=SUCCESS_STR, output=output)
 
     async def set_check_failure(self, name: str, output: CheckRunOutput | None = None) -> None:
@@ -569,6 +579,7 @@ class CheckRunHandler:
         status: str = "",
         conclusion: str = "",
         output: CheckRunOutput | None = None,
+        external_id: str | None = None,
     ) -> bool:
         kwargs: dict[str, Any] = {"name": check_run, "head_sha": self.github_webhook.last_commit.sha}
 
@@ -581,6 +592,9 @@ class CheckRunHandler:
 
         if output:
             kwargs["output"] = output
+
+        if external_id is not None:
+            kwargs["external_id"] = external_id
 
         msg: str = f"{self.log_prefix} check run {check_run} status: {status or conclusion}"
 

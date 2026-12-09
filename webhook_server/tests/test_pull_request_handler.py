@@ -27,6 +27,7 @@ from webhook_server.utils.constants import (
     HAS_CONFLICTS_LABEL_STR,
     HOLD_LABEL_STR,
     LGTM_BY_LABEL_PREFIX,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
     NEEDS_REBASE_LABEL_STR,
     TOX_STR,
     VERIFIED_LABEL_STR,
@@ -2204,7 +2205,7 @@ class TestPullRequestHandler:
     async def test_check_if_can_be_merged_returns_false_when_set_check_success_falls_back(
         self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
     ) -> None:
-        """check_if_can_be_merged returns False and removes label if set_check_success fell back to failure."""
+        """check_if_can_be_merged returns False without adding or deleting the label if set_check_success falls back."""
         with (
             self._can_be_merged_patch_context(
                 pull_request_handler,
@@ -2220,7 +2221,72 @@ class TestPullRequestHandler:
             result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
             assert result is False
             mock_set_success.assert_awaited_once_with(name=CAN_BE_MERGED_STR)
-            mocks["remove_label"].assert_awaited_once_with(pull_request=mock_pull_request, label=CAN_BE_MERGED_STR)
+            mocks["add_label"].assert_not_awaited()
+            mocks["remove_label"].assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_skip_automerge_sets_external_id(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """check_if_can_be_merged(skip_automerge=True) tags the success check run with external_id."""
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ) as mocks,
+            patch.object(
+                pull_request_handler.check_run_handler,
+                "set_check_success",
+                new=AsyncMock(return_value=True),
+            ) as mock_set_success,
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(
+                pull_request=mock_pull_request, skip_automerge=True
+            )
+            assert result is True
+            mock_set_success.assert_awaited_once_with(
+                name=CAN_BE_MERGED_STR, external_id=MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+            )
+            mocks["add_label"].assert_awaited_once_with(pull_request=mock_pull_request, label=CAN_BE_MERGED_STR)
+
+    @pytest.mark.asyncio
+    async def test_check_if_can_be_merged_fetches_labels_after_mergeable_poll(
+        self, pull_request_handler: PullRequestHandler, mock_pull_request: Mock
+    ) -> None:
+        """Labels (e.g. hold) added while GitHub computes mergeability are observed because polling runs first."""
+        call_order: list[str] = []
+
+        async def _poll_mergeable(*, pull_request: PullRequest) -> bool:
+            call_order.append("mergeable")
+            return True
+
+        async def _fetch_labels(*, pull_request: PullRequest) -> list[str]:
+            call_order.append("labels")
+            return [HOLD_LABEL_STR]
+
+        with (
+            self._can_be_merged_patch_context(
+                pull_request_handler,
+                mock_pull_request,
+                required_conversation_resolution=False,
+            ) as mocks,
+            patch.object(pull_request_handler, "_get_definitive_mergeable", new=AsyncMock(side_effect=_poll_mergeable)),
+            patch.object(
+                pull_request_handler.labels_handler,
+                "pull_request_labels_names",
+                new=AsyncMock(side_effect=_fetch_labels),
+            ),
+            patch.object(
+                pull_request_handler.labels_handler,
+                "wip_or_hold_labels_exists",
+                return_value="Hold label exists\n",
+            ),
+        ):
+            result = await pull_request_handler.check_if_can_be_merged(pull_request=mock_pull_request)
+            assert result is False
+            assert call_order == ["mergeable", "labels"]
+            mocks["set_check_failure"].assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_check_if_can_be_merged_refreshes_pending_mergeable_state(

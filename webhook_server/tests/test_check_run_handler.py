@@ -21,6 +21,7 @@ from webhook_server.utils.constants import (
     CONVENTIONAL_TITLE_STR,
     FAILURE_STR,
     IN_PROGRESS_STR,
+    MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID,
     PRE_COMMIT_STR,
     PYTHON_MODULE_INSTALL_STR,
     QUEUED_STR,
@@ -1690,6 +1691,36 @@ class TestCheckRunHandler:
             assert in_progress_checks == []
 
     @pytest.mark.asyncio
+    async def test_required_check_in_progress_ignores_foreign_server_owned_check(
+        self, check_run_handler: CheckRunHandler
+    ) -> None:
+        """Foreign in-progress runs named like server-owned checks are ignored; server runs are reported."""
+        mock_pull_request = Mock()
+
+        foreign_tox = Mock(spec=CheckRun)
+        foreign_tox.name = TOX_STR
+        foreign_tox.status = IN_PROGRESS_STR
+        foreign_tox.app = Mock(id=99999)
+
+        server_verified = Mock(spec=CheckRun)
+        server_verified.name = VERIFIED_LABEL_STR
+        server_verified.status = IN_PROGRESS_STR
+        server_verified.app = Mock(id=12345)
+
+        with patch.object(check_run_handler, "all_required_status_checks", return_value=[TOX_STR, VERIFIED_LABEL_STR]):
+            msg, in_progress_checks = await check_run_handler.required_check_in_progress(
+                mock_pull_request, [foreign_tox]
+            )
+            assert msg == ""
+            assert in_progress_checks == []
+
+            msg_server, in_progress_server = await check_run_handler.required_check_in_progress(
+                mock_pull_request, [foreign_tox, server_verified]
+            )
+            assert VERIFIED_LABEL_STR in msg_server
+            assert in_progress_server == [VERIFIED_LABEL_STR]
+
+    @pytest.mark.asyncio
     async def test_required_check_failed_or_no_status_missing_required_check(
         self, check_run_handler: CheckRunHandler
     ) -> None:
@@ -2169,6 +2200,36 @@ class TestCheckRunHandler:
             1
         ].kwargs
         assert fallback_kwargs["conclusion"] == FAILURE_STR
+
+    @pytest.mark.asyncio
+    async def test_set_check_success_passes_external_id_when_provided(self, check_run_handler: CheckRunHandler) -> None:
+        """set_check_success forwards external_id to create_check_run when explicitly set."""
+        check_run_handler.github_webhook.repository_by_github_app.create_check_run = Mock(return_value=None)
+
+        with patch("asyncio.to_thread", new=_inline_to_thread):
+            result = await check_run_handler.set_check_success(
+                name=CAN_BE_MERGED_STR, external_id=MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+            )
+
+        assert result is True
+        kwargs = check_run_handler.github_webhook.repository_by_github_app.create_check_run.call_args.kwargs
+        assert kwargs["external_id"] == MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+        assert kwargs["conclusion"] == SUCCESS_STR
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_skips_automerge_for_manual_merge_check_run(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge skips can-be-merged check runs tagged with MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["external_id"] = MANUAL_MERGE_CHECK_RUN_EXTERNAL_ID
+
+        with patch("asyncio.to_thread", side_effect=_inline_to_thread):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_pull_request.merge.assert_not_called()
+        mock_pull_request.update.assert_not_called()
 
 
 class TestCheckRunRepositoryCloning:
