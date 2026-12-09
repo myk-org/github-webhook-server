@@ -51,7 +51,7 @@ class TestGithubApiCall:
             pytest.param(GithubException(status=504, data={"message": "Gateway Timeout"}), id="http-504"),
             pytest.param(RequestsConnectionError("Connection refused"), id="connection-error"),
             pytest.param(MaxRetryError(pool=Mock(), url="https://api.github.com"), id="max-retry-error"),
-            pytest.param(ResponseError("too many 500 error responses"), id="response-error"),
+            pytest.param(ResponseError("connection reset by peer"), id="response-error"),
             pytest.param(Exception("Got 500 error responses from server"), id="msg-500-error-responses"),
             pytest.param(Exception("Max retries exceeded with url: /repos/org/repo"), id="msg-max-retries"),
         ],

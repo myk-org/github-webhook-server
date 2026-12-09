@@ -482,21 +482,42 @@ class TestUserChecksLabelsAndBranchProtectionRules:
                 mock_label.edit.assert_not_called()
 
     @pytest.mark.parametrize(
-        ("override", "expected"),
+        ("global_bp", "repo_bp", "expected"),
         [
-            pytest.param({}, DEFAULT_BRANCH_PROTECTION, id="defaults"),
+            pytest.param(None, None, DEFAULT_BRANCH_PROTECTION, id="defaults"),
+            pytest.param(
+                {"strict": False},
+                None,
+                {**DEFAULT_BRANCH_PROTECTION, "strict": False},
+                id="global-only",
+            ),
             pytest.param(
                 {"strict": False, "required_approving_review_count": 2},
-                {**DEFAULT_BRANCH_PROTECTION, "strict": False, "required_approving_review_count": 2},
-                id="custom-override",
+                {"strict": True, "required_approving_review_count": 1},
+                {**DEFAULT_BRANCH_PROTECTION, "strict": True, "required_approving_review_count": 1},
+                id="repo-overrides-global",
             ),
         ],
     )
-    def test_get_repo_branch_protection_rules(self, override: dict[str, Any], expected: dict[str, Any]) -> None:
-        mock_config = Mock()
-        mock_config.get_value.return_value = override
+    def test_get_repo_branch_protection_rules(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        global_bp: dict[str, Any] | None,
+        repo_bp: dict[str, Any] | None,
+        expected: dict[str, Any],
+    ) -> None:
+        monkeypatch.setenv("WEBHOOK_SERVER_DATA_DIR", str(tmp_path))
+        repo_cfg: dict[str, Any] = {"name": "org/test-repo"}
+        if repo_bp is not None:
+            repo_cfg["branch-protection"] = repo_bp
+        root_cfg: dict[str, Any] = {"repositories": {"test-repo": repo_cfg}}
+        if global_bp is not None:
+            root_cfg["branch-protection"] = global_bp
+        (tmp_path / "config.yaml").write_text(yaml.dump(root_cfg))
 
-        assert get_repo_branch_protection_rules(mock_config) == expected
+        config = Config(repository="test-repo")
+        assert get_repo_branch_protection_rules(config) == expected
 
 
 class TestSetRepositoriesSettings:
@@ -1168,6 +1189,9 @@ class TestRepositoryAndWebhookSettings:
         repository, resolved_api, api_user = get_repository_api("test-repo")
 
         assert (repository, resolved_api, api_user) == ("test-repo", github_api, "test-user")
+        mock_config_class.assert_called_once_with(
+            repository="test-repo", logger=mock_config_class.call_args.kwargs["logger"]
+        )
         mock_get_api.assert_called_once_with(config=mock_config, repository_name="test-repo")
 
     @pytest.mark.parametrize(

@@ -2009,6 +2009,31 @@ class TestGetApiUsers:
         return hook
 
     @pytest.mark.asyncio
+    async def test_get_api_users_probes_uncached_token(self) -> None:
+        """Cache-miss healthy token calls probe_token() via real validate_token() and returns its login."""
+        hook = self._mock_hook()
+        api = Mock()
+        api.get_user.return_value = Mock(login="uncached-user", id=42)
+        api.rate_limiting = (4500, 5000)
+
+        with (
+            patch("asyncio.to_thread", new=_inline_to_thread),
+            patch(
+                "webhook_server.libs.github_api.get_apis_and_tokes_from_config",
+                return_value=[(api, "uncached-token")],
+            ),
+        ):
+            users = await GithubWebhook.get_api_users(hook)
+
+        assert users == ["uncached-user"]
+        api.get_rate_limit.assert_called_once()
+        api.get_user.assert_called_once()
+        cached = helpers_module._token_probe_cache.get("uncached-token")
+        assert cached is not None
+        assert cached.login == "uncached-user"
+        assert cached.remaining == 4500
+
+    @pytest.mark.asyncio
     async def test_get_api_users_warm_cache_returns_login_without_core_budget(self) -> None:
         """Per-webhook validation authenticates via GET /rate_limit without spending GET /user budget."""
         hook = self._mock_hook()

@@ -198,6 +198,9 @@ class TestOwnersFileHandler:
         assert result == owners_file_handler
         owners_file_handler._ensure_initialized()
         assert owners_file_handler.changed_files == ["file1.py", "file2.py"]
+        assert owners_file_handler.all_repository_approvers_and_reviewers == {
+            ".": {"approvers": ["user1"], "reviewers": ["user2"]}
+        }
         assert owners_file_handler.all_repository_approvers == ["user1"]
         assert owners_file_handler.all_repository_reviewers == ["user2"]
         assert owners_file_handler.all_pull_request_approvers == ["user1"]

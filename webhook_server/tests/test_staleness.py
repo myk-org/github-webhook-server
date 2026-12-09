@@ -3,11 +3,42 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from webhook_server.utils.staleness import MergeCheckDebouncer, is_stale_for_pr
+
+
+async def _wait_for_event_or_fail(
+    event: asyncio.Event,
+    watched_tasks: list[asyncio.Task[Any]],
+    *,
+    timeout: float = 5.0,
+) -> None:
+    """Wait until *event* is set, failing immediately if a watched task exits early or times out."""
+    waiter = asyncio.create_task(event.wait())
+    try:
+        done, _ = await asyncio.wait(
+            [waiter, *watched_tasks],
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise TimeoutError("Timed out waiting for debounce sleep event")
+        if not event.is_set():
+            for task in watched_tasks:
+                if task.done():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+                    raise AssertionError("Scheduled debounce task completed before entering sleep")
+            raise AssertionError("Debounce wait exited before event was set")
+    finally:
+        if not waiter.done():
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
 
 
 class TestIsStaleForPr:
@@ -86,7 +117,7 @@ class TestMergeCheckDebouncer:
                     log_prefix="[TEST]",
                 )
             )
-            await sleep_started.wait()
+            await _wait_for_event_or_fail(sleep_started, [task])
             callback.assert_not_awaited()
             assert seen_delays == [0.3]
 
@@ -129,7 +160,7 @@ class TestMergeCheckDebouncer:
             ]
             # Let all 3 schedule() calls run and cancel predecessors before releasing the final sleep
             await real_sleep(0)
-            await last_sleeping.wait()
+            await _wait_for_event_or_fail(last_sleeping, [tasks[-1]])
             release_last.set()
             await asyncio.gather(*tasks)
 
@@ -190,7 +221,7 @@ class TestMergeCheckDebouncer:
             schedule_task = asyncio.create_task(
                 debouncer.schedule("org/test-repo", 42, callback, logger=logger, log_prefix="[TEST]")
             )
-            await sleep_started.wait()
+            await _wait_for_event_or_fail(sleep_started, [schedule_task])
 
             internal_task = debouncer._pending.get(("org/test-repo", 42))
             assert internal_task is not None
