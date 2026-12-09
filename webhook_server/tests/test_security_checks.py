@@ -13,6 +13,7 @@ from webhook_server.libs.handlers.owners_files_handler import OwnersFileHandler
 from webhook_server.libs.handlers.pull_request_handler import PullRequestHandler
 from webhook_server.libs.handlers.runner_handler import RunnerHandler
 from webhook_server.utils.constants import (
+    BUILTIN_CHECK_NAMES,
     COMMAND_SECURITY_OVERRIDE_STR,
     DEFAULT_SUSPICIOUS_PATHS,
     GITHUB_WEB_FLOW_LOGIN,
@@ -409,7 +410,7 @@ class TestSecurityChecks:
                 for c in mock_api_call.call_args_list
                 if len(c.args) > 1 and isinstance(c.args[1], str) and "Auto-merge blocked" in c.args[1]
             ]
-            assert bool(comment_calls) is expect_blocked
+            assert len(comment_calls) == (1 if expect_blocked else 0)
             if expect_blocked:
                 assert ".github/workflows/ci.yml" in comment_calls[0].args[1]
 
@@ -418,7 +419,7 @@ class TestSecurityChecks:
                 for c in mock_api_call.call_args_list
                 if len(c.args) > 0 and c.args[0] == mock_pull_request.disable_automerge
             ]
-            assert bool(disable_calls) is expect_disable
+            assert len(disable_calls) == (1 if expect_disable else 0)
 
     @pytest.mark.parametrize(
         ("suspicious_paths_cfg", "expected"),
@@ -470,6 +471,13 @@ class TestSecurityChecks:
             checks = await check_run_handler.all_required_status_checks(pull_request=mock_pull_request)
             assert (SECURITY_SUSPICIOUS_PATHS_STR in checks) is expect_paths
             assert (SECURITY_COMMITTER_IDENTITY_STR in checks) is expect_identity
+
+    def test_security_check_names_reserved_in_builtins(self) -> None:
+        """Public security check names stay pinned and reserved in BUILTIN_CHECK_NAMES."""
+        assert SECURITY_SUSPICIOUS_PATHS_STR == "security-suspicious-paths"
+        assert SECURITY_COMMITTER_IDENTITY_STR == "security-committer-identity"
+        assert SECURITY_SUSPICIOUS_PATHS_STR in BUILTIN_CHECK_NAMES
+        assert SECURITY_COMMITTER_IDENTITY_STR in BUILTIN_CHECK_NAMES
 
 
 class TestSecurityOverrideCommand:

@@ -339,13 +339,18 @@ class TestLabelsHandler:
         labels_handler.repository.get_label = Mock(return_value=mock_label)
 
         with (
-            patch.object(labels_handler, "label_exists_in_pull_request", new_callable=AsyncMock, return_value=False),
-            patch.object(labels_handler, "wait_for_label", new_callable=AsyncMock, return_value=True),
+            patch("webhook_server.libs.handlers.labels_handler.TimeoutWatch") as mock_timeout,
+            patch("asyncio.sleep", new_callable=AsyncMock),
+            patch.object(
+                labels_handler, "label_exists_in_pull_request", new_callable=AsyncMock, side_effect=[False, True]
+            ) as mock_exists,
         ):
+            mock_timeout.return_value.remaining_time.side_effect = [10, 0]
             assert await labels_handler._add_label(mock_pull_request, static_label) is True
             labels_handler.repository.get_label.assert_called_once_with(static_label)
             mock_label.edit.assert_called_once()
             mock_pull_request.add_to_labels.assert_called_once_with(static_label)
+            assert mock_exists.await_count == 2
 
     @pytest.mark.asyncio
     async def test_add_label_creates_missing_repo_label_and_propagates_errors(
@@ -356,11 +361,12 @@ class TestLabelsHandler:
 
         with (
             patch.object(labels_handler, "label_exists_in_pull_request", new_callable=AsyncMock, return_value=False),
-            patch.object(labels_handler, "wait_for_label", new_callable=AsyncMock, return_value=True),
+            patch.object(labels_handler, "wait_for_label", new_callable=AsyncMock, return_value=True) as mock_wait,
         ):
             assert await labels_handler._add_label(mock_pull_request, "dynamic-label") is True
             labels_handler.repository.create_label.assert_called_once()
             mock_pull_request.add_to_labels.assert_called_once_with("dynamic-label")
+            mock_wait.assert_awaited_once_with(pull_request=mock_pull_request, label="dynamic-label", exists=True)
 
         # Propagates create_label error (fail-fast)
         labels_handler.repository.create_label = Mock(side_effect=RuntimeError("Create failed"))
@@ -405,6 +411,25 @@ class TestLabelsHandler:
     ) -> None:
         if remove_exc:
             mock_pull_request.remove_from_labels.side_effect = remove_exc
+        if exists and remove_exc is None and wait_exc is None:
+            # Drive the real wait_for_label polling loop for both success and timeout paths
+            exists_sequence = [True, False] if wait_return else [True, True]
+            with (
+                patch("webhook_server.libs.handlers.labels_handler.TimeoutWatch") as mock_timeout,
+                patch("asyncio.sleep", new_callable=AsyncMock),
+                patch.object(
+                    labels_handler,
+                    "label_exists_in_pull_request",
+                    new_callable=AsyncMock,
+                    side_effect=exists_sequence,
+                ) as mock_exists,
+            ):
+                mock_timeout.return_value.remaining_time.side_effect = [10, 0]
+                assert await labels_handler._remove_label(mock_pull_request, "test-label") is expected
+                assert mock_exists.await_count == 2
+                mock_pull_request.remove_from_labels.assert_called_once_with("test-label")
+            return
+
         wait_mock = AsyncMock(side_effect=wait_exc) if wait_exc else AsyncMock(return_value=wait_return)
         with (
             patch.object(labels_handler, "label_exists_in_pull_request", new_callable=AsyncMock, return_value=exists),
@@ -413,6 +438,8 @@ class TestLabelsHandler:
             assert await labels_handler._remove_label(mock_pull_request, "test-label") is expected
             if expect_remove_call:
                 mock_pull_request.remove_from_labels.assert_called_once_with("test-label")
+                if remove_exc is None:
+                    wait_mock.assert_awaited_once_with(pull_request=mock_pull_request, label="test-label", exists=False)
             else:
                 mock_pull_request.remove_from_labels.assert_not_called()
 

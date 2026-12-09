@@ -594,6 +594,8 @@ class TestCheckRunHandler:
         huge_fail_res = check_run_handler.get_check_run_text("", huge_fail)
         assert "failure section truncated:" in huge_fail_res
         assert huge_fail_res.count("VERDICT-LINE") == 1
+        detail = next(line for line in huge_fail_res.splitlines() if line.startswith("failure detail "))
+        assert huge_fail_res.count(detail) == 1
         assert len(huge_fail_res.encode("utf-8")) <= 65535
 
         # Prefers FAILURES over early generic 'error:' and over pytest progress line
@@ -623,11 +625,12 @@ class TestCheckRunHandler:
         assert exp_text.index("disk quota exceeded") < 1500 and "0 bytes free" in exp_text
         assert "disk quota exceeded" in exp_sum and "0 bytes free" in exp_sum
 
-        # Bare FAILED line without section header anchors near top
+        # Bare FAILED line without section header anchors near top, and outranks a later generic error:
         bare = (
             "\n".join(f"step {i} ok" for i in range(4000))
             + "\nFAILED - the diagnosis is right here\n"
-            + "\n".join(f"noise {i}" for i in range(4000))
+            + "\n".join(f"detail {i} " + "z" * 60 for i in range(3000))
+            + "\nerror: cleanup also reported a problem\nexit status 1\n"
         )
         bare_res = check_run_handler.get_check_run_text("", bare)
         assert bare_res.index("FAILED - the diagnosis is right here") < 1500

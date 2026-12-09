@@ -151,7 +151,7 @@ class TestIssueCommentHandler:
             started.append(command)
             if len(started) == 3:
                 all_started.set()
-            await all_started.wait()
+            await asyncio.wait_for(all_started.wait(), timeout=1.0)
             if command == "approved":
                 raise ValueError("Simulated error in approved")
             completed.append(command)
@@ -696,9 +696,10 @@ class TestIssueCommentHandler:
             assert mock_reaction.await_count == (1 if expect_executed else 0)
             assert mock_pr.create_issue_comment.called is expect_block_comment
             if expect_block_comment:
-                assert (
-                    f"Command `/{command}` is not allowed on draft PRs" in mock_pr.create_issue_comment.call_args[0][0]
-                )
+                comment_body = mock_pr.create_issue_comment.call_args[0][0]
+                assert f"Command `/{command}` is not allowed on draft PRs" in comment_body
+                for allowed_cmd in draft_config or []:
+                    assert allowed_cmd in comment_body
             if not expect_executed:
                 mock_add.assert_not_awaited()
                 mock_check.assert_not_awaited()
@@ -1456,12 +1457,14 @@ class TestIssueCommentHandler:
         get_branch_kw = {} if branch_exists else {"side_effect": Exception("Branch not found")}
         with (
             patch("asyncio.to_thread", side_effect=_inline_to_thread),
-            patch.object(issue_comment_handler.repository, "get_branch", **get_branch_kw),
+            patch.object(issue_comment_handler.repository, "get_branch", **get_branch_kw) as mock_get_branch,
             patch.object(issue_comment_handler.labels_handler, "_add_label", new_callable=AsyncMock) as mock_add,
         ):
             await issue_comment_handler.process_cherry_pick_command(
                 pull_request=mock_pr, command_args=command_args, reviewed_user="test-user"
             )
+            for branch in command_args.split():
+                mock_get_branch.assert_any_call(branch)
             assert mock_add.await_count == len(expected_added)
             assert {c.kwargs["label"] for c in mock_add.await_args_list} == {
                 f"{CHERRY_PICK_LABEL_PREFIX}{b}" for b in expected_added
