@@ -2341,6 +2341,102 @@ class TestCheckRunHandler:
         mock_release.assert_called_once_with(790)
         mock_pull_request.merge.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_pins_event_head_sha(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """Auto-merge passes sha=head_sha from the check_run payload so a concurrent push cannot slip in."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "verified-head-sha"
+        mock_pull_request.merged = False
+        mock_pull_request.merge.return_value = Mock(merged=True)
+
+        with patch("asyncio.to_thread", side_effect=_inline_to_thread):
+            result = await check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request)
+
+        assert result is False
+        mock_pull_request.merge.assert_called_once_with(merge_method="squash", sha="verified-head-sha")
+
+    @pytest.mark.asyncio
+    async def test_process_pull_request_check_run_webhook_data_automerge_newer_commit_not_dropped_during_manual_wait(
+        self, check_run_handler: CheckRunHandler, mock_pull_request: Mock
+    ) -> None:
+        """An older auto-merge waiting on the manual lock does not hold the auto-merge lock and drop a newer commit."""
+        self._configure_automerge(check_run_handler, mock_pull_request)
+        check_run_handler.hook_data["check_run"]["head_sha"] = "old-sha"
+
+        newer_webhook = Mock()
+        newer_webhook.config = check_run_handler.github_webhook.config
+        newer_webhook.logger = Mock()
+        newer_webhook.log_prefix = "[TEST-NEW]"
+        newer_webhook.repository = check_run_handler.github_webhook.repository
+        newer_webhook.repository_full_name = check_run_handler.github_webhook.repository_full_name
+        newer_webhook.github_app_id = "12345"
+        newer_webhook.ctx = None
+        newer_run = Mock(spec=CheckRun)
+        newer_run.name = CAN_BE_MERGED_STR
+        newer_run.conclusion = SUCCESS_STR
+        newer_run.id = 200
+        newer_run.app = Mock(id=12345)
+        newer_webhook.last_commit = Mock(sha="new-sha", get_check_runs=Mock(return_value=[newer_run]))
+        newer_webhook.hook_data = {
+            "action": "completed",
+            "check_run": {
+                "name": CAN_BE_MERGED_STR,
+                "status": "completed",
+                "conclusion": SUCCESS_STR,
+                "head_sha": "new-sha",
+            },
+        }
+        newer_handler = CheckRunHandler(newer_webhook)
+        newer_handler.labels_handler = check_run_handler.labels_handler
+
+        mock_pull_request.head.sha = "new-sha"
+        mock_pull_request.merged = False
+        mock_pull_request.merge.return_value = Mock(merged=True)
+
+        manual_fd, _ = await check_run_handler.acquire_manual_merge_lock(pr_number=42)
+        assert manual_fd is not None
+        orig_sleep = asyncio.sleep
+        both_waiting = asyncio.Event()
+        waiters = 0
+        manual_released = False
+
+        async def _fast_sleep(_delay: float) -> None:
+            nonlocal waiters
+            waiters += 1
+            if waiters >= 2:
+                both_waiting.set()
+            await orig_sleep(0)
+
+        async def _release_when_both_waiting() -> None:
+            nonlocal manual_released
+            await both_waiting.wait()
+            check_run_handler.release_manual_merge_lock(manual_fd)
+            manual_released = True
+
+        release_task = asyncio.create_task(_release_when_both_waiting())
+        try:
+            with (
+                patch("asyncio.to_thread", side_effect=_inline_to_thread),
+                patch("webhook_server.libs.handlers.check_run_handler.asyncio.sleep", side_effect=_fast_sleep),
+            ):
+                await asyncio.gather(
+                    check_run_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request),
+                    newer_handler.process_pull_request_check_run_webhook_data(pull_request=mock_pull_request),
+                )
+        finally:
+            if not release_task.done():
+                release_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await release_task
+            else:
+                await release_task
+            if not manual_released:
+                check_run_handler.release_manual_merge_lock(manual_fd)
+
+        mock_pull_request.merge.assert_called_once_with(merge_method="squash", sha="new-sha")
+
 
 class TestCheckRunRepositoryCloning:
     """Test suite for check_run repository cloning optimization.

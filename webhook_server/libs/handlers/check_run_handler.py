@@ -445,49 +445,49 @@ class CheckRunHandler:
                 if await self.labels_handler.label_exists_in_pull_request(
                     label=AUTOMERGE_LABEL_STR, pull_request=pull_request
                 ):
+                    # Wait for any in-flight manual /merge BEFORE acquiring the auto-merge lock
+                    # so a newer commit's green check_run webhook is not discarded as a duplicate
+                    # while an older commit's auto-merge is waiting on /merge.
                     try:
-                        lock_path = self._get_automerge_lock_path(pr_number=pull_request.number)
-                        lock_fd = self._acquire_automerge_lock(lock_path)
+                        manual_lock_fd, manual_waited = await self.acquire_manual_merge_lock(
+                            pr_number=pull_request.number
+                        )
                     except OSError:
                         self.logger.exception(
-                            f"{self.log_prefix} Failed to acquire auto-merge lock for pull request "
+                            f"{self.log_prefix} Failed to acquire manual-merge lock for pull request "
                             f"#{pull_request.number}"
                         )
                         if self.ctx:
                             self.ctx.complete_step("check_run_handler")
                         return False
 
-                    if lock_fd is None:
+                    if manual_lock_fd is None:
                         self.logger.info(
-                            f"{self.log_prefix} Auto-merge already in progress for pull request "
-                            f"#{pull_request.number}, skipping"
+                            f"{self.log_prefix} Manual /merge still in progress for pull request "
+                            f"#{pull_request.number}, skipping auto-merge"
                         )
                         if self.ctx:
                             self.ctx.complete_step("check_run_handler")
                         return False
 
-                    manual_lock_fd: int | None = None
+                    lock_fd: int | None = None
                     try:
-                        # Wait for any in-flight manual /merge to finish so an untagged
-                        # can-be-merged event from a concurrent evaluation cannot squash-merge
-                        # out from under /merge's configured merge method and SHA pin.
                         try:
-                            manual_lock_fd, manual_waited = await self.acquire_manual_merge_lock(
-                                pr_number=pull_request.number
-                            )
+                            lock_path = self._get_automerge_lock_path(pr_number=pull_request.number)
+                            lock_fd = self._acquire_automerge_lock(lock_path)
                         except OSError:
                             self.logger.exception(
-                                f"{self.log_prefix} Failed to acquire manual-merge lock for pull request "
+                                f"{self.log_prefix} Failed to acquire auto-merge lock for pull request "
                                 f"#{pull_request.number}"
                             )
                             if self.ctx:
                                 self.ctx.complete_step("check_run_handler")
                             return False
 
-                        if manual_lock_fd is None:
+                        if lock_fd is None:
                             self.logger.info(
-                                f"{self.log_prefix} Manual /merge still in progress for pull request "
-                                f"#{pull_request.number}, skipping auto-merge"
+                                f"{self.log_prefix} Auto-merge already in progress for pull request "
+                                f"#{pull_request.number}, skipping"
                             )
                             if self.ctx:
                                 self.ctx.complete_step("check_run_handler")
@@ -506,10 +506,10 @@ class CheckRunHandler:
                                     self.ctx.complete_step("check_run_handler")
                                 return False
 
+                            event_head_sha = _check_run.get("head_sha")
                             if manual_waited:
                                 # State may have changed while waiting for the manual /merge lock:
                                 # revalidate head SHA, automerge label, and latest server verdict.
-                                event_head_sha = _check_run.get("head_sha")
                                 if event_head_sha:
                                     current_head_sha = await github_api_call(
                                         lambda: pull_request.head.sha,
@@ -551,9 +551,14 @@ class CheckRunHandler:
                                         self.ctx.complete_step("check_run_handler")
                                     return False
 
+                            # Pin to the event's head SHA when present so GitHub rejects with 409
+                            # if a newer unverified commit was pushed before the merge lands.
+                            merge_kwargs: dict[str, Any] = {"merge_method": "squash"}
+                            if event_head_sha:
+                                merge_kwargs["sha"] = event_head_sha
                             merge_status = await github_api_call(
                                 pull_request.merge,
-                                merge_method="squash",
+                                **merge_kwargs,
                                 logger=self.logger,
                                 log_prefix=self.log_prefix,
                             )
@@ -631,9 +636,9 @@ class CheckRunHandler:
                             self.ctx.complete_step("check_run_handler")
                         return False
                     finally:
-                        if manual_lock_fd is not None:
-                            self.release_manual_merge_lock(manual_lock_fd)
-                        self._release_automerge_lock(lock_fd)
+                        if lock_fd is not None:
+                            self._release_automerge_lock(lock_fd)
+                        self.release_manual_merge_lock(manual_lock_fd)
 
             else:
                 self.logger.debug(f"{self.log_prefix} check run is {CAN_BE_MERGED_STR}, skipping")

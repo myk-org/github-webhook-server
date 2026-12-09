@@ -46,13 +46,18 @@ from webhook_server.utils.constants import (
     VERIFIED_LABEL_STR,
     WIP_STR,
 )
-from webhook_server.utils.github_retry import github_api_call
+from webhook_server.utils.github_retry import (
+    ThreadInFlightTracker,
+    bind_thread_tracker,
+    github_api_call,
+    reset_thread_tracker,
+)
 
 if TYPE_CHECKING:
     from webhook_server.libs.github_api import GithubWebhook
     from webhook_server.utils.context import WebhookContext
 
-_background_tasks: set[asyncio.Task[Any]] = set()
+_background_tasks: set[asyncio.Task[None]] = set()
 
 # Commands whose only accepted argument is exactly "cancel"; anything else is refused.
 _NO_ARGUMENT_COMMANDS: frozenset[str] = frozenset({
@@ -708,6 +713,11 @@ class IssueCommentHandler:
             )
             return
 
+        # Track in-flight github_api_call executor threads so cancellation during shutdown
+        # holds manual_lock_fd until the synchronous request finishes and releases it the
+        # instant that thread exits (neither releasing prematurely nor leaking until process exit).
+        lock_tracker = ThreadInFlightTracker(lambda: self.check_run_handler.release_manual_merge_lock(manual_lock_fd))
+        tracker_token = bind_thread_tracker(lock_tracker)
         try:
             if waited_for_lock:
                 # A previous /merge finished while we waited; return silently if the PR is now merged.
@@ -813,41 +823,13 @@ class IssueCommentHandler:
                 # Pin the merge to the head SHA whose check runs were validated: GitHub rejects
                 # the merge with 409 if the PR head has moved since, so commits pushed after the
                 # can-be-merged evaluation can never be merged under a stale green run.
-                # Shield the merge task and defer lock release until it actually completes so
-                # cancellation during shutdown never releases the lock while the HTTP merge
-                # request is still executing in its worker thread.
-                merge_task: asyncio.Task[Any] = asyncio.create_task(
-                    github_api_call(
-                        pull_request.merge,
-                        merge_method=self.github_webhook.merge_command_method,
-                        sha=last_commit_sha,
-                        logger=self.logger,
-                        log_prefix=self.log_prefix,
-                    )
+                merge_status = await github_api_call(
+                    pull_request.merge,
+                    merge_method=self.github_webhook.merge_command_method,
+                    sha=last_commit_sha,
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
                 )
-                _background_tasks.add(merge_task)
-                merge_lock_fd = manual_lock_fd
-                manual_lock_fd = None
-                released = False
-
-                def _release_once() -> None:
-                    nonlocal released
-                    if not released:
-                        released = True
-                        self.check_run_handler.release_manual_merge_lock(merge_lock_fd)
-
-                def _on_merge_done(task: asyncio.Task[Any]) -> None:
-                    _background_tasks.discard(task)
-                    if not task.cancelled():
-                        task.exception()
-                        _release_once()
-
-                merge_task.add_done_callback(_on_merge_done)
-                try:
-                    merge_status = await asyncio.shield(merge_task)
-                finally:
-                    if merge_task.done() and not merge_task.cancelled():
-                        _release_once()
 
                 # A 200 response can still carry merged=false — treat that as a failure instead of
                 # reporting success just because no exception was raised.
@@ -919,8 +901,8 @@ class IssueCommentHandler:
                     log_prefix=self.log_prefix,
                 )
         finally:
-            if manual_lock_fd is not None:
-                self.check_run_handler.release_manual_merge_lock(manual_lock_fd)
+            reset_thread_tracker(tracker_token)
+            lock_tracker.mark_caller_done()
 
     @staticmethod
     def _normalized_login(user: str) -> str:
