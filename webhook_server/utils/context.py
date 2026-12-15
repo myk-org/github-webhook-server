@@ -235,8 +235,8 @@ class WebhookContext:
         # Filter out verbose fields on success
         filtered_data = data.copy()
         if is_success:
-            for field in verbose_fields:
-                filtered_data.pop(field, None)
+            for field_name in verbose_fields:
+                filtered_data.pop(field_name, None)
 
         self.workflow_steps[step_name].update({
             "status": "completed",
