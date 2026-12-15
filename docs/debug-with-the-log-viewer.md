@@ -170,7 +170,7 @@ Use this order when the server is busy:
 
 Token-selection lines carry the delivery ID, so concurrent deliveries can be told apart:
 
-```
+```text
 Get API and tokens for repository myk-org/repo [3f0c9a2e-7b41-4d8e-9a10-2c5b8e6f1d33]
 [myakove-bot] API rate limit: 4873 of 5000
 [deadlock1bot] API rate limit: 4582 of 5000
@@ -181,7 +181,7 @@ Every configured token is probed and the one with the highest enforced remaining
 
 Per-delivery spend appears when the delivery completes:
 
-```
+```text
 API spend: myakove-bot 3 API calls (initial: 4999, remaining: 4996, reset in 3595s)
 ```
 

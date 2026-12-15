@@ -165,7 +165,7 @@ The controller rejects `limit > 50000` with `413` ("Result set too large"), even
 
 Response headers:
 
-```
+```http
 content-type: application/json
 content-disposition: attachment; filename=webhook_logs_20240115_143025.json
 ```
@@ -238,7 +238,7 @@ Only parameter: `hook_id`, the delivery ID.
 
 Data source, in order:
 
-1. **JSON summaries first.** `_stream_json_log_entries()` scans `webhooks_*.json` for a `type: "webhook_summary"` entry whose `hook_id` matches. That entry is the serialized `WebhookContext` (see [context](#hook-id-and-the-workflow-context)), and `_transform_json_entry_to_timeline()` reshapes it.
+1. **JSON summaries first.** `_stream_json_log_entries()` scans `webhooks_*.json` for a `type: "webhook_summary"` entry whose `hook_id` matches. That entry is the serialized `WebhookContext` (see [context](#hook_id-and-the-workflow-context)), and `_transform_json_entry_to_timeline()` reshapes it.
 2. **Text log fallback.** If no JSON entry matches — or the JSON path raises **any** `HTTPException`, including `500 Malformed log entry` — `get_workflow_steps()` re-reads the text `.log` files and reconstructs the timeline from `logger.step` lines. This path also recovers `token_spend`, falling back to parsing it out of the message text.
 
 Response from the JSON path:

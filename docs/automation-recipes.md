@@ -53,7 +53,7 @@ Default prefixes: `.claude/`, `.vscode/`, `.cursor/`, `.devcontainer/`, `.pi/`, 
 
 A maintainer can clear the block with a PR comment:
 
-```
+```text
 /security-override
 ```
 
@@ -102,7 +102,7 @@ repositories:
 
 Re-run a check on an open PR:
 
-```
+```text
 /retest lint
 ```
 
