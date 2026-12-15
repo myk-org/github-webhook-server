@@ -46,17 +46,17 @@ See `docs/` for architecture and configuration reference docs.
 
 **Decide whether the change needs docs, edit `docs/<slug>.md` if it does, and stop there.** Anything user-visible does: new/renamed/removed config keys or events, changed defaults or log output, new CLI flags, changed API responses, new behaviour operators must know about. A refactor with no observable difference does not.
 
-**Do not run `pi-docsite` in a PR, and never commit its output.** `.github/workflows/docs-guard.yml` fails any PR that adds, modifies or renames a generated path (deletions are allowed). The build is global — `search-index.json` and `llms-full.txt` are computed from every page — so a committed build makes any two docs PRs conflict in bytes they never authored. The `docs.yml` Action builds from source after merge; there is no in-PR idempotence check to run because there is no in-PR build.
+**Validate with `uvx pi-docsite@latest --check`, and never commit generated build output.** `--check` validates every `docs/*.md` file and `docs/nav.json` in memory without writing files. `.github/workflows/docs-guard.yml` fails any PR that adds, modifies or renames a generated path (deletions are allowed). The build is global — `search-index.json` and `llms-full.txt` are computed from every page — so a committed build makes any two docs PRs conflict in bytes they never authored. The `docs.yml` Action builds from source after merge.
 
 **A branch cut before the migration still carries the removed files.** Its next sync with main conflicts on `docs/*.html`, `docs/assets/**`, `docs/llms*.txt`, `docs/search-index.json`. Resolve those by deleting them (`git rm -r <path>`) — never by regenerating: regenerating re-creates the conflict you are resolving, and the guard then fails the PR for adding a generated path.
 
-- Local preview only (output is gitignored, so nothing lands in a commit): `uvx pi-docsite==4.18.0 --docs-dir docs --tagline "Keep GitHub pull requests moving with automated checks, approvals, labels, cherry-picks, and release workflows."` then serve `docs/` over HTTP (e.g. `uv run python -m http.server -d docs 8000`). Open the `.html` over HTTP, not `file://` — the sidebar and search need it. Delete the output afterwards (`git clean -fdX docs/`) so a later `git status` stays honest.
-- Renderer changes reach the site only through a deliberate pin bump: `.github/workflows/docs.yml` runs a pinned `pi-docsite` (an unpinned release could replace the live site with no commit to review). To pick up a new renderer version, bump the version in `docs.yml` and in the local-preview command above, in one PR.
+- Local preview only (output is gitignored, so nothing lands in a commit): `uvx pi-docsite@latest --docs-dir docs --tagline "Keep GitHub pull requests moving with automated checks, approvals, labels, cherry-picks, and release workflows."` then serve `docs/` over HTTP (e.g. `uv run python -m http.server -d docs 8000`). Open the `.html` over HTTP, not `file://` — the sidebar and search need it. Delete the output afterwards (`git clean -fdX docs/`) so a later `git status` stays honest.
+- `.github/workflows/docs.yml` always runs `uvx pi-docsite@latest` (unpinned) so Pages builds automatically pick up the latest `pi-docsite` release. Never pin a `pi-docsite` version in workflows, docs, or configs.
 - `--project-name` and `--repo-url` are derived from the git remote — only the tagline needs repeating. Nothing is vendored and no docs build dependency is committed.
 
 Markdown rules that the renderer depends on:
 - Every file starts with exactly one H1 — it becomes the page title and the sidebar label
-- Every file has balanced ``` fences. A file whose first code block is missing its opening fence shifts every later block and corrupts the whole page
+- Every file has balanced ``` fences and every fenced code block declares a language tag (e.g. `bash`, `yaml`, `text`). Run `uvx pi-docsite@latest --check` to validate.
 - Use `| tables |` for tabular data; tables inside a code fence render as raw text
 - Cross-link other pages by slug: `[label](other-page.html)`
 
