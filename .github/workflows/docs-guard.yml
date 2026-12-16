@@ -100,11 +100,12 @@ jobs:
       - name: Validate docs with pi-docsite --check
         run: |
           set -euo pipefail
-          # Extract only docs/ from the PR head into an isolated temp directory so no
-          # executable or config file from the PR (pyproject.toml, uv.toml, scripts, etc.)
-          # is ever checked out or read in a pull_request_target workflow.
+          # Extract only docs/ from the PR head into an isolated temp directory using raw git
+          # blobs (never git archive, which honors PR-controlled .gitattributes like export-ignore)
+          # so no executable or config file from the PR is ever checked out or read in a
+          # pull_request_target workflow.
           head_sha="$(git rev-parse --verify FETCH_HEAD)"
-          if ! git rev-parse --verify -q "${head_sha}:docs" >/dev/null; then
+          if [ "$(git cat-file -t "${head_sha}:docs" 2>/dev/null || true)" != "tree" ]; then
             echo "::error::PR head does not contain a docs/ directory."
             exit 1
           fi
@@ -113,13 +114,17 @@ jobs:
           tree_file="${tmp_dir}/docs-tree"
           git ls-tree -r -z "${head_sha}" -- docs > "$tree_file"
           while IFS= read -r -d '' entry; do
-            mode="${entry%% *}"
-            if [ "$mode" != "100644" ] && [ "$mode" != "100755" ]; then
-              echo "::error::Only regular files are allowed under docs/: ${entry#*$'\t'}"
+            meta="${entry%%$'\t'*}"
+            rel_path="${entry#*$'\t'}"
+            read -r mode obj_type obj_sha <<< "$meta"
+            if [ "$obj_type" != "blob" ] || { [ "$mode" != "100644" ] && [ "$mode" != "100755" ]; }; then
+              echo "::error::Only regular files are allowed under docs/: ${rel_path}"
               exit 1
             fi
+            dest="${tmp_dir}/${rel_path}"
+            mkdir -p -- "${dest%/*}"
+            git cat-file blob "${obj_sha}" > "$dest"
           done < "$tree_file"
-          git archive "${head_sha}" -- docs | tar -x -C "$tmp_dir"
           (
             cd "$tmp_dir"
             uvx --no-config pi-docsite@latest --check --docs-dir docs
