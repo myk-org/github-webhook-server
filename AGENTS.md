@@ -7,7 +7,7 @@
 - Test: `uv run --group tests pytest -n auto`
 - Test + coverage: `uv run --group tests pytest -n auto --cov=webhook_server`
 - Schema tests: `uv run pytest webhook_server/tests/test_config_schema.py -v`
-- Lint + static checks: `uvx prek run --all-files` (covers ruff, ruff-format, mypy, flake8, gitleaks, detect-secrets, eslint — the only supported way to run them)
+- Lint + static checks: `uvx prek run --all-files` (covers ruff, ruff-format, mypy, flake8, gitleaks, detect-secrets, eslint, pi-docsite-check — the only supported way to run them)
 - CI gate: `uvx tox` (runs the `unittests` and `unused-code` environments — this is what CI actually runs; `uvx` needs no install. Plain `tox` works if you have it globally)
 - Full verify: `uvx prek run --all-files && uvx tox`
 - Docs: edit `docs/*.md` only — never build or commit the site in a PR (see [Documentation](#documentation))
@@ -46,7 +46,7 @@ See `docs/` for architecture and configuration reference docs.
 
 **Decide whether the change needs docs, edit `docs/<slug>.md` if it does, and stop there.** Anything user-visible does: new/renamed/removed config keys or events, changed defaults or log output, new CLI flags, changed API responses, new behaviour operators must know about. A refactor with no observable difference does not.
 
-**Validate with `uvx pi-docsite@latest --check`, and never commit generated build output.** `--check` validates every `docs/*.md` file and `docs/nav.json` in memory without writing files. `.github/workflows/docs-guard.yml` fails any PR that adds, modifies or renames a generated path (deletions are allowed). The build is global — `search-index.json` and `llms-full.txt` are computed from every page — so a committed build makes any two docs PRs conflict in bytes they never authored. The `docs.yml` Action builds from source after merge.
+**Validate with `uvx pi-docsite@latest --check --docs-dir docs`, and never commit generated build output.** `--check` validates every `docs/*.md` file and `docs/nav.json` in memory without writing files. Local pre-commit (`pi-docsite-check` in `.pre-commit-config.yaml`) runs it on `docs/*.md` and `docs/*.json`, and `.github/workflows/docs-guard.yml` runs both the generated-docs diff guard (deletions are allowed) and `pi-docsite --check` on every PR. The build is global — `search-index.json` and `llms-full.txt` are computed from every page — so a committed build makes any two docs PRs conflict in bytes they never authored. The `docs.yml` Action builds from source after merge.
 
 **A branch cut before the migration still carries the removed files.** Its next sync with main conflicts on `docs/*.html`, `docs/assets/**`, `docs/llms*.txt`, `docs/search-index.json`. Resolve those by deleting them (`git rm -r <path>`) — never by regenerating: regenerating re-creates the conflict you are resolving, and the guard then fails the PR for adding a generated path.
 
