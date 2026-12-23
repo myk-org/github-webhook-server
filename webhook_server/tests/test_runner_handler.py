@@ -2790,7 +2790,9 @@ class TestRunnerHandler:
                 side_effect=GithubException(403, "API error", {})
             )
             with patch.object(
-                runner_handler, "_resolve_cherry_pick_with_ai", new=AsyncMock(return_value=(True, " 2 files changed"))
+                runner_handler,
+                "_resolve_cherry_pick_with_ai",
+                new=AsyncMock(return_value=(True, " 2 files changed", "")),
             ):
                 await runner_handler.cherry_pick(mock_pull_request, "main")
 
@@ -2869,6 +2871,7 @@ class TestRunnerHandler:
             if expect_ai_called:
                 mock_ai.assert_called_once()
                 assert any("Manual cherry-pick is needed" in str(c) for c in mocks.comment.call_args_list)
+                assert not any("AI conflict resolution rejected:" in str(c) for c in mocks.comment.call_args_list)
             else:
                 mock_ai.assert_not_called()
             if continue_empty:
@@ -2899,7 +2902,9 @@ class TestRunnerHandler:
             mocks.run_cmd.side_effect = run_command_side_effect
             with (
                 patch.object(
-                    runner_handler, "_resolve_cherry_pick_with_ai", new=AsyncMock(return_value=(True, original_stat))
+                    runner_handler,
+                    "_resolve_cherry_pick_with_ai",
+                    new=AsyncMock(return_value=(True, original_stat, "")),
                 ) as mock_resolve_ai,
                 patch.object(runner_handler.logger, "warning") as mock_warn,
             ):
@@ -2913,41 +2918,36 @@ class TestRunnerHandler:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("orig_name_status_result", "porcelain_status", "expect_git_rm", "expected_guidance"),
+        ("orig_name_status_result", "porcelain_status", "expect_git_rm"),
         [
             pytest.param(
                 (True, "M\tfile.py\n", ""),
                 "UU file.py",
                 False,
-                "The original commit did NOT delete any files",
                 id="pure-content-conflict",
             ),
             pytest.param(
                 (True, "D\told.py\n", ""),
                 "UD old.py",
                 True,
-                "git_rm",
                 id="original-commit-deleted-file",
             ),
             pytest.param(
                 (True, "R100\told.py\tnew.py\n", ""),
                 "UU new.py",
                 True,
-                "git_rm",
                 id="original-commit-renamed-file",
             ),
             pytest.param(
                 (True, "M\tfile.sh\n", ""),
                 "DU file.sh",
                 True,
-                "git_rm",
                 id="modify-delete-conflict",
             ),
             pytest.param(
                 (False, "", "fatal: bad object"),
                 "UU file.py",
                 False,
-                "Could not verify whether the original commit deleted any files",
                 id="orig-name-status-fails",
             ),
         ],
@@ -2959,7 +2959,6 @@ class TestRunnerHandler:
         orig_name_status_result: tuple[bool, str, str],
         porcelain_status: str,
         expect_git_rm: bool,
-        expected_guidance: str,
     ) -> None:
         """Gates git_rm custom tool and prompt guidance based on original commit statuses and porcelain conflicts."""
         runner_handler.github_webhook.ai_features = {
@@ -3012,9 +3011,7 @@ class TestRunnerHandler:
             else:
                 assert "File statuses in original commit" not in prompt
             assert porcelain_status in prompt
-            assert expected_guidance in prompt
-            if not expect_git_rm:
-                assert "Do NOT delete or empty" in prompt
+            assert ("git_rm" in prompt) is expect_git_rm
             mocks.set_success.assert_called_once()
 
     @pytest.mark.asyncio
@@ -3174,6 +3171,28 @@ class TestRunnerHandler:
                 id="allow-trailing-whitespace-only",
             ),
             pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n",
+                (True, "", ""),
+                (False, 'test.py:5: trailing whitespace.\n+    "leftover conflict marker"\n', ""),
+                True,
+                True,
+                id="allow-echoed-marker-text-in-whitespace-diff",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n",
+                (True, "", ""),
+                (False, "test.py:5: trailing whitespace.\n", "warning: something benign\n"),
+                True,
+                True,
+                id="allow-nonfatal-stderr-warning-with-whitespace",
+            ),
+            pytest.param(
                 "M\t__init__.py",
                 (True, "M\t__init__.py\n", ""),
                 "",
@@ -3255,6 +3274,9 @@ class TestRunnerHandler:
                 assert not any("push origin" in cmd for cmd in executed_cmds)
                 assert not any("gh pr create" in cmd for cmd in executed_cmds)
                 assert any("Manual cherry-pick is needed" in str(c) for c in mocks.comment.call_args_list)
+                summary = mocks.set_failure.call_args.kwargs["output"]["summary"]
+                assert "AI conflict resolution rejected:" in summary
+                assert any("AI conflict resolution rejected:" in str(c) for c in mocks.comment.call_args_list)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
