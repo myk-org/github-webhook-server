@@ -2584,7 +2584,8 @@ Your team can configure additional types in the repository settings.
 
         rc, name_status_out, _ = await run_command(
             command=(
-                f"{git_cmd} -c core.quotePath=false show --first-parent -m --format= --name-status -M {commit_hash}"
+                f"{git_cmd} -c core.quotePath=false show "
+                f"--diff-merges=first-parent --format= --name-status -M {commit_hash}"
             ),
             log_prefix=self.log_prefix,
             redact_secrets=[github_token],
@@ -2767,7 +2768,9 @@ Your team can configure additional types in the repository settings.
         Returns None when validation passes, or a concise rejection reason string on failure.
         """
         rc, resolved_name_status, err = await run_command(
-            command=f"{git_cmd} -c core.quotePath=false show --first-parent -m --format= --name-status -M HEAD",
+            command=(
+                f"{git_cmd} -c core.quotePath=false show --diff-merges=first-parent --format= --name-status -M HEAD"
+            ),
             log_prefix=self.log_prefix,
             redact_secrets=[github_token],
             mask_sensitive=self.github_webhook.mask_sensitive,

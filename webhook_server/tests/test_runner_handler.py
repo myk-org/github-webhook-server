@@ -2970,9 +2970,9 @@ class TestRunnerHandler:
         async def run_command_side_effect(command: str, **kwargs: Any) -> tuple[bool, str, str]:
             if "cherry-pick abc123" in command:
                 return (False, "", "CONFLICT (content): Merge conflict")
-            if "show --first-parent -m --format= --name-status -M" in command and command.endswith(" abc123"):
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" abc123"):
                 return orig_name_status_result
-            if "show --first-parent -m --format= --name-status -M" in command and command.endswith(" HEAD"):
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" HEAD"):
                 return orig_name_status_result if orig_name_status_result[0] else (True, "M\tfile.py\n", "")
             if "status --porcelain" in command:
                 return (True, f"{porcelain_status}\n", "")
@@ -3228,9 +3228,9 @@ class TestRunnerHandler:
         async def run_command_side_effect(command: str, **kwargs: Any) -> tuple[bool, str, str]:
             if "cherry-pick abc123" in command:
                 return (False, "", "CONFLICT (content): Merge conflict")
-            if "show --first-parent -m --format= --name-status -M" in command and command.endswith(" abc123"):
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" abc123"):
                 return (True, f"{orig_name_status}\n", "")
-            if "show --first-parent -m --format= --name-status -M" in command and command.endswith(" HEAD"):
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" HEAD"):
                 return head_name_status_result
             if "status --porcelain" in command:
                 return (True, "UU test.py\n", "")
