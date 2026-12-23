@@ -151,6 +151,69 @@ def _count_files_changed(stat_output: str) -> int:
     return 0
 
 
+_UNMERGED_STATUS_CODES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+_DELETE_CONFLICT_CODES = frozenset({"DD", "UD", "DU"})
+_CONFLICT_MARKER_RE = re.compile(r"^[^:\n]+:\d+:\s*leftover conflict marker\b", re.MULTILINE | re.IGNORECASE)
+_GIT_FATAL_STDERR_RE = re.compile(r"^(?:fatal|error):", re.MULTILINE | re.IGNORECASE)
+
+
+def _escape_code_fence(text: str) -> str:
+    """Escape triple backticks so repo-controlled text cannot create or break out of code fences in the prompt."""
+    return text.replace("```", "'''")
+
+
+def _parse_name_status(output: str) -> tuple[set[str], set[str]]:
+    """Parse git --name-status output into (deleted_paths, content_paths).
+
+    Renames (R) record the old path as deleted and the new path in content_paths;
+    A, M, and T paths are recorded in content_paths.
+    """
+    deleted_paths: set[str] = set()
+    content_paths: set[str] = set()
+    for line in output.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        status = parts[0]
+        if status == "D":
+            deleted_paths.add(parts[1])
+        elif status.startswith("R"):
+            deleted_paths.add(parts[1])
+            if len(parts) >= 3:
+                content_paths.add(parts[2])
+        elif status in {"A", "M", "T"}:
+            content_paths.add(parts[1])
+    return deleted_paths, content_paths
+
+
+def _parse_unmerged_status(porcelain_output: str) -> tuple[list[str], bool]:
+    """Parse git status --porcelain output for unmerged entries and delete conflicts."""
+    conflicted_entries: list[str] = []
+    has_delete_conflict = False
+    for line in porcelain_output.splitlines():
+        if len(line) >= 4 and line[:2] in _UNMERGED_STATUS_CODES:
+            code = line[:2]
+            conflicted_entries.append(f"{code} {line[3:]}")
+            if code in _DELETE_CONFLICT_CODES:
+                has_delete_conflict = True
+    return conflicted_entries, has_delete_conflict
+
+
+def _parse_zero_size_blobs(ls_tree_output: str) -> set[str]:
+    """Parse git ls-tree -l output and return paths of zero-byte blobs."""
+    zero_blobs: set[str] = set()
+    for line in ls_tree_output.splitlines():
+        if "\t" not in line:
+            continue
+        meta, path = line.split("\t", 1)
+        meta_parts = meta.split()
+        if len(meta_parts) >= 4 and meta_parts[1] == "blob" and meta_parts[3] == "0":
+            zero_blobs.add(path)
+    return zero_blobs
+
+
 class RunnerHandler:
     def __init__(self, github_webhook: GithubWebhook, owners_file_handler: OwnersFileHandler | None = None):
         self.github_webhook = github_webhook
@@ -2462,7 +2525,7 @@ Your team can configure additional types in the repository settings.
         commit_hash: str,
         target_branch: str,
         pr_title: str,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str, str]:
         """Attempt to resolve cherry-pick conflicts using AI.
 
         Args:
@@ -2473,23 +2536,24 @@ Your team can configure additional types in the repository settings.
             target_branch: The branch being cherry-picked onto.
 
         Returns:
-            Tuple of (success, original_diff_stat). The diff stat is passed to
-            _verify_cherry_pick_scope to avoid a redundant subprocess call.
+            Tuple of (success, original_diff_stat, rejection_reason). The diff stat
+            is passed to _verify_cherry_pick_scope to avoid a redundant subprocess call.
+            rejection_reason is non-empty when post-resolution safety guards reject the AI result.
         """
         ai_config = self.github_webhook.ai_features
         if not ai_config:
             self.logger.debug(f"{self.log_prefix} AI cherry-pick conflict resolution not enabled")
-            return False, ""
+            return False, "", ""
 
         cherry_pick_ai_config = ai_config.get("resolve-cherry-pick-conflicts-with-ai")
         if not isinstance(cherry_pick_ai_config, dict) or not cherry_pick_ai_config.get("enabled"):
             self.logger.debug(f"{self.log_prefix} AI cherry-pick conflict resolution not enabled")
-            return False, ""
+            return False, "", ""
 
         ai_result = get_ai_config(ai_config)
         if not ai_result:
             self.logger.debug(f"{self.log_prefix} AI features not fully configured (missing provider/model)")
-            return False, ""
+            return False, "", ""
 
         ai_provider, ai_model = ai_result
 
@@ -2518,22 +2582,89 @@ Your team can configure additional types in the repository settings.
         else:
             commit_diff_stat = commit_diff_stat.strip()
 
+        rc, name_status_out, _ = await run_command(
+            command=(
+                f"{git_cmd} -c core.quotePath=false show "
+                f"--diff-merges=first-parent --format= --name-status -M {commit_hash}"
+            ),
+            log_prefix=self.log_prefix,
+            redact_secrets=[github_token],
+            mask_sensitive=self.github_webhook.mask_sensitive,
+        )
+        original_name_status_ok = rc
+        if not rc:
+            self.logger.warning(f"{self.log_prefix} Could not retrieve commit name-status for AI context")
+            original_name_status = ""
+            original_deleted_files: set[str] = set()
+        else:
+            original_name_status = name_status_out.strip()
+            original_deleted_files, _ = _parse_name_status(original_name_status)
+
+        rc, porcelain_out, _ = await run_command(
+            command=f"{git_cmd} -c core.quotePath=false status --porcelain",
+            log_prefix=self.log_prefix,
+            redact_secrets=[github_token],
+            mask_sensitive=self.github_webhook.mask_sensitive,
+        )
+        if not rc:
+            self.logger.warning(f"{self.log_prefix} Could not retrieve git status for AI context")
+            conflicted_entries: list[str] = []
+            has_delete_conflict = False
+        else:
+            conflicted_entries, has_delete_conflict = _parse_unmerged_status(porcelain_out)
+
+        allow_git_rm = bool(original_deleted_files) or has_delete_conflict
+        custom_tool_names = ["git_diff", "git_log", "git_show", "git_status"]
+        if allow_git_rm:
+            custom_tool_names.append("git_rm")
+
         system_prompt = (
             "You are an expert software engineer. Resolve git cherry-pick merge conflicts "
             "preserving the intent of the original commit."
         )
 
+        name_status_section = (
+            "**File statuses in original commit "
+            "(`M`=modified, `A`=added, `D`=deleted, `R`=renamed, `T`=type changed):**\n"
+            f"```\n{_escape_code_fence(original_name_status)}\n```\n\n"
+            if original_name_status
+            else ""
+        )
+        conflicted_section = (
+            "**Conflicted files:**\n```\n" + _escape_code_fence("\n".join(conflicted_entries)) + "\n```\n\n"
+            if conflicted_entries
+            else ""
+        )
+        if allow_git_rm:
+            deletion_guidance = (
+                "If the original commit DELETED a file (or a modify/delete conflict requires keeping a deletion), "
+                "use git_rm to remove it — do NOT empty the file content. "
+                "Never delete or empty files that were only modified."
+            )
+        elif original_name_status_ok:
+            deletion_guidance = (
+                "The original commit did NOT delete any files. Do NOT delete or empty any conflicted files — "
+                "resolve the conflict by editing the conflicted hunks."
+            )
+        else:
+            deletion_guidance = (
+                "Could not verify whether the original commit deleted any files. Do NOT delete or empty any "
+                "conflicted files — resolve the conflict by editing the conflicted hunks."
+            )
+
         prompt = (
             "This repository has cherry-pick merge conflicts that need to be resolved.\n\n"
             f"**Original commit:** `{commit_hash}`\n"
-            f"**Commit message:** {commit_message}\n"
+            f"**Commit message:** {_escape_code_fence(commit_message)}\n"
             f"**Cherry-picking onto branch:** `{target_branch}`\n"
-            f"**PR title:** {pr_title}\n\n"
-            f"**Files changed in original commit:**\n```\n{commit_diff_stat}\n```\n\n"
+            f"**PR title:** {_escape_code_fence(pr_title)}\n\n"
+            f"**Files changed in original commit:**\n```\n{_escape_code_fence(commit_diff_stat)}\n```\n\n"
+            f"{name_status_section}"
+            f"{conflicted_section}"
             "Resolve all conflicts. The goal is to apply the original commit's changes "
             "onto the target branch. Use the available tools to inspect the original commit "
             "diff, read the conflicted files, and edit them to resolve conflicts.\n\n"
-            "If the original commit DELETED a file, use git_rm to remove it — do NOT empty the file content."
+            f"{deletion_guidance}"
         )
 
         self.logger.info(f"{self.log_prefix} Attempting AI conflict resolution with {ai_provider}/{ai_model}")
@@ -2549,16 +2680,14 @@ Your team can configure additional types in the repository settings.
                 timeout_minutes=timeout_minutes,
                 system_prompt=system_prompt,
                 tools=["read", "edit", "write", "grep", "find", "ls"],
-                custom_tools=_build_custom_tools(
-                    worktree_path, ["git_diff", "git_log", "git_show", "git_status", "git_rm"]
-                ),
+                custom_tools=_build_custom_tools(worktree_path, custom_tool_names),
             )
 
             if not ai_call_result.success:
                 self.logger.warning(
                     f"{self.log_prefix} AI conflict resolution failed: {ai_call_result.error or ai_call_result.text}"
                 )
-                return False, ""
+                return False, "", ""
 
             self.logger.info(f"{self.log_prefix} AI conflict resolution completed, finalizing cherry-pick")
 
@@ -2571,7 +2700,20 @@ Your team can configure additional types in the repository settings.
             )
             if not rc:
                 self.logger.error(f"{self.log_prefix} Failed to stage AI-resolved files: {err}")
-                return False, commit_diff_stat
+                return False, commit_diff_stat, ""
+
+            rc_unmerged, unmerged_out, err_unmerged = await run_command(
+                command=f"{git_cmd} ls-files -u",
+                log_prefix=self.log_prefix,
+                redact_secrets=[github_token],
+                mask_sensitive=self.github_webhook.mask_sensitive,
+            )
+            if not rc_unmerged or any("\t" in line for line in unmerged_out.splitlines()):
+                self.logger.error(
+                    f"{self.log_prefix} Unmerged index entries check failed after AI resolution: "
+                    f"{err_unmerged or unmerged_out.strip()}"
+                )
+                return False, commit_diff_stat, "AI cherry-pick resolution left unmerged index entries"
 
             # Check if cherry-pick is still in progress (it may have auto-completed
             # after staging resolved files, e.g. for modify/delete conflicts)
@@ -2591,19 +2733,127 @@ Your team can configure additional types in the repository settings.
                 )
                 if not rc:
                     self.logger.error(f"{self.log_prefix} cherry-pick --continue failed after AI resolution: {err}")
-                    return False, commit_diff_stat
+                    return False, commit_diff_stat, ""
             else:
                 if err_check and "needed a single revision" not in err_check.lower():
                     self.logger.error(f"{self.log_prefix} Unexpected CHERRY_PICK_HEAD check error: {err_check}")
-                    return False, commit_diff_stat
+                    return False, commit_diff_stat, ""
                 self.logger.info(f"{self.log_prefix} Cherry-pick already completed after staging resolved files")
 
+            rejection_reason = await self._validate_ai_cherry_pick_result(
+                git_cmd=git_cmd,
+                github_token=github_token,
+                commit_hash=commit_hash,
+                original_deleted_files=original_deleted_files,
+            )
+            if rejection_reason:
+                return False, commit_diff_stat, rejection_reason
+
             self.logger.info(f"{self.log_prefix} AI successfully resolved cherry-pick conflicts")
-            return True, commit_diff_stat
+            return True, commit_diff_stat, ""
 
         except Exception:
             self.logger.exception(f"{self.log_prefix} AI conflict resolution failed unexpectedly")
-            return False, ""
+            return False, "", ""
+
+    async def _validate_ai_cherry_pick_result(
+        self,
+        git_cmd: str,
+        github_token: str,
+        commit_hash: str,
+        original_deleted_files: set[str],
+    ) -> str | None:
+        """Validate the AI-resolved cherry-pick commit against destructive changes or conflict markers.
+
+        Returns None when validation passes, or a concise rejection reason string on failure.
+        """
+        rc, resolved_name_status, err = await run_command(
+            command=(
+                f"{git_cmd} -c core.quotePath=false show --diff-merges=first-parent --format= --name-status -M HEAD"
+            ),
+            log_prefix=self.log_prefix,
+            redact_secrets=[github_token],
+            mask_sensitive=self.github_webhook.mask_sensitive,
+        )
+        if not rc:
+            self.logger.error(f"{self.log_prefix} Failed to inspect resolved cherry-pick commit: {err}")
+            return "Failed to inspect resolved cherry-pick commit"
+
+        resolved_deleted_files, resolved_content_files = _parse_name_status(resolved_name_status)
+        unexpected_deletions = resolved_deleted_files - original_deleted_files
+        if unexpected_deletions:
+            self.logger.error(
+                f"{self.log_prefix} AI cherry-pick resolution unexpectedly deleted files: "
+                f"{sorted(unexpected_deletions)}"
+            )
+            return f"AI cherry-pick resolution unexpectedly deleted files: {', '.join(sorted(unexpected_deletions))}"
+
+        if resolved_content_files:
+            c_quoted_paths = sorted(path for path in resolved_content_files if path.startswith('"'))
+            if c_quoted_paths:
+                self.logger.error(
+                    f"{self.log_prefix} Cannot safely validate C-quoted paths in AI cherry-pick: {c_quoted_paths}"
+                )
+                return f"Cannot safely validate C-quoted paths in AI cherry-pick: {', '.join(c_quoted_paths)}"
+
+            quoted_paths = " ".join(shlex.quote(path) for path in sorted(resolved_content_files))
+            rc, head_tree_out, err = await run_command(
+                command=(
+                    f"{git_cmd} --literal-pathspecs -c core.quotePath=false "
+                    f"ls-tree --full-tree -l HEAD -- {quoted_paths}"
+                ),
+                log_prefix=self.log_prefix,
+                redact_secrets=[github_token],
+                mask_sensitive=self.github_webhook.mask_sensitive,
+            )
+            if not rc:
+                self.logger.error(f"{self.log_prefix} Failed to inspect resolved blob sizes: {err}")
+                return "Failed to inspect resolved blob sizes"
+
+            head_zero_blobs = _parse_zero_size_blobs(head_tree_out)
+            if head_zero_blobs:
+                quoted_zero = " ".join(shlex.quote(path) for path in sorted(head_zero_blobs))
+                rc_orig, orig_tree_out, err_orig = await run_command(
+                    command=(
+                        f"{git_cmd} --literal-pathspecs -c core.quotePath=false "
+                        f"ls-tree --full-tree -l {commit_hash} -- {quoted_zero}"
+                    ),
+                    log_prefix=self.log_prefix,
+                    redact_secrets=[github_token],
+                    mask_sensitive=self.github_webhook.mask_sensitive,
+                )
+                if not rc_orig:
+                    self.logger.error(f"{self.log_prefix} Failed to inspect original blob sizes: {err_orig}")
+                    return "Failed to inspect original blob sizes"
+
+                orig_zero_blobs = _parse_zero_size_blobs(orig_tree_out)
+                emptied_files = head_zero_blobs - orig_zero_blobs
+                if emptied_files:
+                    self.logger.error(
+                        f"{self.log_prefix} AI cherry-pick resolution emptied files: {sorted(emptied_files)}"
+                    )
+                    return f"AI cherry-pick resolution emptied files: {', '.join(sorted(emptied_files))}"
+
+        rc_markers, out_markers, err_markers = await run_command(
+            command=f"{git_cmd} diff HEAD^..HEAD --check",
+            log_prefix=self.log_prefix,
+            redact_secrets=[github_token],
+            mask_sensitive=self.github_webhook.mask_sensitive,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        if not rc_markers:
+            if _CONFLICT_MARKER_RE.search(out_markers) or _CONFLICT_MARKER_RE.search(err_markers):
+                self.logger.error(
+                    f"{self.log_prefix} AI cherry-pick resolution left conflict markers:\n{out_markers or err_markers}"
+                )
+                return "AI cherry-pick resolution left conflict markers"
+            if not out_markers.strip() or _GIT_FATAL_STDERR_RE.search(err_markers):
+                self.logger.error(
+                    f"{self.log_prefix} Failed to run conflict-marker check: {err_markers or out_markers}"
+                )
+                return "Failed to run conflict-marker check"
+
+        return None
 
     async def _verify_cherry_pick_scope(
         self,
@@ -2786,7 +3036,7 @@ Your team can configure additional types in the repository settings.
                     # Only attempt AI resolution for actual merge conflicts
                     is_conflict = "CONFLICT" in err or "CONFLICT" in out
                     if is_conflict:
-                        ai_resolved, original_diff_stat = await self._resolve_cherry_pick_with_ai(
+                        ai_resolved, original_diff_stat, ai_rejection_reason = await self._resolve_cherry_pick_with_ai(
                             worktree_path=worktree_path,
                             git_cmd=git_cmd,
                             github_token=github_token,
@@ -2797,8 +3047,18 @@ Your team can configure additional types in the repository settings.
                     else:
                         ai_resolved = False
                         original_diff_stat = ""
+                        ai_rejection_reason = ""
                     if not ai_resolved:
                         # AI not configured, disabled, or failed — manual fallback
+                        ai_rejection_note = ""
+                        if ai_rejection_reason:
+                            redacted_reason = _redact_secrets(
+                                ai_rejection_reason,
+                                [github_token],
+                                mask_sensitive=self.github_webhook.mask_sensitive,
+                            )
+                            output["summary"] = f"AI conflict resolution rejected: {redacted_reason}"
+                            ai_rejection_note = f"\n> **AI conflict resolution rejected:** {redacted_reason}\n"
                         output["text"] = self.check_run_handler.get_check_run_text(err=err, out=out)
                         await self.check_run_handler.set_check_failure(name=CHERRY_PICKED_LABEL, output=output)
                         redacted_out = _redact_secrets(
@@ -2816,7 +3076,7 @@ Your team can configure additional types in the repository settings.
                         await github_api_call(
                             pull_request.create_issue_comment,
                             f"**Manual cherry-pick is needed**\nCherry pick failed for "
-                            f"{commit_hash} to {target_branch}:\n"
+                            f"{commit_hash} to {target_branch}:{ai_rejection_note}\n"
                             f"To cherry-pick run:\n"
                             "```\n"
                             f"git remote update\n"

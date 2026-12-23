@@ -2790,7 +2790,9 @@ class TestRunnerHandler:
                 side_effect=GithubException(403, "API error", {})
             )
             with patch.object(
-                runner_handler, "_resolve_cherry_pick_with_ai", new=AsyncMock(return_value=(True, " 2 files changed"))
+                runner_handler,
+                "_resolve_cherry_pick_with_ai",
+                new=AsyncMock(return_value=(True, " 2 files changed", "")),
             ):
                 await runner_handler.cherry_pick(mock_pull_request, "main")
 
@@ -2869,6 +2871,7 @@ class TestRunnerHandler:
             if expect_ai_called:
                 mock_ai.assert_called_once()
                 assert any("Manual cherry-pick is needed" in str(c) for c in mocks.comment.call_args_list)
+                assert not any("AI conflict resolution rejected:" in str(c) for c in mocks.comment.call_args_list)
             else:
                 mock_ai.assert_not_called()
             if continue_empty:
@@ -2899,7 +2902,9 @@ class TestRunnerHandler:
             mocks.run_cmd.side_effect = run_command_side_effect
             with (
                 patch.object(
-                    runner_handler, "_resolve_cherry_pick_with_ai", new=AsyncMock(return_value=(True, original_stat))
+                    runner_handler,
+                    "_resolve_cherry_pick_with_ai",
+                    new=AsyncMock(return_value=(True, original_stat, "")),
                 ) as mock_resolve_ai,
                 patch.object(runner_handler.logger, "warning") as mock_warn,
             ):
@@ -2910,6 +2915,368 @@ class TestRunnerHandler:
             assert mock_resolve_ai.call_args.kwargs["target_branch"] == "release-v2"
             assert mock_resolve_ai.call_args.kwargs["pr_title"] == "feat: Test PR"
             assert any("Cherry-pick scope reduced" in str(c) for c in mock_warn.call_args_list)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("orig_name_status_result", "porcelain_status", "expect_git_rm"),
+        [
+            pytest.param(
+                (True, "M\tfile.py\n", ""),
+                "UU file.py",
+                False,
+                id="pure-content-conflict",
+            ),
+            pytest.param(
+                (True, "D\told.py\n", ""),
+                "UD old.py",
+                True,
+                id="original-commit-deleted-file",
+            ),
+            pytest.param(
+                (True, "R100\told.py\tnew.py\n", ""),
+                "UU new.py",
+                True,
+                id="original-commit-renamed-file",
+            ),
+            pytest.param(
+                (True, "M\tfile.sh\n", ""),
+                "DU file.sh",
+                True,
+                id="modify-delete-conflict",
+            ),
+            pytest.param(
+                (False, "", "fatal: bad object"),
+                "UU file.py",
+                False,
+                id="orig-name-status-fails",
+            ),
+        ],
+    )
+    async def test_cherry_pick_ai_git_rm_gating_and_prompt_context(
+        self,
+        runner_handler: RunnerHandler,
+        mock_pull_request: Mock,
+        orig_name_status_result: tuple[bool, str, str],
+        porcelain_status: str,
+        expect_git_rm: bool,
+    ) -> None:
+        """Gates git_rm custom tool and prompt guidance based on original commit statuses and porcelain conflicts."""
+        runner_handler.github_webhook.ai_features = {
+            "ai-provider": "claude",
+            "ai-model": "sonnet",
+            "resolve-cherry-pick-conflicts-with-ai": {"enabled": True, "timeout-minutes": 10},
+        }
+
+        async def run_command_side_effect(command: str, **kwargs: Any) -> tuple[bool, str, str]:
+            if "cherry-pick abc123" in command:
+                return (False, "", "CONFLICT (content): Merge conflict")
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" abc123"):
+                return orig_name_status_result
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" HEAD"):
+                return orig_name_status_result if orig_name_status_result[0] else (True, "M\tfile.py\n", "")
+            if "status --porcelain" in command:
+                return (True, f"{porcelain_status}\n", "")
+            if "ls-files -u" in command:
+                return (True, "", "")
+            if "ls-tree --full-tree -l HEAD" in command:
+                return (
+                    True,
+                    "100644 blob deadbeef     42\tfile.py\n"
+                    "100644 blob deadbeef     42\tfile.sh\n"
+                    "100644 blob deadbeef     42\tnew.py\n",
+                    "",
+                )
+            if "diff HEAD^..HEAD --check" in command:
+                return (True, "", "")
+            if "gh pr create" in command:
+                return (True, "https://github.com/test-org/test-repo/pull/99", "")
+            return (True, "success", "")
+
+        async with self.cherry_pick_setup(runner_handler, mock_pull_request) as mocks:
+            mocks.run_cmd.side_effect = run_command_side_effect
+            with patch(
+                "webhook_server.libs.handlers.runner_handler.call_ai",
+                new=AsyncMock(return_value=AIResult(success=True, text="resolved")),
+            ) as mock_ai:
+                await runner_handler.cherry_pick(mock_pull_request, "main")
+
+            mock_ai.assert_awaited_once()
+            custom_tool_names = [tool["name"] for tool in mock_ai.call_args.kwargs["custom_tools"]]
+            assert ("git_rm" in custom_tool_names) is expect_git_rm
+            assert {"git_diff", "git_log", "git_show", "git_status"}.issubset(custom_tool_names)
+
+            prompt = mock_ai.call_args.kwargs["prompt"]
+            if orig_name_status_result[0]:
+                assert orig_name_status_result[1].strip() in prompt
+            else:
+                assert "File statuses in original commit" not in prompt
+            assert porcelain_status in prompt
+            assert ("git_rm" in prompt) is expect_git_rm
+            mocks.set_success.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        (
+            "orig_name_status",
+            "head_name_status_result",
+            "ls_files_u_out",
+            "head_ls_tree_out",
+            "orig_ls_tree_result",
+            "diff_check_result",
+            "expect_success",
+            "expect_head_ls_tree_called",
+        ),
+        [
+            pytest.param(
+                "M\ttest.py",
+                (True, "D\ttest.py\n", ""),
+                "",
+                "",
+                (True, "", ""),
+                (True, "", ""),
+                False,
+                False,
+                id="reject-unexpected-deletion",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\ttest.py\n",
+                (True, "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n", ""),
+                (True, "", ""),
+                False,
+                True,
+                id="reject-emptied-modified-file",
+            ),
+            pytest.param(
+                "A\tnew.py",
+                (True, "A\tnew.py\n", ""),
+                "",
+                "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\tnew.py\n",
+                (True, "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\tnew.py\n", ""),
+                (True, "", ""),
+                False,
+                True,
+                id="reject-emptied-added-file",
+            ),
+            pytest.param(
+                "A\tpkg/__init__.py",
+                (True, "A\tpkg/__init__.py\n", ""),
+                "",
+                "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\tpkg/__init__.py\n",
+                (True, "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\tpkg/__init__.py\n", ""),
+                (True, "", ""),
+                True,
+                True,
+                id="allow-legitimately-empty-added-file",
+            ),
+            pytest.param(
+                "R100\told.py\tnew.py",
+                (True, "R100\told.py\tnew.py\n", ""),
+                "",
+                "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\tnew.py\n",
+                (True, "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\tnew.py\n", ""),
+                (True, "", ""),
+                False,
+                True,
+                id="reject-emptied-rename-destination",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "100644 deadbeef 1\ttest.py\n",
+                "",
+                (True, "", ""),
+                (True, "", ""),
+                False,
+                False,
+                id="reject-unmerged-index-entry",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n",
+                (True, "", ""),
+                (False, "test.py:12: leftover conflict marker\n", ""),
+                False,
+                True,
+                id="reject-leftover-conflict-markers",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n",
+                (True, "", ""),
+                (False, "", "fatal: bad object HEAD^"),
+                False,
+                True,
+                id="reject-diff-check-fatal-error",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\ttest.py\n",
+                (False, "", "fatal: bad revision"),
+                (True, "", ""),
+                False,
+                True,
+                id="reject-orig-ls-tree-fails",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (False, "", "fatal: bad object HEAD"),
+                "",
+                "",
+                (True, "", ""),
+                (True, "", ""),
+                False,
+                False,
+                id="reject-head-name-status-fails",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, 'M\t"bad\\tfile.py"\n', ""),
+                "",
+                "",
+                (True, "", ""),
+                (True, "", ""),
+                False,
+                False,
+                id="reject-c-quoted-path",
+            ),
+            pytest.param(
+                "D\told.py",
+                (True, "D\told.py\n", ""),
+                "",
+                "",
+                (True, "", ""),
+                (True, "", ""),
+                True,
+                False,
+                id="allow-expected-deletion",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n",
+                (True, "", ""),
+                (False, "test.py:5: trailing whitespace.\n", ""),
+                True,
+                True,
+                id="allow-trailing-whitespace-only",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n",
+                (True, "", ""),
+                (False, 'test.py:5: trailing whitespace.\n+    "leftover conflict marker"\n', ""),
+                True,
+                True,
+                id="allow-echoed-marker-text-in-whitespace-diff",
+            ),
+            pytest.param(
+                "M\ttest.py",
+                (True, "M\ttest.py\n", ""),
+                "",
+                "100644 blob deadbeef1234567890abcdef1234567890abcdef     120\ttest.py\n",
+                (True, "", ""),
+                (False, "test.py:5: trailing whitespace.\n", "warning: something benign\n"),
+                True,
+                True,
+                id="allow-nonfatal-stderr-warning-with-whitespace",
+            ),
+            pytest.param(
+                "M\t__init__.py",
+                (True, "M\t__init__.py\n", ""),
+                "",
+                "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\t__init__.py\n",
+                (True, "100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391       0\t__init__.py\n", ""),
+                (True, "", ""),
+                True,
+                True,
+                id="allow-preexisting-zero-byte-file",
+            ),
+        ],
+    )
+    async def test_cherry_pick_ai_post_validation(
+        self,
+        runner_handler: RunnerHandler,
+        mock_pull_request: Mock,
+        orig_name_status: str,
+        head_name_status_result: tuple[bool, str, str],
+        ls_files_u_out: str,
+        head_ls_tree_out: str,
+        orig_ls_tree_result: tuple[bool, str, str],
+        diff_check_result: tuple[bool, str, str],
+        expect_success: bool,
+        expect_head_ls_tree_called: bool,
+    ) -> None:
+        """Validates post-AI cherry-pick commit integrity and falls back to manual cherry-pick on bad resolutions."""
+        runner_handler.github_webhook.ai_features = {
+            "ai-provider": "claude",
+            "ai-model": "sonnet",
+            "resolve-cherry-pick-conflicts-with-ai": {"enabled": True, "timeout-minutes": 10},
+        }
+
+        async def run_command_side_effect(command: str, **kwargs: Any) -> tuple[bool, str, str]:
+            if "cherry-pick abc123" in command:
+                return (False, "", "CONFLICT (content): Merge conflict")
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" abc123"):
+                return (True, f"{orig_name_status}\n", "")
+            if "show --diff-merges=first-parent --format= --name-status -M" in command and command.endswith(" HEAD"):
+                return head_name_status_result
+            if "status --porcelain" in command:
+                return (True, "UU test.py\n", "")
+            if "ls-files -u" in command:
+                return (True, ls_files_u_out, "")
+            if "rev-parse --verify CHERRY_PICK_HEAD" in command:
+                return (True, "abc123", "")
+            if "ls-tree --full-tree -l HEAD" in command:
+                return (True, head_ls_tree_out, "")
+            if "ls-tree --full-tree -l abc123" in command:
+                return orig_ls_tree_result
+            if "diff HEAD^..HEAD --check" in command:
+                return diff_check_result
+            if "gh pr create" in command:
+                return (True, "https://github.com/test-org/test-repo/pull/99", "")
+            return (True, "success", "")
+
+        async with self.cherry_pick_setup(runner_handler, mock_pull_request) as mocks:
+            mocks.run_cmd.side_effect = run_command_side_effect
+            with patch(
+                "webhook_server.libs.handlers.runner_handler.call_ai",
+                new=AsyncMock(return_value=AIResult(success=True, text="resolved")),
+            ):
+                await runner_handler.cherry_pick(mock_pull_request, "main")
+
+            executed_cmds = [c.kwargs.get("command", c.args[0] if c.args else "") for c in mocks.run_cmd.call_args_list]
+            if ls_files_u_out:
+                assert not any("cherry-pick --continue" in cmd for cmd in executed_cmds)
+            else:
+                assert any("cherry-pick --continue" in cmd for cmd in executed_cmds)
+            assert any("ls-tree --full-tree -l HEAD" in cmd for cmd in executed_cmds) is expect_head_ls_tree_called
+
+            if expect_success:
+                mocks.set_success.assert_called_once()
+                mocks.set_failure.assert_not_called()
+                assert any("push origin" in cmd for cmd in executed_cmds)
+                assert any("gh pr create" in cmd for cmd in executed_cmds)
+            else:
+                mocks.set_failure.assert_called_once()
+                mocks.set_success.assert_not_called()
+                assert not any("push origin" in cmd for cmd in executed_cmds)
+                assert not any("gh pr create" in cmd for cmd in executed_cmds)
+                assert any("Manual cherry-pick is needed" in str(c) for c in mocks.comment.call_args_list)
+                summary = mocks.set_failure.call_args.kwargs["output"]["summary"]
+                assert "AI conflict resolution rejected:" in summary
+                assert any("AI conflict resolution rejected:" in str(c) for c in mocks.comment.call_args_list)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
