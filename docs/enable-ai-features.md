@@ -142,6 +142,8 @@ When the server performs a cherry-pick and Git reports a real `CONFLICT`, it can
 
 If AI cannot resolve the conflict, or the cherry-pick failed for a non-conflict reason, the server falls back to the normal manual cherry-pick instructions.
 
+The AI can only delete files (`git_rm`) when the original commit deleted or renamed a file, or a delete conflict (modify/delete or delete/delete) is present. Any resolution that unexpectedly deletes files, empties a non-empty file, or leaves unmerged entries or conflict markers is rejected and falls back to the manual cherry-pick instructions.
+
 5. Enable test-oracle recommendations
 
 ```yaml
