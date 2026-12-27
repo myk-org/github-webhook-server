@@ -248,10 +248,94 @@ time.sleep(60)
             async with acquire_check_slot(max_slots=0, slot_dir=tmp_path):
                 pass  # pragma: no cover
 
-    def test_check_slots_dir_is_deterministic_and_scoped(self, tmp_path: Path) -> None:
+    def test_check_slots_dir_is_deterministic_and_scoped(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         dir_a = tmp_path / "server-a"
         dir_b = tmp_path / "server-b"
+        runtime_dir = tmp_path / "xdg-runtime"
         dir_a.mkdir()
         dir_b.mkdir()
+        runtime_dir.mkdir(mode=0o700)
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
         assert check_slots_dir(str(dir_a)) == check_slots_dir(str(dir_a))
         assert check_slots_dir(str(dir_a)) != check_slots_dir(str(dir_b))
+
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
+        assert check_slots_dir(str(dir_a)).parent == runtime_dir
+
+    async def test_rejects_symlink_slot_dir_and_lock_file(self, tmp_path: Path) -> None:
+        """Symlinked slot directories and lock files are rejected to prevent local-user interference."""
+        real_target = tmp_path / "real-target"
+        real_target.mkdir(mode=0o700)
+        symlink_dir = tmp_path / "symlink-slots"
+        symlink_dir.symlink_to(real_target)
+
+        with pytest.raises(PermissionError, match="not a real directory"):
+            async with acquire_check_slot(max_slots=1, slot_dir=symlink_dir):
+                pass  # pragma: no cover
+
+        slot_dir = tmp_path / "valid-slots"
+        slot_dir.mkdir(mode=0o700)
+        decoy = tmp_path / "decoy.lock"
+        decoy.write_text("", encoding="utf-8")
+        (slot_dir / "slot-0.lock").symlink_to(decoy)
+
+        with pytest.raises(OSError):
+            async with acquire_check_slot(max_slots=1, slot_dir=slot_dir):
+                pass  # pragma: no cover
+
+    async def test_fifo_ordering_and_reaps_dead_worker_ticket(self, tmp_path: Path) -> None:
+        """Earlier waiters are admitted before later ones, and dead SIGKILL'd waiter tickets are reaped."""
+        slot_dir = tmp_path / "fifo-slots"
+        order: list[str] = []
+        second_queued = asyncio.Event()
+        third_queued = asyncio.Event()
+
+        async with acquire_check_slot(max_slots=1, slot_dir=slot_dir, poll_interval=0.01):
+            # Spawn a dead waiter in a child process holding an older FIFO ticket, then SIGKILL it
+            dead_waiter_code = """
+import fcntl, os, sys, time
+from pathlib import Path
+slot_dir = Path(sys.argv[1])
+ticket = slot_dir / "ticket-00000000000000000001-0000001-000000.wait"
+fd = os.open(str(ticket), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+print("QUEUED", flush=True)
+time.sleep(60)
+"""
+            dead_proc = subprocess.Popen(
+                [sys.executable, "-c", dead_waiter_code, str(slot_dir)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert dead_proc.stdout is not None
+                assert (await asyncio.to_thread(dead_proc.stdout.readline)).strip() == "QUEUED"
+
+                async def waiter(label: str, queued_evt: asyncio.Event) -> None:
+                    async def _on_wait() -> None:
+                        queued_evt.set()
+
+                    async with acquire_check_slot(
+                        max_slots=1,
+                        slot_dir=slot_dir,
+                        poll_interval=0.01,
+                        on_wait=_on_wait,
+                    ):
+                        order.append(label)
+
+                t1 = asyncio.create_task(waiter("first", second_queued))
+                await asyncio.wait_for(second_queued.wait(), timeout=5.0)
+                t2 = asyncio.create_task(waiter("second", third_queued))
+                await asyncio.wait_for(third_queued.wait(), timeout=5.0)
+
+                os.kill(dead_proc.pid, signal.SIGKILL)
+                await asyncio.to_thread(dead_proc.wait, 5)
+            finally:
+                if dead_proc.poll() is None:
+                    dead_proc.kill()
+                    dead_proc.wait()
+
+        await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5.0)
+        assert order == ["first", "second"]
+        assert not list(slot_dir.glob("ticket-*.wait"))

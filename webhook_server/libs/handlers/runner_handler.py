@@ -393,7 +393,9 @@ class RunnerHandler:
             logger=self.logger,
             log_prefix=self.log_prefix,
         )
-        return head_sha if isinstance(head_sha, str) else ""
+        if not isinstance(head_sha, str) or not head_sha:
+            raise ValueError(f"Could not determine head SHA for pull request #{pull_request.number}")
+        return head_sha
 
     async def _ensure_check_queued(self, check_name: str) -> None:
         last_commit = getattr(self.github_webhook, "last_commit", None)
@@ -409,9 +411,14 @@ class RunnerHandler:
         await self.check_run_handler.set_check_queued(name=check_name)
 
     async def _stale_pr_reason(self, pull_request: PullRequest, expected_sha: str) -> str | None:
+        if not expected_sha:
+            return f"Could not verify pull request #{pull_request.number} head SHA after waiting for a check slot."
+
         def _fetch_live_pr_state() -> tuple[str, str]:
             live_pr = self.repository.get_pull(pull_request.number)
-            return str(live_pr.state), str(live_pr.head.sha)
+            raw_head = getattr(getattr(live_pr, "head", None), "sha", None)
+            live_sha = raw_head if isinstance(raw_head, str) else ""
+            return str(live_pr.state), live_sha
 
         try:
             live_state, live_head_sha = await github_api_call(
@@ -424,22 +431,26 @@ class RunnerHandler:
         except GithubException as ex:
             if ex.status == 404:
                 return f"Pull request #{pull_request.number} no longer exists (HTTP 404)."
-            self.logger.warning(
+            self.logger.exception(
                 f"{self.log_prefix} Could not verify PR #{pull_request.number} state after waiting for slot "
-                f"(HTTP {ex.status}); continuing check"
+                f"(HTTP {ex.status}); skipping queued check"
             )
-            return None
+            return (
+                f"Could not verify pull request #{pull_request.number} state after waiting for a check slot "
+                f"(HTTP {ex.status})."
+            )
         except Exception:
-            self.logger.warning(
+            self.logger.exception(
                 f"{self.log_prefix} Could not verify PR #{pull_request.number} state after waiting for slot; "
-                "continuing check",
-                exc_info=True,
+                "skipping queued check"
             )
-            return None
+            return f"Could not verify pull request #{pull_request.number} state after waiting for a check slot."
 
         if live_state != "open":
             return f"Pull request #{pull_request.number} is no longer open (state={live_state})."
-        if expected_sha and live_head_sha and live_head_sha != expected_sha:
+        if not live_head_sha:
+            return f"Could not verify pull request #{pull_request.number} live head SHA after waiting for a check slot."
+        if live_head_sha != expected_sha:
             return f"Pull request #{pull_request.number} head moved from {expected_sha[:7]} to {live_head_sha[:7]}."
         return None
 
@@ -1445,6 +1456,79 @@ class RunnerHandler:
                 or tag
             )
 
+        # Fast same-process duplicate guard before waiting for a check slot.
+        if build_key is not None and build_sha and not force and not push:
+            active_in_process = _ACTIVE_CONTAINER_BUILDS.get(build_key)
+            if (
+                active_in_process is not None
+                and not active_in_process.task.done()
+                and active_in_process.sha == build_sha
+            ):
+                self.logger.info(
+                    f"{self.log_prefix} {BUILD_CONTAINER_STR} already running for {build_sha}, skipping duplicate build"
+                )
+                if is_open_pr:
+                    await self._complete_queued_build_check()
+                return
+
+        async def _ensure_build_queued() -> None:
+            await self._ensure_check_queued(check_name=BUILD_CONTAINER_STR)
+
+        # Acquire a server-wide check slot BEFORE claiming the per-target build lock so queued
+        # builds never hold the target lock or consume another build's lock-wait timeout.
+        async with self._acquire_check_slot(
+            check_name=BUILD_CONTAINER_STR,
+            on_wait=_ensure_build_queued if (pull_request and set_check) else None,
+        ) as slot:
+            if slot.waited and is_open_pr and pull_request is not None and not push:
+                stale_reason = await self._stale_pr_reason(
+                    pull_request=pull_request,
+                    expected_sha=build_sha,
+                )
+                if stale_reason:
+                    self.logger.info(f"{self.log_prefix} Skipping queued {BUILD_CONTAINER_STR}: {stale_reason}")
+                    if set_check:
+                        await self.check_run_handler.set_check_run_status(
+                            check_run=BUILD_CONTAINER_STR,
+                            conclusion="cancelled",
+                            output={"title": "Build container skipped", "summary": stale_reason},
+                        )
+                    return
+
+            await self._run_build_container_in_slot(
+                pull_request=pull_request,
+                push=push,
+                set_check=set_check,
+                is_merged=is_merged,
+                tag=tag,
+                command_args=command_args,
+                force=force,
+                container_repository_and_tag=_container_repository_and_tag,
+                revision=revision,
+                is_open_pr=is_open_pr,
+                build_key=build_key,
+                build_sha=build_sha,
+                current_head_sha=current_head_sha,
+            )
+
+    async def _run_build_container_in_slot(
+        self,
+        *,
+        pull_request: PullRequest | None,
+        push: bool,
+        set_check: bool,
+        is_merged: bool,
+        tag: str,
+        command_args: str,
+        force: bool,
+        container_repository_and_tag: str | None,
+        revision: str | None,
+        is_open_pr: bool,
+        build_key: tuple[str, str] | None,
+        build_sha: str,
+        current_head_sha: str,
+    ) -> None:
+        _container_repository_and_tag = container_repository_and_tag
         current_task = asyncio.current_task()
         superseded_task: Task[None] | None = None
         wait_for_task: Task[None] | None = None
@@ -1901,256 +1985,221 @@ class RunnerHandler:
                 await self._complete_queued_build_check()
                 return
 
-            async def _ensure_build_queued() -> None:
-                await self._ensure_check_queued(check_name=BUILD_CONTAINER_STR)
+            if set_check:
+                await self.check_run_handler.set_check_in_progress(name=BUILD_CONTAINER_STR)
 
-            async with self._acquire_check_slot(
-                check_name=BUILD_CONTAINER_STR,
-                on_wait=_ensure_build_queued if (pull_request and set_check) else None,
-                should_cancel=_superseded,
-            ) as slot:
-                if not slot.acquired or _superseded():
+            no_cache: str = " --no-cache" if is_merged else ""
+            now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            annotations = self._oci_annotation_values(revision=revision, tag=tag, created=now)
+            build_arg_placeholders: dict[str, str] = {
+                "revision": revision or (self.github_webhook.hook_data.get("head_commit") or {}).get("id") or "",
+                "tag": _container_repository_and_tag.rsplit(":", 1)[-1] if _container_repository_and_tag else tag,
+                "created": annotations.get("org.opencontainers.image.created", now),
+                "repo": self.github_webhook.repository_full_name,
+                "pr_number": str(pull_request.number) if pull_request else "",
+            }
+
+            async with self._checkout_worktree(
+                pull_request=pull_request,
+                is_merged=is_merged,
+                checkout=revision or "",
+                tag_name=tag,
+                on_start=_on_process_start,
+                on_finish=_on_process_finish,
+                timeout=CONTAINER_COMMAND_TIMEOUT_SECONDS,
+            ) as (success, worktree_path, out, err):
+                if _superseded():
                     self.logger.info(
-                        f"{self.log_prefix} {BUILD_CONTAINER_STR} for {build_sha} was superseded while waiting for "
-                        "a check slot; stopping before build"
+                        f"{self.log_prefix} {BUILD_CONTAINER_STR} for {build_sha} was superseded; stopping before build"
                     )
                     return
 
-                if slot.waited and is_open_pr and pull_request is not None:
-                    stale_reason = await self._stale_pr_reason(
-                        pull_request=pull_request,
-                        expected_sha=build_sha,
-                    )
-                    if stale_reason:
-                        self.logger.info(f"{self.log_prefix} Skipping queued {BUILD_CONTAINER_STR}: {stale_reason}")
-                        if set_check:
-                            await self.check_run_handler.set_check_run_status(
-                                check_run=BUILD_CONTAINER_STR,
-                                conclusion="cancelled",
-                                output={"title": "Build container skipped", "summary": stale_reason},
-                            )
-                        return
-
-                if set_check:
-                    await self.check_run_handler.set_check_in_progress(name=BUILD_CONTAINER_STR)
-
-                no_cache: str = " --no-cache" if is_merged else ""
-                now = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                annotations = self._oci_annotation_values(revision=revision, tag=tag, created=now)
-                build_arg_placeholders: dict[str, str] = {
-                    "revision": revision or (self.github_webhook.hook_data.get("head_commit") or {}).get("id") or "",
-                    "tag": _container_repository_and_tag.rsplit(":", 1)[-1] if _container_repository_and_tag else tag,
-                    "created": annotations.get("org.opencontainers.image.created", now),
-                    "repo": self.github_webhook.repository_full_name,
-                    "pr_number": str(pull_request.number) if pull_request else "",
+                output: CheckRunOutput = {
+                    "title": "Build container",
+                    "summary": "",
+                    "text": None,
                 }
 
-                async with self._checkout_worktree(
-                    pull_request=pull_request,
-                    is_merged=is_merged,
-                    checkout=revision or "",
-                    tag_name=tag,
-                    on_start=_on_process_start,
-                    on_finish=_on_process_finish,
-                    timeout=CONTAINER_COMMAND_TIMEOUT_SECONDS,
-                ) as (success, worktree_path, out, err):
-                    if _superseded():
-                        self.logger.info(
-                            f"{self.log_prefix} {BUILD_CONTAINER_STR} for {build_sha} was superseded; "
-                            "stopping before build"
-                        )
-                        return
+                if not success:
+                    output["summary"] = self.check_run_handler.get_check_run_summary(out=out, err=err)
+                    output["text"] = self.check_run_handler.get_check_run_text(out=out, err=err)
+                    output["title"] = self.check_run_handler.get_check_run_title(
+                        "Build container", err=err, out=out, passed=False
+                    )
+                    if pull_request and set_check:
+                        await self.check_run_handler.set_check_failure(name=BUILD_CONTAINER_STR, output=output)
+                    return
 
-                    output: CheckRunOutput = {
-                        "title": "Build container",
-                        "summary": "",
-                        "text": None,
-                    }
-
-                    if not success:
-                        output["summary"] = self.check_run_handler.get_check_run_summary(out=out, err=err)
-                        output["text"] = self.check_run_handler.get_check_run_text(out=out, err=err)
-                        output["title"] = self.check_run_handler.get_check_run_title(
-                            "Build container", err=err, out=out, passed=False
+                # Build container build command with worktree path
+                # Use configured context subdirectory for build context (default: repo root)
+                _context = self.github_webhook.container_context
+                if _context:
+                    resolved_context = os.path.realpath(os.path.join(worktree_path, _context))
+                    resolved_worktree = os.path.realpath(worktree_path)
+                    is_under_worktree = resolved_context.startswith(resolved_worktree + os.sep)
+                    if not is_under_worktree and resolved_context != resolved_worktree:
+                        self.logger.error(
+                            f"{self.log_prefix} Container context '{_context}' resolves outside "
+                            f"worktree ({resolved_context}), rejecting for security"
                         )
+                        output["text"] = f"Container build context '{_context}' escapes repository root"
                         if pull_request and set_check:
                             await self.check_run_handler.set_check_failure(name=BUILD_CONTAINER_STR, output=output)
                         return
+                    build_context: str = resolved_context
+                else:
+                    build_context = worktree_path
 
-                    # Build container build command with worktree path
-                    # Use configured context subdirectory for build context (default: repo root)
-                    _context = self.github_webhook.container_context
-                    if _context:
-                        resolved_context = os.path.realpath(os.path.join(worktree_path, _context))
-                        resolved_worktree = os.path.realpath(worktree_path)
-                        is_under_worktree = resolved_context.startswith(resolved_worktree + os.sep)
-                        if not is_under_worktree and resolved_context != resolved_worktree:
-                            self.logger.error(
-                                f"{self.log_prefix} Container context '{_context}' resolves outside "
-                                f"worktree ({resolved_context}), rejecting for security"
-                            )
-                            output["text"] = f"Container build context '{_context}' escapes repository root"
-                            if pull_request and set_check:
-                                await self.check_run_handler.set_check_failure(name=BUILD_CONTAINER_STR, output=output)
-                            return
-                        build_context: str = resolved_context
-                    else:
-                        build_context = worktree_path
+                build_cmd: str = (
+                    f"--network=host {no_cache} -f "
+                    f"{worktree_path}/{self.github_webhook.dockerfile} "
+                    f"{build_context} -t {_container_repository_and_tag}"
+                )
 
-                    build_cmd: str = (
-                        f"--network=host {no_cache} -f "
-                        f"{worktree_path}/{self.github_webhook.dockerfile} "
-                        f"{build_context} -t {_container_repository_and_tag}"
+                oci_annotation_flags = self._build_oci_annotations(revision=revision, tag=tag, created=now)
+                if oci_annotation_flags:
+                    build_cmd = f"{oci_annotation_flags} {build_cmd}"
+
+                if self.github_webhook.container_build_args:
+                    build_args = " ".join(
+                        f"--build-arg {self._substitute_build_arg_placeholders(arg, build_arg_placeholders)}"
+                        for arg in self.github_webhook.container_build_args
+                    )
+                    build_cmd = f"{build_args} {build_cmd}"
+
+                if self.github_webhook.container_command_args:
+                    build_cmd = f"{' '.join(self.github_webhook.container_command_args)} {build_cmd}"
+
+                if command_args:
+                    build_cmd = (
+                        f"{self._substitute_command_build_args(command_args, build_arg_placeholders)} {build_cmd}"
                     )
 
-                    oci_annotation_flags = self._build_oci_annotations(revision=revision, tag=tag, created=now)
-                    if oci_annotation_flags:
-                        build_cmd = f"{oci_annotation_flags} {build_cmd}"
+                podman_build_cmd: str = f"podman build {build_cmd}"
+                self.logger.debug(f"{self.log_prefix} Podman build command to run: {podman_build_cmd}")
 
-                    if self.github_webhook.container_build_args:
-                        build_args = " ".join(
-                            f"--build-arg {self._substitute_build_arg_placeholders(arg, build_arg_placeholders)}"
-                            for arg in self.github_webhook.container_build_args
-                        )
-                        build_cmd = f"{build_args} {build_cmd}"
+                build_rc, build_out, build_err = await self.run_podman_command(
+                    command=podman_build_cmd,
+                    on_start=_on_process_start,
+                    on_finish=_on_process_finish,
+                    is_superseded=_superseded,
+                )
+                if _superseded():
+                    self.logger.info(
+                        f"{self.log_prefix} {BUILD_CONTAINER_STR} for {build_sha} was superseded during build; "
+                        "exiting cleanly"
+                    )
+                    return
 
-                    if self.github_webhook.container_command_args:
-                        build_cmd = f"{' '.join(self.github_webhook.container_command_args)} {build_cmd}"
+                output["summary"] = self.check_run_handler.get_check_run_summary(err=build_err, out=build_out)
+                output["text"] = self.check_run_handler.get_check_run_text(err=build_err, out=build_out)
+                output["title"] = self.check_run_handler.get_check_run_title(
+                    "Build container", err=build_err, out=build_out, passed=build_rc
+                )
 
-                    if command_args:
-                        build_cmd = (
-                            f"{self._substitute_command_build_args(command_args, build_arg_placeholders)} {build_cmd}"
-                        )
+                if build_rc:
+                    self.logger.info(f"{self.log_prefix} Done building {_container_repository_and_tag}")
+                else:
+                    self.logger.error(f"{self.log_prefix} Failed to build {_container_repository_and_tag}")
+                    if pull_request and set_check:
+                        return await self.check_run_handler.set_check_failure(name=BUILD_CONTAINER_STR, output=output)
 
-                    podman_build_cmd: str = f"podman build {build_cmd}"
-                    self.logger.debug(f"{self.log_prefix} Podman build command to run: {podman_build_cmd}")
-
-                    build_rc, build_out, build_err = await self.run_podman_command(
-                        command=podman_build_cmd,
+                # A failed push must fail the check, so it is recorded here and concluded below
+                push_failed = False
+                if push and build_rc:
+                    cmd = (
+                        f"podman push --creds "
+                        f"{self.github_webhook.container_repository_username}:"
+                        f"{self.github_webhook.container_repository_password} "
+                        f"{_container_repository_and_tag}"
+                    )
+                    push_rc, push_out, push_err = await self.run_podman_command(
+                        command=cmd,
+                        redact_secrets=[
+                            self.github_webhook.container_repository_username,
+                            self.github_webhook.container_repository_password,
+                        ],
                         on_start=_on_process_start,
                         on_finish=_on_process_finish,
                         is_superseded=_superseded,
                     )
                     if _superseded():
                         self.logger.info(
-                            f"{self.log_prefix} {BUILD_CONTAINER_STR} for {build_sha} was superseded during build; "
+                            f"{self.log_prefix} {BUILD_CONTAINER_STR} for {build_sha} was superseded during push; "
                             "exiting cleanly"
                         )
                         return
 
-                    output["summary"] = self.check_run_handler.get_check_run_summary(err=build_err, out=build_out)
-                    output["text"] = self.check_run_handler.get_check_run_text(err=build_err, out=build_out)
-                    output["title"] = self.check_run_handler.get_check_run_title(
-                        "Build container", err=build_err, out=build_out, passed=build_rc
+                    if push_rc:
+                        push_msg: str = f"New container for {_container_repository_and_tag} published"
+                        if build_key is not None and build_sha:
+                            self._record_pushed(
+                                lock_path,
+                                self._push_signature(
+                                    build_sha,
+                                    command_args,
+                                    self.github_webhook.container_build_args,
+                                    self._push_destination(),
+                                ),
+                            )
+                        if pull_request:
+                            await github_api_call(
+                                pull_request.create_issue_comment,
+                                push_msg,
+                                logger=self.logger,
+                                log_prefix=self.log_prefix,
+                            )
+
+                        if self.github_webhook.slack_webhook_url:
+                            message = f"```\n{self.github_webhook.repository_full_name} {push_msg}.\n```\n"
+                            send_slack_message(
+                                message=message,
+                                webhook_url=self.github_webhook.slack_webhook_url,
+                                logger=self.logger,
+                                log_prefix=self.log_prefix,
+                            )
+
+                        self.logger.info(f"{self.log_prefix} Done push {_container_repository_and_tag}")
+                    else:
+                        push_failed = True
+                        output["summary"] = f"Failed to push {_container_repository_and_tag}"
+                        output["text"] = self.check_run_handler.get_check_run_text(out=push_out, err=push_err)
+                        output["title"] = self.check_run_handler.get_check_run_title(
+                            "Build container", err=push_err, out=push_out, passed=False
+                        )
+                        err_msg: str = f"Failed to build and push {_container_repository_and_tag}"
+                        if pull_request:
+                            await github_api_call(
+                                pull_request.create_issue_comment,
+                                err_msg,
+                                logger=self.logger,
+                                log_prefix=self.log_prefix,
+                            )
+
+                        if self.github_webhook.slack_webhook_url:
+                            message = f"```\n{self.github_webhook.repository_full_name} {err_msg}.\n```\n"
+                            send_slack_message(
+                                message=message,
+                                webhook_url=self.github_webhook.slack_webhook_url,
+                                logger=self.logger,
+                                log_prefix=self.log_prefix,
+                            )
+
+                if build_rc and not push_failed and not is_open_pr and lock_path and build_sha:
+                    self._record_completed_sha(
+                        lock_path,
+                        build_sha,
+                        logger=self.logger,
+                        log_prefix=self.log_prefix,
                     )
 
-                    if build_rc:
-                        self.logger.info(f"{self.log_prefix} Done building {_container_repository_and_tag}")
-                    else:
-                        self.logger.error(f"{self.log_prefix} Failed to build {_container_repository_and_tag}")
-                        if pull_request and set_check:
-                            return await self.check_run_handler.set_check_failure(
-                                name=BUILD_CONTAINER_STR, output=output
-                            )
-
-                    # A failed push must fail the check, so it is recorded here and concluded below
-                    push_failed = False
-                    if push and build_rc:
-                        cmd = (
-                            f"podman push --creds "
-                            f"{self.github_webhook.container_repository_username}:"
-                            f"{self.github_webhook.container_repository_password} "
-                            f"{_container_repository_and_tag}"
-                        )
-                        push_rc, push_out, push_err = await self.run_podman_command(
-                            command=cmd,
-                            redact_secrets=[
-                                self.github_webhook.container_repository_username,
-                                self.github_webhook.container_repository_password,
-                            ],
-                            on_start=_on_process_start,
-                            on_finish=_on_process_finish,
-                            is_superseded=_superseded,
-                        )
-                        if _superseded():
-                            self.logger.info(
-                                f"{self.log_prefix} {BUILD_CONTAINER_STR} for {build_sha} was superseded during push; "
-                                "exiting cleanly"
-                            )
-                            return
-
-                        if push_rc:
-                            push_msg: str = f"New container for {_container_repository_and_tag} published"
-                            if build_key is not None and build_sha:
-                                self._record_pushed(
-                                    lock_path,
-                                    self._push_signature(
-                                        build_sha,
-                                        command_args,
-                                        self.github_webhook.container_build_args,
-                                        self._push_destination(),
-                                    ),
-                                )
-                            if pull_request:
-                                await github_api_call(
-                                    pull_request.create_issue_comment,
-                                    push_msg,
-                                    logger=self.logger,
-                                    log_prefix=self.log_prefix,
-                                )
-
-                            if self.github_webhook.slack_webhook_url:
-                                message = f"```\n{self.github_webhook.repository_full_name} {push_msg}.\n```\n"
-                                send_slack_message(
-                                    message=message,
-                                    webhook_url=self.github_webhook.slack_webhook_url,
-                                    logger=self.logger,
-                                    log_prefix=self.log_prefix,
-                                )
-
-                            self.logger.info(f"{self.log_prefix} Done push {_container_repository_and_tag}")
-                        else:
-                            push_failed = True
-                            output["summary"] = f"Failed to push {_container_repository_and_tag}"
-                            output["text"] = self.check_run_handler.get_check_run_text(out=push_out, err=push_err)
-                            output["title"] = self.check_run_handler.get_check_run_title(
-                                "Build container", err=push_err, out=push_out, passed=False
-                            )
-                            err_msg: str = f"Failed to build and push {_container_repository_and_tag}"
-                            if pull_request:
-                                await github_api_call(
-                                    pull_request.create_issue_comment,
-                                    err_msg,
-                                    logger=self.logger,
-                                    log_prefix=self.log_prefix,
-                                )
-
-                            if self.github_webhook.slack_webhook_url:
-                                message = f"```\n{self.github_webhook.repository_full_name} {err_msg}.\n```\n"
-                                send_slack_message(
-                                    message=message,
-                                    webhook_url=self.github_webhook.slack_webhook_url,
-                                    logger=self.logger,
-                                    log_prefix=self.log_prefix,
-                                )
-
-                    if build_rc and not push_failed and not is_open_pr and lock_path and build_sha:
-                        self._record_completed_sha(
-                            lock_path,
-                            build_sha,
-                            logger=self.logger,
-                            log_prefix=self.log_prefix,
-                        )
-
-                    # Concluded after the push, so a push-triggered build that owns the check still pushes.
-                    # Success needs both results: a failed push must never conclude the check as success.
-                    if pull_request and set_check:
-                        if push_failed:
-                            return await self.check_run_handler.set_check_failure(
-                                name=BUILD_CONTAINER_STR, output=output
-                            )
-                        await self.check_run_handler.set_check_success(name=BUILD_CONTAINER_STR, output=output)
-                        return
+                # Concluded after the push, so a push-triggered build that owns the check still pushes.
+                # Success needs both results: a failed push must never conclude the check as success.
+                if pull_request and set_check:
+                    if push_failed:
+                        return await self.check_run_handler.set_check_failure(name=BUILD_CONTAINER_STR, output=output)
+                    await self.check_run_handler.set_check_success(name=BUILD_CONTAINER_STR, output=output)
+                    return
         finally:
             # Only deregister ourselves: a cancelled build must not drop its replacement
             if build_key is not None:

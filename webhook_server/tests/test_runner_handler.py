@@ -134,57 +134,65 @@ class CherryPickMocks:
     to_thread: Mock
 
 
+def _build_mock_github_webhook(tmp_path: Path) -> Mock:
+    """Create a baseline mock GithubWebhook instance shared across runner test classes."""
+    mock_webhook = Mock()
+    mock_webhook.hook_data = {"action": "opened"}
+    mock_webhook.logger = Mock()
+    mock_webhook.log_prefix = "[TEST]"
+    mock_webhook.repository = Mock()
+    mock_webhook.repository.clone_url = "https://github.com/test/repo.git"
+    mock_webhook.repository.owner.login = "test-owner"
+    mock_webhook.repository.owner.email = "test@example.com"
+    mock_webhook.last_commit = Mock(sha="abc123")
+    mock_webhook.active_check_runs = {}
+    mock_webhook.token = "test-token"
+    mock_webhook.clone_repo_dir = "/tmp/test-repo"
+    mock_webhook.mask_sensitive = True
+    mock_webhook.tox = {"main": "all"}
+    mock_webhook.tox_python_version = "3.12"
+    mock_webhook.tox_args = ""
+    mock_webhook.pre_commit = True
+    mock_webhook.build_and_push_container = True
+    mock_webhook.pypi = {"token": "dummy"}
+    mock_webhook.conventional_title = "feat,fix,docs,style,refactor,perf,test,build,ci,chore,revert"
+    mock_webhook.container_repository = "ghcr.io/test/repo"
+    mock_webhook.container_tag = "latest"
+    mock_webhook.container_repository_username = "test-user"
+    mock_webhook.container_repository_password = "test-pass"  # pragma: allowlist secret
+    mock_webhook.slack_webhook_url = "https://hooks.slack.com/test"
+    mock_webhook.repository_full_name = "test/repo"
+    mock_webhook.repository_name = "repo"
+    mock_webhook.dockerfile = "Dockerfile"
+    mock_webhook.container_context = ""
+    mock_webhook.container_build_args = []
+    mock_webhook.container_command_args = []
+    mock_webhook.container_oci_annotations_enabled = False
+    mock_webhook.container_oci_static_annotations = {}
+    mock_webhook.container_oci_auto_annotations = {
+        "created": True,
+        "source": True,
+        "revision": True,
+        "version": True,
+        "title": True,
+    }
+    mock_webhook.ctx = None
+    mock_webhook.custom_check_runs = []
+    mock_webhook.ai_features = None
+    mock_webhook.config = Mock()
+    mock_webhook.config.data_dir = str(tmp_path / "check-slot-data")
+    mock_webhook.config.get_value = Mock(return_value=None)
+    mock_webhook.max_concurrent_checks = 4
+    return mock_webhook
+
+
 class TestRunnerHandler:
     """Test suite for RunnerHandler class."""
 
     @pytest.fixture
     def mock_github_webhook(self, tmp_path: Path) -> Mock:
         """Create a mock GithubWebhook instance."""
-        mock_webhook = Mock()
-        mock_webhook.hook_data = {"action": "opened"}
-        mock_webhook.logger = Mock()
-        mock_webhook.log_prefix = "[TEST]"
-        mock_webhook.repository = Mock()
-        mock_webhook.repository.clone_url = "https://github.com/test/repo.git"
-        mock_webhook.repository.owner.login = "test-owner"
-        mock_webhook.repository.owner.email = "test@example.com"
-        mock_webhook.token = "test-token"
-        mock_webhook.clone_repo_dir = "/tmp/test-repo"
-        mock_webhook.tox = {"main": "all"}
-        mock_webhook.tox_python_version = "3.12"
-        mock_webhook.tox_args = ""
-        mock_webhook.pre_commit = True
-        mock_webhook.build_and_push_container = True
-        mock_webhook.pypi = {"token": "dummy"}
-        mock_webhook.conventional_title = "feat,fix,docs,style,refactor,perf,test,build,ci,chore,revert"
-        mock_webhook.container_repository = "ghcr.io/test/repo"
-        mock_webhook.container_tag = "latest"
-        mock_webhook.container_repository_username = "test-user"
-        mock_webhook.container_repository_password = "test-pass"  # pragma: allowlist secret
-        mock_webhook.slack_webhook_url = "https://hooks.slack.com/test"
-        mock_webhook.repository_full_name = "test/repo"
-        mock_webhook.repository_name = "repo"
-        mock_webhook.dockerfile = "Dockerfile"
-        mock_webhook.container_context = ""
-        mock_webhook.container_build_args = []
-        mock_webhook.container_command_args = []
-        mock_webhook.container_oci_annotations_enabled = False
-        mock_webhook.container_oci_static_annotations = {}
-        mock_webhook.container_oci_auto_annotations = {
-            "created": True,
-            "source": True,
-            "revision": True,
-            "version": True,
-            "title": True,
-        }
-        mock_webhook.ctx = None
-        mock_webhook.custom_check_runs = []
-        mock_webhook.ai_features = None
-        mock_webhook.config = Mock()
-        mock_webhook.config.data_dir = str(tmp_path / "check-slot-data")
-        mock_webhook.config.get_value = Mock(return_value=None)
-        mock_webhook.max_concurrent_checks = 4
-        return mock_webhook
+        return _build_mock_github_webhook(tmp_path)
 
     @pytest.fixture
     def mock_owners_file_handler(self) -> Mock:
@@ -3314,7 +3322,7 @@ class TestRunCheck:
     def mock_pull_request(self) -> Mock:
         mock_pr = Mock(number=123)
         mock_pr.base = Mock(ref="main")
-        mock_pr.head = Mock(ref="feature-branch")
+        mock_pr.head = Mock(ref="feature-branch", sha="pr-head-sha")
         return mock_pr
 
     @pytest.mark.asyncio
@@ -4035,44 +4043,18 @@ class TestRunnerHandlerCheckConcurrency:
         live_sha: str | None = None,
         active_checks: set[str] | None = None,
     ) -> tuple[RunnerHandler, Mock]:
-        webhook = Mock()
-        webhook.hook_data = {"action": "opened"}
-        webhook.logger = Mock()
+        webhook = _build_mock_github_webhook(tmp_path)
         webhook.log_prefix = f"[PR:{pr_number}]"
-        webhook.repository = Mock()
         live_pr = Mock(state=live_state)
         live_pr.head = Mock(sha=live_sha or sha)
         webhook.repository.get_pull = Mock(return_value=live_pr)
         webhook.repository_by_github_app = Mock()
         webhook.last_commit = Mock(sha=sha)
         webhook.active_check_runs = {(sha, name): Mock() for name in (active_checks or set())}
-        webhook.token = "test-token"
         webhook.clone_repo_dir = str(tmp_path / f"clone-{pr_number}")
-        webhook.mask_sensitive = True
-        webhook.tox = {"main": "all"}
         webhook.tox_python_version = ""
-        webhook.tox_args = ""
-        webhook.pre_commit = True
-        webhook.pypi = {"token": "dummy"}
-        webhook.build_and_push_container = True
-        webhook.container_repository = "ghcr.io/test/repo"
-        webhook.container_tag = "latest"
-        webhook.container_repository_username = "u"
-        webhook.container_repository_password = "p"  # pragma: allowlist secret
-        webhook.repository_full_name = "test/repo"
-        webhook.repository_name = "repo"
-        webhook.dockerfile = "Dockerfile"
-        webhook.container_context = ""
-        webhook.container_build_args = []
-        webhook.container_command_args = []
-        webhook.container_oci_annotations_enabled = False
-        webhook.container_oci_static_annotations = {}
-        webhook.container_oci_auto_annotations = {}
-        webhook.container_repository_and_tag = Mock(return_value=f"ghcr.io/test/repo:pr-{pr_number}")
-        webhook.conventional_title = "feat,fix"
-        webhook.ai_features = None
         webhook.slack_webhook_url = ""
-        webhook.custom_check_runs = []
+        webhook.container_repository_and_tag = Mock(return_value=f"ghcr.io/test/repo:pr-{pr_number}")
         webhook.config = Mock(data_dir=str(tmp_path / "shared-data"))
         webhook.max_concurrent_checks = max_concurrent_checks
 
@@ -4346,3 +4328,91 @@ class TestRunnerHandlerCheckConcurrency:
         retest.check_run_handler.set_check_queued.assert_awaited_once_with(name=TOX_STR)
         retest.check_run_handler.set_check_in_progress.assert_awaited_once_with(name=TOX_STR)
         retest.check_run_handler.set_check_success.assert_awaited_once()
+
+    async def test_waiting_check_skips_when_live_pr_lookup_fails(self, tmp_path: Path) -> None:
+        """If live PR state cannot be verified after waiting, the queued check is cancelled rather than started."""
+        holder_started = asyncio.Event()
+        release_holder = asyncio.Event()
+        holder, holder_pr = self._make_handler(
+            tmp_path, pr_number=1, sha="sha-1", max_concurrent_checks=1, active_checks={TOX_STR}
+        )
+        waiter, waiter_pr = self._make_handler(
+            tmp_path, pr_number=2, sha="sha-2", max_concurrent_checks=1, active_checks={TOX_STR}
+        )
+        waiter.repository.get_pull = Mock(side_effect=RuntimeError("GitHub unavailable"))
+
+        @asynccontextmanager
+        async def fake_checkout(*_args: Any, **_kwargs: Any) -> AsyncGenerator[tuple[bool, str, str, str]]:
+            yield (True, str(tmp_path / "wt"), "", "")
+
+        async def fake_run_command(*_args: Any, **_kwargs: Any) -> tuple[bool, str, str]:
+            if not holder_started.is_set():
+                holder_started.set()
+                await release_holder.wait()
+            return (True, "ok", "")
+
+        with (
+            patch.object(RunnerHandler, "_checkout_worktree", side_effect=fake_checkout) as mock_checkout,
+            patch("webhook_server.libs.handlers.runner_handler.run_command", side_effect=fake_run_command),
+            patch("asyncio.to_thread", new=inline_github_api_call),
+        ):
+            t_holder = asyncio.create_task(holder.run_tox(holder_pr))
+            await asyncio.wait_for(holder_started.wait(), timeout=5.0)
+            t_waiter = asyncio.create_task(waiter.run_tox(waiter_pr))
+            await asyncio.sleep(0)
+            release_holder.set()
+            await asyncio.wait_for(asyncio.gather(t_holder, t_waiter), timeout=5.0)
+
+        assert mock_checkout.call_count == 1
+        waiter.check_run_handler.set_check_in_progress.assert_not_awaited()
+        waiter.check_run_handler.set_check_run_status.assert_awaited_once()
+        assert waiter.check_run_handler.set_check_run_status.call_args.kwargs["conclusion"] == "cancelled"
+
+    async def test_explicit_container_push_runs_after_waiting_and_does_not_hold_build_lock_while_queued(
+        self, tmp_path: Path
+    ) -> None:
+        """Explicit /build-and-push-container survives head moves while queued and never holds build locks."""
+        holder_started = asyncio.Event()
+        release_holder = asyncio.Event()
+        holder, holder_pr = self._make_handler(
+            tmp_path, pr_number=1, sha="sha-1", max_concurrent_checks=1, active_checks={TOX_STR}
+        )
+        pusher, pusher_pr = self._make_handler(
+            tmp_path,
+            pr_number=2,
+            sha="sha-old",
+            live_sha="sha-newer",
+            max_concurrent_checks=1,
+            active_checks=set(),
+        )
+        pusher_pr.create_issue_comment = Mock()
+
+        @asynccontextmanager
+        async def fake_checkout(*_args: Any, **_kwargs: Any) -> AsyncGenerator[tuple[bool, str, str, str]]:
+            yield (True, str(tmp_path / "wt"), "", "")
+
+        async def fake_run_command(*_args: Any, **_kwargs: Any) -> tuple[bool, str, str]:
+            if not holder_started.is_set():
+                holder_started.set()
+                await release_holder.wait()
+            return (True, "ok", "")
+
+        with (
+            patch.object(RunnerHandler, "_checkout_worktree", side_effect=fake_checkout),
+            patch("webhook_server.libs.handlers.runner_handler.run_command", side_effect=fake_run_command),
+            patch.object(pusher, "run_podman_command", new=AsyncMock(return_value=(True, "ok", ""))) as mock_podman,
+            patch("asyncio.to_thread", new=inline_github_api_call),
+        ):
+            t_holder = asyncio.create_task(holder.run_tox(holder_pr))
+            await asyncio.wait_for(holder_started.wait(), timeout=5.0)
+            t_push = asyncio.create_task(pusher.run_build_container(pull_request=pusher_pr, push=True, set_check=False))
+            await asyncio.sleep(0)
+
+            # While waiting for a check slot, the queued build must NOT be registered as an active build
+            assert not _ACTIVE_CONTAINER_BUILDS
+
+            release_holder.set()
+            await asyncio.wait_for(asyncio.gather(t_holder, t_push), timeout=5.0)
+
+        # Build + push both executed instead of being silently dropped
+        assert mock_podman.await_count == 2
