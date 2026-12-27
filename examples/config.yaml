@@ -8,6 +8,7 @@ mask-sensitive-data: true # Mask sensitive data in logs (default: true). Set to 
 
 # Server configuration
 disable-ssl-warnings: true # Disable SSL warnings (useful in production to reduce log noise from SSL certificate issues)
+max-concurrent-checks: 20 # Maximum heavy checks (tox, pre-commit, python-module-install, custom checks, build-container) running at once across all workers (default: 20)
 
 github-app-id: 123456 # GitHub app id
 github-tokens:

@@ -34,6 +34,9 @@ def mock_github_webhook(tmp_path: Path) -> Mock:
     mock_webhook.security_committer_identity_check = False
     mock_webhook.security_mandatory = False
     mock_webhook.custom_check_runs = []
+    mock_webhook.last_commit = Mock(sha="abc123")
+    mock_webhook.config = Mock(data_dir=str(tmp_path))
+    mock_webhook.max_concurrent_checks = 20
     return mock_webhook
 
 

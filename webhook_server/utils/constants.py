@@ -24,6 +24,7 @@ NON_BLOCKING_CHECK_CONCLUSIONS: Final[frozenset[str]] = frozenset({
 CHECK_COMMAND_TIMEOUT_SECONDS: int = 3600
 # No timeout by default; without one a hung container build/push/login never returns.
 CONTAINER_COMMAND_TIMEOUT_SECONDS: int = 3600
+DEFAULT_MAX_CONCURRENT_CHECKS: int = 20
 ADD_STR: str = "add"
 DELETE_STR: str = "delete"
 CAN_BE_MERGED_STR: str = "can-be-merged"

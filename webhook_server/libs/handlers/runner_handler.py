@@ -10,7 +10,7 @@ import shlex
 import signal
 import time
 from asyncio import Task
-from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -26,6 +26,11 @@ from webhook_server.libs.ai_cli import call_ai, get_ai_config
 from webhook_server.libs.handlers.check_run_handler import CheckRunHandler, CheckRunOutput
 from webhook_server.libs.handlers.owners_files_handler import OwnersFileHandler
 from webhook_server.utils import helpers as helpers_module
+from webhook_server.utils.check_concurrency import (
+    SlotAcquisition,
+    acquire_check_slot,
+    check_slots_dir,
+)
 from webhook_server.utils.constants import (
     AI_RESOLVED_CONFLICTS_LABEL,
     BUILD_CONTAINER_STR,
@@ -33,6 +38,7 @@ from webhook_server.utils.constants import (
     CHERRY_PICKED_LABEL,
     CONTAINER_COMMAND_TIMEOUT_SECONDS,
     CONVENTIONAL_TITLE_STR,
+    DEFAULT_MAX_CONCURRENT_CHECKS,
     GITHUB_WEB_FLOW_LOGIN,
     GITHUB_WEB_FLOW_USER_ID,
     PRE_COMMIT_STR,
@@ -346,72 +352,202 @@ class RunnerHandler:
 
         return rc, out, err
 
+    def _check_slot_config(self) -> tuple[int, Path]:
+        raw_limit = getattr(self.github_webhook, "max_concurrent_checks", DEFAULT_MAX_CONCURRENT_CHECKS)
+        max_slots = (
+            raw_limit
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1
+            else DEFAULT_MAX_CONCURRENT_CHECKS
+        )
+        raw_data_dir = getattr(getattr(self.github_webhook, "config", None), "data_dir", None)
+        data_dir = raw_data_dir if isinstance(raw_data_dir, str) and raw_data_dir else None
+        return max_slots, check_slots_dir(data_dir=data_dir)
+
+    @contextlib.asynccontextmanager
+    async def _acquire_check_slot(
+        self,
+        *,
+        check_name: str,
+        on_wait: Callable[[], Awaitable[None]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> AsyncGenerator[SlotAcquisition]:
+        max_slots, slot_dir = self._check_slot_config()
+        async with acquire_check_slot(
+            max_slots=max_slots,
+            slot_dir=slot_dir,
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+            check_name=check_name,
+            on_wait=on_wait,
+            should_cancel=should_cancel,
+        ) as slot:
+            yield slot
+
+    async def _get_expected_pr_sha(self, pull_request: PullRequest) -> str:
+        last_commit = getattr(self.github_webhook, "last_commit", None)
+        last_commit_sha = getattr(last_commit, "sha", None) if last_commit is not None else None
+        if isinstance(last_commit_sha, str) and last_commit_sha:
+            return last_commit_sha
+        head_sha = await github_api_call(
+            lambda: pull_request.head.sha,
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+        if not isinstance(head_sha, str) or not head_sha:
+            raise ValueError(f"Could not determine head SHA for pull request #{pull_request.number}")
+        return head_sha
+
+    async def _ensure_check_queued(self, check_name: str) -> None:
+        last_commit = getattr(self.github_webhook, "last_commit", None)
+        head_sha = getattr(last_commit, "sha", None) if last_commit is not None else None
+        raw_active = getattr(self.github_webhook, "active_check_runs", None)
+        if (
+            isinstance(head_sha, str)
+            and head_sha
+            and isinstance(raw_active, dict)
+            and (head_sha, check_name) in raw_active
+        ):
+            return
+        await self.check_run_handler.set_check_queued(name=check_name)
+
+    async def _stale_pr_reason(self, pull_request: PullRequest, expected_sha: str) -> str | None:
+        if not expected_sha:
+            return f"Could not verify pull request #{pull_request.number} head SHA after waiting for a check slot."
+
+        def _fetch_live_pr_state() -> tuple[str, str]:
+            live_pr = self.repository.get_pull(pull_request.number)
+            raw_head = getattr(getattr(live_pr, "head", None), "sha", None)
+            live_sha = raw_head if isinstance(raw_head, str) else ""
+            return str(live_pr.state), live_sha
+
+        try:
+            live_state, live_head_sha = await github_api_call(
+                _fetch_live_pr_state,
+                logger=self.logger,
+                log_prefix=self.log_prefix,
+            )
+        except asyncio.CancelledError:
+            raise
+        except GithubException as ex:
+            if ex.status == 404:
+                return f"Pull request #{pull_request.number} no longer exists (HTTP 404)."
+            self.logger.exception(
+                f"{self.log_prefix} Could not verify PR #{pull_request.number} state after waiting for slot "
+                f"(HTTP {ex.status}); skipping queued check"
+            )
+            return (
+                f"Could not verify pull request #{pull_request.number} state after waiting for a check slot "
+                f"(HTTP {ex.status})."
+            )
+        except Exception:
+            self.logger.exception(
+                f"{self.log_prefix} Could not verify PR #{pull_request.number} state after waiting for slot; "
+                "skipping queued check"
+            )
+            return f"Could not verify pull request #{pull_request.number} state after waiting for a check slot."
+
+        if live_state != "open":
+            return f"Pull request #{pull_request.number} is no longer open (state={live_state})."
+        if not live_head_sha:
+            return f"Could not verify pull request #{pull_request.number} live head SHA after waiting for a check slot."
+        if live_head_sha != expected_sha:
+            return f"Pull request #{pull_request.number} head moved from {expected_sha[:7]} to {live_head_sha[:7]}."
+        return None
+
     async def run_check(self, pull_request: PullRequest, check_config: CheckConfig) -> None:
         """Unified check execution method for both built-in and custom checks.
 
         This method handles the common lifecycle for all command-based checks:
-        1. Set check to in_progress
-        2. Checkout worktree
-        3. Execute command
-        4. Report success or failure
+        1. Acquire a server-wide check slot (staying queued while waiting)
+        2. Skip if the PR was closed or got a newer commit while waiting
+        3. Set check to in_progress
+        4. Checkout worktree
+        5. Execute command
+        6. Report success or failure
 
         Args:
             pull_request: The pull request to run the check on.
             check_config: Configuration for the check (name, command, title, use_cwd).
         """
         try:
-            if await self.check_run_handler.is_check_run_in_progress(check_run=check_config.name):
-                self.logger.debug(f"{self.log_prefix} Check run is in progress, re-running {check_config.name}.")
+            expected_sha = await self._get_expected_pr_sha(pull_request=pull_request)
 
-            self.logger.info(f"{self.log_prefix} Starting check: {check_config.name}")
-            await self.check_run_handler.set_check_in_progress(name=check_config.name)
+            async def _ensure_queued() -> None:
+                await self._ensure_check_queued(check_name=check_config.name)
 
-            async with self._checkout_worktree(pull_request=pull_request) as (success, worktree_path, out, err):
-                output: CheckRunOutput = {
-                    "title": check_config.title,
-                    "summary": "",
-                    "text": None,
-                }
-
-                if not success:
-                    self.logger.error(f"{self.log_prefix} Repository preparation failed for {check_config.name}")
-                    output["summary"] = self.check_run_handler.get_check_run_summary(out=out, err=err)
-                    output["text"] = self.check_run_handler.get_check_run_text(out=out, err=err)
-                    output["title"] = self.check_run_handler.get_check_run_title(
-                        check_config.title, err=err, out=out, passed=False
+            async with self._acquire_check_slot(
+                check_name=check_config.name,
+                on_wait=_ensure_queued,
+            ) as slot:
+                if slot.waited:
+                    stale_reason = await self._stale_pr_reason(
+                        pull_request=pull_request,
+                        expected_sha=expected_sha,
                     )
-                    return await self.check_run_handler.set_check_failure(name=check_config.name, output=output)
+                    if stale_reason:
+                        self.logger.info(f"{self.log_prefix} Skipping queued check {check_config.name}: {stale_reason}")
+                        await self.check_run_handler.set_check_run_status(
+                            check_run=check_config.name,
+                            conclusion="cancelled",
+                            output={
+                                "title": f"{check_config.title} skipped",
+                                "summary": stale_reason,
+                            },
+                        )
+                        return
 
-                # Build command with worktree path substitution
-                # Use replace() instead of format() to avoid KeyError on other braces in user commands
-                cmd = check_config.command.replace("{worktree_path}", worktree_path)
-                # NOTE: Removed debug log of command to prevent secret leakage
+                if await self.check_run_handler.is_check_run_in_progress(check_run=check_config.name):
+                    self.logger.debug(f"{self.log_prefix} Check run is in progress, re-running {check_config.name}.")
 
-                # Execute command - use cwd if configured, otherwise command should include paths
-                cwd = worktree_path if check_config.use_cwd else None
-                # No TimeoutError handling below: run_command reports a timeout as rc=False with the
-                # notice appended to stderr, so it lands in summary/text like any other failure.
-                rc, out, err = await run_command(
-                    command=cmd,
-                    log_prefix=self.log_prefix,
-                    mask_sensitive=self.github_webhook.mask_sensitive,
-                    cwd=cwd,
-                    timeout=CHECK_COMMAND_TIMEOUT_SECONDS,
-                )
+                self.logger.info(f"{self.log_prefix} Starting check: {check_config.name}")
+                await self.check_run_handler.set_check_in_progress(name=check_config.name)
 
-                output["summary"] = self.check_run_handler.get_check_run_summary(err=err, out=out)
-                output["text"] = self.check_run_handler.get_check_run_text(err=err, out=out)
-                output["title"] = self.check_run_handler.get_check_run_title(
-                    check_config.title, err=err, out=out, passed=rc
-                )
+                async with self._checkout_worktree(pull_request=pull_request) as (success, worktree_path, out, err):
+                    output: CheckRunOutput = {
+                        "title": check_config.title,
+                        "summary": "",
+                        "text": None,
+                    }
 
-                if rc:
-                    self.logger.info(f"{self.log_prefix} Check {check_config.name} completed successfully")
-                    await self.check_run_handler.set_check_success(name=check_config.name, output=output)
-                    return
-                else:
-                    self.logger.info(f"{self.log_prefix} Check {check_config.name} failed")
-                    return await self.check_run_handler.set_check_failure(name=check_config.name, output=output)
+                    if not success:
+                        self.logger.error(f"{self.log_prefix} Repository preparation failed for {check_config.name}")
+                        output["summary"] = self.check_run_handler.get_check_run_summary(out=out, err=err)
+                        output["text"] = self.check_run_handler.get_check_run_text(out=out, err=err)
+                        output["title"] = self.check_run_handler.get_check_run_title(
+                            check_config.title, err=err, out=out, passed=False
+                        )
+                        return await self.check_run_handler.set_check_failure(name=check_config.name, output=output)
+
+                    # Build command with worktree path substitution
+                    # Use replace() instead of format() to avoid KeyError on other braces in user commands
+                    cmd = check_config.command.replace("{worktree_path}", worktree_path)
+                    # NOTE: Removed debug log of command to prevent secret leakage
+
+                    # Execute command - use cwd if configured, otherwise command should include paths
+                    cwd = worktree_path if check_config.use_cwd else None
+                    # No TimeoutError handling below: run_command reports a timeout as rc=False with the
+                    # notice appended to stderr, so it lands in summary/text like any other failure.
+                    rc, out, err = await run_command(
+                        command=cmd,
+                        log_prefix=self.log_prefix,
+                        mask_sensitive=self.github_webhook.mask_sensitive,
+                        cwd=cwd,
+                        timeout=CHECK_COMMAND_TIMEOUT_SECONDS,
+                    )
+
+                    output["summary"] = self.check_run_handler.get_check_run_summary(err=err, out=out)
+                    output["text"] = self.check_run_handler.get_check_run_text(err=err, out=out)
+                    output["title"] = self.check_run_handler.get_check_run_title(
+                        check_config.title, err=err, out=out, passed=rc
+                    )
+
+                    if rc:
+                        self.logger.info(f"{self.log_prefix} Check {check_config.name} completed successfully")
+                        await self.check_run_handler.set_check_success(name=check_config.name, output=output)
+                        return
+                    else:
+                        self.logger.info(f"{self.log_prefix} Check {check_config.name} failed")
+                        return await self.check_run_handler.set_check_failure(name=check_config.name, output=output)
 
         except asyncio.CancelledError:
             self.logger.debug(f"{self.log_prefix} Check {check_config.name} cancelled")
@@ -1320,6 +1456,79 @@ class RunnerHandler:
                 or tag
             )
 
+        # Fast same-process duplicate guard before waiting for a check slot.
+        if build_key is not None and build_sha and not force and not push:
+            active_in_process = _ACTIVE_CONTAINER_BUILDS.get(build_key)
+            if (
+                active_in_process is not None
+                and not active_in_process.task.done()
+                and active_in_process.sha == build_sha
+            ):
+                self.logger.info(
+                    f"{self.log_prefix} {BUILD_CONTAINER_STR} already running for {build_sha}, skipping duplicate build"
+                )
+                if is_open_pr:
+                    await self._complete_queued_build_check()
+                return
+
+        async def _ensure_build_queued() -> None:
+            await self._ensure_check_queued(check_name=BUILD_CONTAINER_STR)
+
+        # Acquire a server-wide check slot BEFORE claiming the per-target build lock so queued
+        # builds never hold the target lock or consume another build's lock-wait timeout.
+        async with self._acquire_check_slot(
+            check_name=BUILD_CONTAINER_STR,
+            on_wait=_ensure_build_queued if (pull_request and set_check) else None,
+        ) as slot:
+            if slot.waited and is_open_pr and pull_request is not None and not push:
+                stale_reason = await self._stale_pr_reason(
+                    pull_request=pull_request,
+                    expected_sha=build_sha,
+                )
+                if stale_reason:
+                    self.logger.info(f"{self.log_prefix} Skipping queued {BUILD_CONTAINER_STR}: {stale_reason}")
+                    if set_check:
+                        await self.check_run_handler.set_check_run_status(
+                            check_run=BUILD_CONTAINER_STR,
+                            conclusion="cancelled",
+                            output={"title": "Build container skipped", "summary": stale_reason},
+                        )
+                    return
+
+            await self._run_build_container_in_slot(
+                pull_request=pull_request,
+                push=push,
+                set_check=set_check,
+                is_merged=is_merged,
+                tag=tag,
+                command_args=command_args,
+                force=force,
+                container_repository_and_tag=_container_repository_and_tag,
+                revision=revision,
+                is_open_pr=is_open_pr,
+                build_key=build_key,
+                build_sha=build_sha,
+                current_head_sha=current_head_sha,
+            )
+
+    async def _run_build_container_in_slot(
+        self,
+        *,
+        pull_request: PullRequest | None,
+        push: bool,
+        set_check: bool,
+        is_merged: bool,
+        tag: str,
+        command_args: str,
+        force: bool,
+        container_repository_and_tag: str | None,
+        revision: str | None,
+        is_open_pr: bool,
+        build_key: tuple[str, str] | None,
+        build_sha: str,
+        current_head_sha: str,
+    ) -> None:
+        _container_repository_and_tag = container_repository_and_tag
         current_task = asyncio.current_task()
         superseded_task: Task[None] | None = None
         wait_for_task: Task[None] | None = None

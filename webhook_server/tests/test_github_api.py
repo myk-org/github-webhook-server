@@ -1727,6 +1727,28 @@ class TestAllowMergeCommandConfig:
             verified_extra_dicts = [extra_dict for value, extra_dict in get_value_calls if value == "verified-job"]
             assert verified_extra_dicts == [local_config]
 
+    @pytest.mark.parametrize(
+        ("root_value", "local_value", "expected"),
+        [
+            pytest.param(None, 99, 20, id="default-ignores-local"),
+            pytest.param(2, 50, 2, id="root-value-ignores-local"),
+        ],
+    )
+    def test_max_concurrent_checks_uses_root_config_only(
+        self,
+        process_github_webhook: GithubWebhook,
+        root_value: int | None,
+        local_value: int,
+        expected: int,
+    ) -> None:
+        """max-concurrent-checks is server-wide and ignores repo-local overrides."""
+        root_data: dict[str, Any] = {"repositories": {"test-repo": {"name": "org/test-repo"}}}
+        if root_value is not None:
+            root_data["max-concurrent-checks"] = root_value
+        with patch.object(type(process_github_webhook.config), "root_data", root_data):
+            process_github_webhook._repo_data_from_config(repository_config={"max-concurrent-checks": local_value})
+        assert process_github_webhook.max_concurrent_checks == expected
+
 
 class TestWelcomeExtraInfoConfigGuard:
     """Tests for welcome-extra-info runtime guard in _repo_data_from_config."""

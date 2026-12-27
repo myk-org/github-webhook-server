@@ -27,6 +27,7 @@ class Config:
         self.exists()
         self.repositories_exists()
         self.validate_labels_config()
+        self.validate_max_concurrent_checks()
         self._apply_masking()
 
     def _apply_masking(self) -> None:
@@ -78,6 +79,18 @@ class Config:
                             f"Invalid label categories in enabled-labels for repository '{repo_name}': "
                             f"{sorted(invalid)}. Valid categories: {sorted(CONFIGURABLE_LABEL_CATEGORIES)}"
                         )
+
+    def validate_max_concurrent_checks(self) -> None:
+        """Validate max-concurrent-checks if present in global config.
+
+        Raises:
+            ValueError: If max-concurrent-checks is not an integer >= 1.
+        """
+        raw = self.root_data.get("max-concurrent-checks")
+        if raw is None:
+            return
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise ValueError(f"Invalid max-concurrent-checks value {raw!r}: must be an integer >= 1")
 
     @property
     def root_data(self) -> dict[str, Any]:

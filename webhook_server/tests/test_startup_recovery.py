@@ -178,6 +178,22 @@ class TestRecoverInterruptedPullRequests:
             assert stamps[0].kwargs["status"] == IN_PROGRESS_STR
             assert stamps[0].kwargs["output"]["title"].startswith(f"{run.name} restarting after server restart")
 
+    async def test_queued_interrupted_check_stays_queued_when_stamped(self, stack: dict[str, Mock]) -> None:
+        """Interrupted checks that were queued before restart remain queued until they acquire a check slot."""
+        item = _item([(TOX_STR, 1)])
+        wh, _, check_run_mocks = _make_github_webhook(item, supported_retests=[TOX_STR])
+        check_run_mocks[1].status = QUEUED_STR
+
+        with (
+            patch("webhook_server.utils.startup_recovery.GithubWebhook", return_value=wh),
+            patch("asyncio.to_thread", new=_inline_to_thread),
+        ):
+            await recover_interrupted_pull_requests([item])
+
+        stamps = _stamp_calls(check_run_mocks[1])
+        assert len(stamps) == 1
+        assert stamps[0].kwargs["status"] == QUEUED_STR
+
     @pytest.mark.parametrize(
         ("pr_state", "live_head_sha", "expected_reason"),
         [

@@ -209,6 +209,14 @@ properties:
   max-workers:
     type: integer
     description: Maximum number of workers to run
+  max-concurrent-checks:
+    type: integer
+    minimum: 1
+    default: 20
+    description: >-
+      Maximum number of heavy checks (tox, pre-commit, python-module-install,
+      custom checks, and build-container) allowed to run concurrently across all
+      server workers
   webhook-secret:
     type: string
     description: Secret for validating webhook

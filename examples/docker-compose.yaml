@@ -2,6 +2,9 @@ services:
   github-webhook-server:
     container_name: github-webhook-server
     build: ghcr.io/myk-org/github-webhook-server:latest
+    mem_limit: 8g
+    memswap_limit: 8g # Equal to mem_limit disables swap so a busy container cannot thrash host swap
+    cpus: 4.0
     volumes:
       - "./webhook_server_data_dir:/home/podman/data:Z" # Should include config.yaml and webhook-server.private-key.pem
       # Mount temporary directories to prevent boot ID mismatch issues

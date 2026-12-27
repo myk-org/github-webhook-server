@@ -288,7 +288,8 @@ async def _seed_active_check_runs(
     github_webhook: GithubWebhook,
     head_sha: str,
     checks: list[InterruptedCheckRun],
-) -> None:
+) -> dict[str, str]:
+    seeded_statuses: dict[str, str] = {}
     for check in checks:
         try:
             check_run_obj = await github_api_call(
@@ -360,6 +361,9 @@ async def _seed_active_check_runs(
             continue
 
         github_webhook.active_check_runs[(head_sha, check.check_name)] = check_run_obj
+        seeded_statuses[check.check_name] = str(live_status)
+
+    return seeded_statuses
 
 
 async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio.Semaphore) -> None:
@@ -406,7 +410,7 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
 
             # Pre-seed active_check_runs before PR verification/cloning so the orphan safety net
             # concludes every queued check run even if a later bootstrap step fails.
-            await _seed_active_check_runs(
+            seeded_statuses = await _seed_active_check_runs(
                 github_webhook=github_webhook,
                 head_sha=item.head_sha,
                 checks=item.checks,
@@ -587,10 +591,11 @@ async def _recover_pull_request(item: InterruptedPullRequest, semaphore: asyncio
                 check_run_obj = github_webhook.active_check_runs.get((item.head_sha, check_name))
                 if check_run_obj is None:
                     continue
+                stamp_status = QUEUED_STR if seeded_statuses.get(check_name) == QUEUED_STR else IN_PROGRESS_STR
                 try:
                     await github_api_call(
                         check_run_obj.edit,
-                        status=IN_PROGRESS_STR,
+                        status=stamp_status,
                         external_id=STARTUP_RECOVERED_EXTERNAL_ID,
                         output={
                             "title": f"{check_name} restarting after server restart",
