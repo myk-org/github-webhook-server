@@ -217,7 +217,7 @@ max-workers: 20
 max-concurrent-checks: 20
 ```
 
-Restart the server after changing `ip-bind`, `port`, or `max-workers`. `max-concurrent-checks` (default `4`) caps how many heavy checks (`tox`, `pre-commit`, `python-module-install`, custom checks, and `build-container`) run at once across all workers. If you change `webhook-ip`, restart too so the startup bootstrap can update the repository webhook.
+Restart the server after changing `ip-bind`, `port`, or `max-workers`. `max-concurrent-checks` (default `20`) caps how many heavy checks (`tox`, `pre-commit`, `python-module-install`, custom checks, and `build-container`) run at once across all workers. If you change `webhook-ip`, restart too so the startup bootstrap can update the repository webhook.
 
 See [Environment Variables](environment-variables.html) for startup toggles such as log viewer and MCP support.
 
