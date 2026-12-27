@@ -54,7 +54,7 @@ class TestConfigSchema:
             "ip-bind": "0.0.0.0",
             "port": 8080,
             "max-workers": 20,
-            "max-concurrent-checks": 4,
+            "max-concurrent-checks": 20,
             "webhook-secret": "secret123",  # pragma: allowlist secret
             "verify-github-ips": True,
             "verify-cloudflare-ips": False,
@@ -155,7 +155,7 @@ class TestConfigSchema:
         assert schema["$defs"]["welcome-extra-info"]["maxLength"] == 10240
         assert global_props["max-concurrent-checks"]["type"] == "integer"
         assert global_props["max-concurrent-checks"]["minimum"] == 1
-        assert global_props["max-concurrent-checks"]["default"] == 4
+        assert global_props["max-concurrent-checks"]["default"] == 20
         assert "max-concurrent-checks" not in repo_props
         for props in (global_props, repo_props):
             assert props["welcome-extra-info"]["$ref"] == "#/$defs/welcome-extra-info"

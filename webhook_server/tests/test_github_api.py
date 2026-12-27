@@ -1730,7 +1730,7 @@ class TestAllowMergeCommandConfig:
     @pytest.mark.parametrize(
         ("root_value", "local_value", "expected"),
         [
-            pytest.param(None, 99, 4, id="default-ignores-local"),
+            pytest.param(None, 99, 20, id="default-ignores-local"),
             pytest.param(2, 50, 2, id="root-value-ignores-local"),
         ],
     )

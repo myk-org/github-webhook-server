@@ -214,7 +214,7 @@ This is the fastest way to test from a laptop when GitHub cannot reach your mach
 ip-bind: 0.0.0.0
 port: 8080
 max-workers: 20
-max-concurrent-checks: 4
+max-concurrent-checks: 20
 ```
 
 Restart the server after changing `ip-bind`, `port`, or `max-workers`. `max-concurrent-checks` (default `4`) caps how many heavy checks (`tox`, `pre-commit`, `python-module-install`, custom checks, and `build-container`) run at once across all workers. If you change `webhook-ip`, restart too so the startup bootstrap can update the repository webhook.

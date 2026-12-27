@@ -182,7 +182,7 @@ def _build_mock_github_webhook(tmp_path: Path) -> Mock:
     mock_webhook.config = Mock()
     mock_webhook.config.data_dir = str(tmp_path / "check-slot-data")
     mock_webhook.config.get_value = Mock(return_value=None)
-    mock_webhook.max_concurrent_checks = 4
+    mock_webhook.max_concurrent_checks = 20
     return mock_webhook
 
 
