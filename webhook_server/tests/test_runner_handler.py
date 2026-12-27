@@ -22,6 +22,7 @@ from webhook_server.libs.handlers.runner_handler import (
     RunnerHandler,
     _ActiveBuild,
 )
+from webhook_server.utils.check_concurrency import check_slots_dir as _real_check_slots_dir
 from webhook_server.utils.constants import (
     BUILD_CONTAINER_STR,
     CHECK_COMMAND_TIMEOUT_SECONDS,
@@ -40,10 +41,18 @@ PUSH_DESTINATION = "ghcr.io/org/repo:latest:"
 
 
 @pytest.fixture(autouse=True)
-def clear_active_container_builds() -> Generator[None]:
-    """The build registry is module-level, so keep every test in this module independent."""
+def clear_active_container_builds(tmp_path: Path) -> Generator[None]:
+    """Keep the build registry and check-slot directory isolated per test."""
     _ACTIVE_CONTAINER_BUILDS.clear()
-    yield
+    default_slot_dir = tmp_path / "default-check-slots"
+
+    def _isolated_check_slots_dir(data_dir: str | None = None) -> Path:
+        if data_dir:
+            return _real_check_slots_dir(data_dir=data_dir)
+        return default_slot_dir
+
+    with patch("webhook_server.libs.handlers.runner_handler.check_slots_dir", side_effect=_isolated_check_slots_dir):
+        yield
     _ACTIVE_CONTAINER_BUILDS.clear()
 
 
@@ -129,7 +138,7 @@ class TestRunnerHandler:
     """Test suite for RunnerHandler class."""
 
     @pytest.fixture
-    def mock_github_webhook(self) -> Mock:
+    def mock_github_webhook(self, tmp_path: Path) -> Mock:
         """Create a mock GithubWebhook instance."""
         mock_webhook = Mock()
         mock_webhook.hook_data = {"action": "opened"}
@@ -172,7 +181,9 @@ class TestRunnerHandler:
         mock_webhook.custom_check_runs = []
         mock_webhook.ai_features = None
         mock_webhook.config = Mock()
+        mock_webhook.config.data_dir = str(tmp_path / "check-slot-data")
         mock_webhook.config.get_value = Mock(return_value=None)
+        mock_webhook.max_concurrent_checks = 4
         return mock_webhook
 
     @pytest.fixture
@@ -4008,3 +4019,330 @@ class TestBuildArgPlaceholders:
                 assert f"BUILT_AT={created_annotation.group(1)}" in command
         else:
             assert "org.opencontainers.image" not in command
+
+
+class TestRunnerHandlerCheckConcurrency:
+    """Integration tests for RunnerHandler check slot limiting, queueing, and stale PR skipping."""
+
+    @staticmethod
+    def _make_handler(
+        tmp_path: Path,
+        *,
+        pr_number: int,
+        sha: str,
+        max_concurrent_checks: int = 2,
+        live_state: str = "open",
+        live_sha: str | None = None,
+        active_checks: set[str] | None = None,
+    ) -> tuple[RunnerHandler, Mock]:
+        webhook = Mock()
+        webhook.hook_data = {"action": "opened"}
+        webhook.logger = Mock()
+        webhook.log_prefix = f"[PR:{pr_number}]"
+        webhook.repository = Mock()
+        live_pr = Mock(state=live_state)
+        live_pr.head = Mock(sha=live_sha or sha)
+        webhook.repository.get_pull = Mock(return_value=live_pr)
+        webhook.repository_by_github_app = Mock()
+        webhook.last_commit = Mock(sha=sha)
+        webhook.active_check_runs = {(sha, name): Mock() for name in (active_checks or set())}
+        webhook.token = "test-token"
+        webhook.clone_repo_dir = str(tmp_path / f"clone-{pr_number}")
+        webhook.mask_sensitive = True
+        webhook.tox = {"main": "all"}
+        webhook.tox_python_version = ""
+        webhook.tox_args = ""
+        webhook.pre_commit = True
+        webhook.pypi = {"token": "dummy"}
+        webhook.build_and_push_container = True
+        webhook.container_repository = "ghcr.io/test/repo"
+        webhook.container_tag = "latest"
+        webhook.container_repository_username = "u"
+        webhook.container_repository_password = "p"  # pragma: allowlist secret
+        webhook.repository_full_name = "test/repo"
+        webhook.repository_name = "repo"
+        webhook.dockerfile = "Dockerfile"
+        webhook.container_context = ""
+        webhook.container_build_args = []
+        webhook.container_command_args = []
+        webhook.container_oci_annotations_enabled = False
+        webhook.container_oci_static_annotations = {}
+        webhook.container_oci_auto_annotations = {}
+        webhook.container_repository_and_tag = Mock(return_value=f"ghcr.io/test/repo:pr-{pr_number}")
+        webhook.conventional_title = "feat,fix"
+        webhook.ai_features = None
+        webhook.slack_webhook_url = ""
+        webhook.custom_check_runs = []
+        webhook.config = Mock(data_dir=str(tmp_path / "shared-data"))
+        webhook.max_concurrent_checks = max_concurrent_checks
+
+        handler = RunnerHandler(webhook, Mock())
+        handler.check_run_handler.is_check_run_in_progress = AsyncMock(return_value=False)
+        handler.check_run_handler.set_check_queued = AsyncMock()
+        handler.check_run_handler.set_check_in_progress = AsyncMock()
+        handler.check_run_handler.set_check_success = AsyncMock(return_value=True)
+        handler.check_run_handler.set_check_failure = AsyncMock()
+        handler.check_run_handler.set_check_run_status = AsyncMock(return_value=True)
+
+        pr = Mock(number=pr_number, title="feat: change", merge_commit_sha=sha)
+        pr.base = Mock(ref="main")
+        pr.head = Mock(sha=sha)
+        return handler, pr
+
+    async def test_heavy_checks_share_slots_while_cheap_checks_bypass(self, tmp_path: Path) -> None:
+        """All heavy checks share the limit=2 slot pool, stay queued until active, and cheap checks do not wait."""
+        active = 0
+        peak = 0
+        two_started = asyncio.Event()
+        allow_finish = asyncio.Event()
+        worktrees_created = 0
+        in_progress_calls = 0
+        timeouts_seen: list[int | None] = []
+
+        @asynccontextmanager
+        async def fake_checkout(*_args: Any, **_kwargs: Any) -> AsyncGenerator[tuple[bool, str, str, str]]:
+            nonlocal worktrees_created
+            worktrees_created += 1
+            yield (True, str(tmp_path / "wt"), "", "")
+
+        async def fake_run_command(*_args: Any, **kwargs: Any) -> tuple[bool, str, str]:
+            nonlocal active, peak
+            timeouts_seen.append(kwargs.get("timeout"))
+            active += 1
+            peak = max(peak, active)
+            if active == 2 and not two_started.is_set():
+                two_started.set()
+            if not allow_finish.is_set():
+                await allow_finish.wait()
+            await asyncio.sleep(0)
+            active -= 1
+            return (True, "ok", "")
+
+        handlers_and_prs = [
+            self._make_handler(
+                tmp_path,
+                pr_number=i,
+                sha=f"sha-{i}",
+                max_concurrent_checks=2,
+                active_checks={TOX_STR, PRE_COMMIT_STR, PYTHON_MODULE_INSTALL_STR, BUILD_CONTAINER_STR, "lint"},
+            )
+            for i in range(10)
+        ]
+
+        # Mix all 5 heavy check types across 10 PRs
+        coros = []
+        for idx, (handler, pr) in enumerate(handlers_and_prs):
+            orig_in_progress = handler.check_run_handler.set_check_in_progress
+
+            async def _track_in_progress(name: str, _orig: Any = orig_in_progress) -> None:
+                nonlocal in_progress_calls
+                in_progress_calls += 1
+                await _orig(name=name)
+
+            handler.check_run_handler.set_check_in_progress = AsyncMock(side_effect=_track_in_progress)
+            if idx % 5 == 0:
+                coros.append(handler.run_tox(pr))
+            elif idx % 5 == 1:
+                coros.append(handler.run_pre_commit(pr))
+            elif idx % 5 == 2:
+                coros.append(handler.run_install_python_module(pr))
+            elif idx % 5 == 3:
+                coros.append(handler.run_custom_check(pr, {"name": "lint", "command": "echo ok"}))
+            else:
+                coros.append(handler.run_build_container(pull_request=pr))
+
+        cheap_handler, cheap_pr = self._make_handler(tmp_path, pr_number=99, sha="sha-99", max_concurrent_checks=2)
+
+        with (
+            patch.object(RunnerHandler, "_checkout_worktree", side_effect=fake_checkout),
+            patch("webhook_server.libs.handlers.runner_handler.run_command", side_effect=fake_run_command),
+            patch("asyncio.to_thread", new=inline_github_api_call),
+        ):
+            tasks = [asyncio.create_task(c) for c in coros]
+            await asyncio.wait_for(two_started.wait(), timeout=5.0)
+            await asyncio.sleep(0)
+
+            # Only the 2 active checks transitioned to in_progress and created worktrees
+            assert active == 2
+            assert in_progress_calls == 2
+            assert worktrees_created == 2
+
+            # Cheap check runs immediately even while all heavy check slots are occupied
+            await asyncio.wait_for(cheap_handler.run_conventional_title_check(cheap_pr), timeout=2.0)
+            cheap_handler.check_run_handler.set_check_success.assert_awaited_once()
+
+            allow_finish.set()
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+
+        assert peak == 2
+        assert active == 0
+        assert in_progress_calls == 10
+        assert worktrees_created == 10
+        # Full timeout was passed to every check command after acquiring its slot
+        assert len(timeouts_seen) == 10
+        assert all(t in (CHECK_COMMAND_TIMEOUT_SECONDS, CONTAINER_COMMAND_TIMEOUT_SECONDS) for t in timeouts_seen)
+        # Already-queued PR checks did not emit redundant set_check_queued calls while waiting
+        assert all(h.check_run_handler.set_check_queued.await_count == 0 for h, _ in handlers_and_prs)
+
+    @pytest.mark.parametrize(
+        ("check_kind", "live_state", "live_sha", "expected_summary_fragment"),
+        [
+            pytest.param("check", "closed", "sha-waiter", "no longer open", id="run_check-pr-closed"),
+            pytest.param("check", "open", "sha-newer", "head moved", id="run_check-newer-commit"),
+            pytest.param("container", "closed", "sha-waiter", "no longer open", id="build_container-pr-closed"),
+            pytest.param("container", "open", "sha-newer", "head moved", id="build_container-newer-commit"),
+        ],
+    )
+    async def test_waiting_check_skipped_when_pr_closed_or_superseded(
+        self,
+        tmp_path: Path,
+        check_kind: str,
+        live_state: str,
+        live_sha: str,
+        expected_summary_fragment: str,
+    ) -> None:
+        """A check that waited for a slot is skipped and cancelled if the PR closed or got a newer commit."""
+        holder_started = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        holder, holder_pr = self._make_handler(
+            tmp_path, pr_number=1, sha="sha-holder", max_concurrent_checks=1, active_checks={TOX_STR}
+        )
+        waiter, waiter_pr = self._make_handler(
+            tmp_path,
+            pr_number=2,
+            sha="sha-waiter",
+            max_concurrent_checks=1,
+            live_state=live_state,
+            live_sha=live_sha,
+            active_checks={TOX_STR, BUILD_CONTAINER_STR},
+        )
+        # Third check verifies the skipped waiter released its slot immediately
+        third, third_pr = self._make_handler(
+            tmp_path, pr_number=3, sha="sha-third", max_concurrent_checks=1, active_checks={TOX_STR}
+        )
+
+        @asynccontextmanager
+        async def fake_checkout(*_args: Any, **_kwargs: Any) -> AsyncGenerator[tuple[bool, str, str, str]]:
+            yield (True, str(tmp_path / "wt"), "", "")
+
+        async def fake_run_command(*_args: Any, **_kwargs: Any) -> tuple[bool, str, str]:
+            if not holder_started.is_set():
+                holder_started.set()
+                await release_holder.wait()
+            return (True, "ok", "")
+
+        with (
+            patch.object(RunnerHandler, "_checkout_worktree", side_effect=fake_checkout) as mock_checkout,
+            patch("webhook_server.libs.handlers.runner_handler.run_command", side_effect=fake_run_command),
+            patch("asyncio.to_thread", new=inline_github_api_call),
+        ):
+            t_holder = asyncio.create_task(holder.run_tox(holder_pr))
+            await asyncio.wait_for(holder_started.wait(), timeout=5.0)
+
+            t_waiter = asyncio.create_task(
+                waiter.run_tox(waiter_pr)
+                if check_kind == "check"
+                else waiter.run_build_container(pull_request=waiter_pr)
+            )
+            await asyncio.sleep(0)
+
+            release_holder.set()
+            await asyncio.wait_for(asyncio.gather(t_holder, t_waiter), timeout=5.0)
+
+            # Waiter skipped without starting check or creating worktree (only holder created 1 worktree)
+            assert mock_checkout.call_count == 1
+            waiter.check_run_handler.set_check_in_progress.assert_not_awaited()
+            waiter.check_run_handler.set_check_run_status.assert_awaited_once()
+            status_kwargs = waiter.check_run_handler.set_check_run_status.call_args.kwargs
+            assert status_kwargs["conclusion"] == "cancelled"
+            assert expected_summary_fragment in status_kwargs["output"]["summary"]
+
+            # Slot is free for the next check
+            await asyncio.wait_for(third.run_tox(third_pr), timeout=5.0)
+            third.check_run_handler.set_check_success.assert_awaited_once()
+
+    async def test_merged_container_build_runs_after_waiting_even_though_pr_is_closed(self, tmp_path: Path) -> None:
+        """A post-merge build-container run must not be skipped as stale when it waits for a slot."""
+        holder_started = asyncio.Event()
+        release_holder = asyncio.Event()
+        holder, holder_pr = self._make_handler(
+            tmp_path, pr_number=1, sha="sha-1", max_concurrent_checks=1, active_checks={TOX_STR}
+        )
+        merged_handler, merged_pr = self._make_handler(
+            tmp_path, pr_number=2, sha="sha-merged", max_concurrent_checks=1, live_state="closed"
+        )
+
+        @asynccontextmanager
+        async def fake_checkout(*_args: Any, **_kwargs: Any) -> AsyncGenerator[tuple[bool, str, str, str]]:
+            yield (True, str(tmp_path / "wt"), "", "")
+
+        async def fake_run_command(*_args: Any, **_kwargs: Any) -> tuple[bool, str, str]:
+            if not holder_started.is_set():
+                holder_started.set()
+                await release_holder.wait()
+            return (True, "ok", "")
+
+        with (
+            patch.object(RunnerHandler, "_checkout_worktree", side_effect=fake_checkout),
+            patch("webhook_server.libs.handlers.runner_handler.run_command", side_effect=fake_run_command),
+            patch.object(
+                merged_handler, "run_podman_command", new=AsyncMock(return_value=(True, "built", ""))
+            ) as mock_podman,
+            patch("asyncio.to_thread", new=inline_github_api_call),
+        ):
+            t_holder = asyncio.create_task(holder.run_tox(holder_pr))
+            await asyncio.wait_for(holder_started.wait(), timeout=5.0)
+            t_merged = asyncio.create_task(
+                merged_handler.run_build_container(pull_request=merged_pr, is_merged=True, set_check=False)
+            )
+            await asyncio.sleep(0)
+            release_holder.set()
+            await asyncio.wait_for(asyncio.gather(t_holder, t_merged), timeout=5.0)
+
+        mock_podman.assert_awaited_once()
+
+    async def test_retest_sets_queued_when_waiting_for_slot(self, tmp_path: Path) -> None:
+        """A check without an existing queued run (such as /retest) marks itself queued while waiting."""
+        holder_started = asyncio.Event()
+        release_holder = asyncio.Event()
+        holder, holder_pr = self._make_handler(
+            tmp_path, pr_number=1, sha="sha-1", max_concurrent_checks=1, active_checks={TOX_STR}
+        )
+        # Empty active_checks simulates /retest where setup stage did not pre-queue the check
+        retest, retest_pr = self._make_handler(
+            tmp_path, pr_number=2, sha="sha-2", max_concurrent_checks=1, active_checks=set()
+        )
+        retest_queued = asyncio.Event()
+
+        async def _mark_queued(name: str) -> None:
+            retest_queued.set()
+
+        retest.check_run_handler.set_check_queued = AsyncMock(side_effect=_mark_queued)
+
+        @asynccontextmanager
+        async def fake_checkout(*_args: Any, **_kwargs: Any) -> AsyncGenerator[tuple[bool, str, str, str]]:
+            yield (True, str(tmp_path / "wt"), "", "")
+
+        async def fake_run_command(*_args: Any, **_kwargs: Any) -> tuple[bool, str, str]:
+            if not holder_started.is_set():
+                holder_started.set()
+                await release_holder.wait()
+            return (True, "ok", "")
+
+        with (
+            patch.object(RunnerHandler, "_checkout_worktree", side_effect=fake_checkout),
+            patch("webhook_server.libs.handlers.runner_handler.run_command", side_effect=fake_run_command),
+            patch("asyncio.to_thread", new=inline_github_api_call),
+        ):
+            t_holder = asyncio.create_task(holder.run_tox(holder_pr))
+            await asyncio.wait_for(holder_started.wait(), timeout=5.0)
+            t_retest = asyncio.create_task(retest.run_tox(retest_pr))
+            await asyncio.wait_for(retest_queued.wait(), timeout=5.0)
+            retest.check_run_handler.set_check_in_progress.assert_not_awaited()
+            release_holder.set()
+            await asyncio.wait_for(asyncio.gather(t_holder, t_retest), timeout=5.0)
+
+        retest.check_run_handler.set_check_queued.assert_awaited_once_with(name=TOX_STR)
+        retest.check_run_handler.set_check_in_progress.assert_awaited_once_with(name=TOX_STR)
+        retest.check_run_handler.set_check_success.assert_awaited_once()

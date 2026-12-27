@@ -54,6 +54,7 @@ class TestConfigSchema:
             "ip-bind": "0.0.0.0",
             "port": 8080,
             "max-workers": 20,
+            "max-concurrent-checks": 4,
             "webhook-secret": "secret123",  # pragma: allowlist secret
             "verify-github-ips": True,
             "verify-cloudflare-ips": False,
@@ -152,6 +153,10 @@ class TestConfigSchema:
 
         assert schema["$defs"]["welcome-extra-info"]["type"] == "string"
         assert schema["$defs"]["welcome-extra-info"]["maxLength"] == 10240
+        assert global_props["max-concurrent-checks"]["type"] == "integer"
+        assert global_props["max-concurrent-checks"]["minimum"] == 1
+        assert global_props["max-concurrent-checks"]["default"] == 4
+        assert "max-concurrent-checks" not in repo_props
         for props in (global_props, repo_props):
             assert props["welcome-extra-info"]["$ref"] == "#/$defs/welcome-extra-info"
             assert props["allow-merge-command"]["type"] == "boolean"
@@ -181,6 +186,27 @@ class TestConfigSchema:
         [
             pytest.param(
                 lambda c: c.update({"log-level": "VERBOSE"}), "enum", ["log-level"], "VERBOSE", id="invalid-log-level"
+            ),
+            pytest.param(
+                lambda c: c.update({"max-concurrent-checks": 0}),
+                "minimum",
+                ["max-concurrent-checks"],
+                "minimum",
+                id="max-concurrent-checks-zero",
+            ),
+            pytest.param(
+                lambda c: c.update({"max-concurrent-checks": -2}),
+                "minimum",
+                ["max-concurrent-checks"],
+                "minimum",
+                id="max-concurrent-checks-negative",
+            ),
+            pytest.param(
+                lambda c: c.update({"max-concurrent-checks": "4"}),
+                "type",
+                ["max-concurrent-checks"],
+                "integer",
+                id="max-concurrent-checks-string",
             ),
             pytest.param(
                 lambda c: c.update({"merge-command-method": "fast-forward"}),
@@ -341,3 +367,35 @@ class TestConfigSchema:
 
         with pytest.raises(expected_exc):
             Config()
+
+    @pytest.mark.parametrize(
+        ("value", "should_fail"),
+        [
+            pytest.param(1, False, id="valid-one"),
+            pytest.param(4, False, id="valid-four"),
+            pytest.param(0, True, id="zero"),
+            pytest.param(-1, True, id="negative"),
+            pytest.param("2", True, id="string"),
+            pytest.param(True, True, id="bool"),
+        ],
+    )
+    def test_config_validates_max_concurrent_checks(
+        self,
+        tmp_path: Path,
+        valid_minimal_config: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        value: Any,
+        should_fail: bool,
+    ) -> None:
+        """Config rejects non-integer, boolean, or < 1 values for max-concurrent-checks."""
+        cfg = deepcopy(valid_minimal_config)
+        cfg["max-concurrent-checks"] = value
+        (tmp_path / "config.yaml").write_text(yaml.dump(cfg), encoding="utf-8")
+        monkeypatch.setenv("WEBHOOK_SERVER_DATA_DIR", str(tmp_path))
+
+        if should_fail:
+            with pytest.raises(ValueError, match="Invalid max-concurrent-checks"):
+                Config()
+        else:
+            loaded = Config()
+            assert loaded.root_data["max-concurrent-checks"] == value

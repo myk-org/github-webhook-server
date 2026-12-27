@@ -37,6 +37,7 @@ from webhook_server.utils.constants import (
     CAN_BE_MERGED_STR,
     CONFIGURABLE_LABEL_CATEGORIES,
     CONVENTIONAL_TITLE_STR,
+    DEFAULT_MAX_CONCURRENT_CHECKS,
     DEFAULT_SUSPICIOUS_PATHS,
     GITHUB_WEB_FLOW_LOGIN,
     LIVE_BASE_REF_PREFIX,
@@ -1102,6 +1103,15 @@ class GithubWebhook:
         # extra_dict would let a repo-local `github-app-id` override make `/merge` trust check
         # runs created by a different app.
         self.github_app_id: str = self.config.get_value("github-app-id")
+        # Server-side only: global concurrency limit for heavy checks across all workers.
+        raw_max_concurrent_checks = self.config.root_data.get("max-concurrent-checks")
+        self.max_concurrent_checks: int = (
+            raw_max_concurrent_checks
+            if isinstance(raw_max_concurrent_checks, int)
+            and not isinstance(raw_max_concurrent_checks, bool)
+            and raw_max_concurrent_checks >= 1
+            else DEFAULT_MAX_CONCURRENT_CHECKS
+        )
         _pypi = self.config.get_value(value="pypi", extra_dict=repository_config)
         self.pypi: dict[str, str] = _pypi if isinstance(_pypi, dict) else {}
         self.verified_job: bool = self.config.get_value(

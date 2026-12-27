@@ -79,6 +79,7 @@ mask-sensitive-data: true
 | `ip-bind` | `string` | `0.0.0.0` | Interface address for the HTTP server. | Controls which network interface the server listens on. |
 | `port` | `integer` | `5000` | HTTP server port. | Controls the listening port for webhook and API endpoints. |
 | `max-workers` | `integer` | `10` | Maximum Uvicorn worker count. | Used in production mode; ignored when dev reload mode is enabled. |
+| `max-concurrent-checks` | `integer` | `4` | Maximum number of heavy checks running concurrently across all workers (`>= 1`). | Limits concurrent `tox`, `pre-commit`, `python-module-install`, custom checks, and `build-container` runs (including startup recovery) via cross-process file locks. Waiting checks stay `queued` on GitHub, skip if the PR is closed or gets a newer commit, and start their command timeout only once running. Cheap work (labels, comments, reviewers, `can-be-merged`) does not wait. |
 
 > **Warning:** If `verify-github-ips` or `verify-cloudflare-ips` is enabled and no allowlist loads successfully, the server fails closed and does not start.
 
@@ -95,6 +96,7 @@ disable-ssl-warnings: false
 ip-bind: 0.0.0.0
 port: 5000
 max-workers: 10
+max-concurrent-checks: 4
 ```
 
 ### Global Repository Defaults

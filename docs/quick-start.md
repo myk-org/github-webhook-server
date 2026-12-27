@@ -208,15 +208,16 @@ This is the fastest way to test from a laptop when GitHub cannot reach your mach
 
 > **Warning:** For `smee.io`, use the channel URL as `webhook-ip`. Do not append `/webhook_server` to the `smee.io` URL, because the local forwarding command already adds that path.
 
-### Change the bind address, port, or worker count
+### Change the bind address, port, worker count, or check concurrency
 
 ```yaml
 ip-bind: 0.0.0.0
 port: 8080
 max-workers: 20
+max-concurrent-checks: 4
 ```
 
-Restart the server after changing these values. If you change `webhook-ip`, restart too so the startup bootstrap can update the repository webhook.
+Restart the server after changing `ip-bind`, `port`, or `max-workers`. `max-concurrent-checks` (default `4`) caps how many heavy checks (`tox`, `pre-commit`, `python-module-install`, custom checks, and `build-container`) run at once across all workers. If you change `webhook-ip`, restart too so the startup bootstrap can update the repository webhook.
 
 See [Environment Variables](environment-variables.html) for startup toggles such as log viewer and MCP support.
 
