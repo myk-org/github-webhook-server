@@ -24,6 +24,7 @@ from github.Repository import Repository
 
 from webhook_server.libs.ai_cli import call_ai, get_ai_config
 from webhook_server.libs.handlers.check_run_handler import CheckRunHandler, CheckRunOutput
+from webhook_server.libs.handlers.labels_handler import LabelsHandler
 from webhook_server.libs.handlers.owners_files_handler import OwnersFileHandler
 from webhook_server.utils import helpers as helpers_module
 from webhook_server.utils.check_concurrency import (
@@ -51,7 +52,7 @@ from webhook_server.utils.constants import (
 )
 from webhook_server.utils.github_repository_settings import get_repository_github_app_token
 from webhook_server.utils.github_retry import github_api_call
-from webhook_server.utils.helpers import _redact_secrets, run_command
+from webhook_server.utils.helpers import _redact_secrets, get_github_client, run_command
 from webhook_server.utils.notification_utils import send_slack_message
 from webhook_server.utils.podman import PODMAN_BUGS, repair_podman_state
 from webhook_server.utils.podman import is_podman_bug as _is_podman_bug
@@ -230,6 +231,9 @@ class RunnerHandler:
         self.repository: Repository = self.github_webhook.repository
 
         self.check_run_handler = CheckRunHandler(
+            github_webhook=self.github_webhook, owners_file_handler=self.owners_file_handler
+        )
+        self.labels_handler = LabelsHandler(
             github_webhook=self.github_webhook, owners_file_handler=self.owners_file_handler
         )
 
@@ -3432,22 +3436,7 @@ Your team can configure additional types in the repository settings.
                     self.logger.error(f"{self.log_prefix} Cherry pick push failed")
                     return
 
-                cherry_picked_label = f"{CHERRY_PICKED_LABEL}-from-{source_branch}"[:49]
-
-                label_flags = f" --label {shlex.quote(cherry_picked_label)}"
-                if cherry_pick_had_conflicts:
-                    label_flags += f" --label {shlex.quote(AI_RESOLVED_CONFLICTS_LABEL)}"
-
-                gh_pr_command = (
-                    f"gh pr create --repo {shlex.quote(repo_full_name)}"
-                    f" --base {shlex.quote(target_branch)}"
-                    f" --head {shlex.quote(new_branch_name)}"
-                    f"{label_flags}"
-                    f" --title {shlex.quote(pr_title)}"
-                    f" --body {shlex.quote(pr_body)}"
-                )
-
-                # Use GitHub App installation token for PR creation
+                # Use GitHub App installation token for PR creation (and label creation fallback)
                 # so the PR is owned by the app bot, allowing repo collaborators to push
                 try:
                     app_token = await github_api_call(
@@ -3463,6 +3452,58 @@ Your team can configure additional types in the repository settings.
                     )
                     app_token = None
                 pr_create_token = app_token or github_token
+
+                cherry_picked_label = f"{CHERRY_PICKED_LABEL}-from-{source_branch}"[:49]
+
+                labels_to_ensure = [cherry_picked_label]
+                if cherry_pick_had_conflicts:
+                    labels_to_ensure.append(AI_RESOLVED_CONFLICTS_LABEL)
+
+                app_github_client = None
+                app_repo: Repository | None = None
+                try:
+                    for label in labels_to_ensure:
+                        try:
+                            await self.labels_handler.ensure_repository_label(label=label)
+                        except Exception:
+                            if app_token and app_token != github_token:
+                                self.logger.warning(
+                                    f"{self.log_prefix} Failed to ensure repository label {label} "
+                                    "with webhook token; retrying with GitHub App token"
+                                )
+                                try:
+                                    if app_repo is None:
+                                        app_github_client = get_github_client(app_token)
+                                        app_repo = await github_api_call(
+                                            app_github_client.get_repo,
+                                            repo_full_name,
+                                            logger=self.logger,
+                                            log_prefix=self.log_prefix,
+                                        )
+                                    await self.labels_handler.ensure_repository_label(label=label, repository=app_repo)
+                                except Exception:
+                                    self.logger.exception(
+                                        f"{self.log_prefix} Failed to ensure repository label {label} "
+                                        "before PR creation"
+                                    )
+                            else:
+                                self.logger.exception(
+                                    f"{self.log_prefix} Failed to ensure repository label {label} before PR creation"
+                                )
+                finally:
+                    if app_github_client is not None:
+                        app_github_client.close()
+
+                label_flags = "".join(f" --label {shlex.quote(label)}" for label in labels_to_ensure)
+
+                gh_pr_command = (
+                    f"gh pr create --repo {shlex.quote(repo_full_name)}"
+                    f" --base {shlex.quote(target_branch)}"
+                    f" --head {shlex.quote(new_branch_name)}"
+                    f"{label_flags}"
+                    f" --title {shlex.quote(pr_title)}"
+                    f" --body {shlex.quote(pr_body)}"
+                )
 
                 # Run gh pr create with GH_TOKEN passed via env
                 rc, out, err = await run_command(

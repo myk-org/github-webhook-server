@@ -5,7 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from github.GithubException import UnknownObjectException
+from github.GithubException import GithubException, UnknownObjectException
 from github.PullRequest import PullRequest
 
 from webhook_server.libs.handlers.labels_handler import LabelsHandler
@@ -351,6 +351,108 @@ class TestLabelsHandler:
             mock_label.edit.assert_called_once()
             mock_pull_request.add_to_labels.assert_called_once_with(static_label)
             assert mock_exists.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("get_side_effect", "create_side_effect", "update_color", "expect_create", "expect_edit", "expect_exc"),
+        [
+            pytest.param(None, None, False, False, False, None, id="existing-no-update"),
+            pytest.param(None, None, True, False, True, None, id="existing-update-color"),
+            pytest.param(
+                UnknownObjectException(404, "Not found"), None, False, True, False, None, id="creates-missing"
+            ),
+            pytest.param(
+                UnknownObjectException(404, "Not found"),
+                GithubException(
+                    422,
+                    {
+                        "message": "Validation Failed",
+                        "errors": [{"resource": "Label", "code": "already_exists", "field": "name"}],
+                    },
+                ),
+                False,
+                True,
+                False,
+                None,
+                id="concurrent-already-exists",
+            ),
+            pytest.param(
+                [UnknownObjectException(404, "Not found"), "existing_label"],
+                GithubException(
+                    422,
+                    {
+                        "message": "Validation Failed",
+                        "errors": [{"resource": "Label", "code": "already_exists", "field": "name"}],
+                    },
+                ),
+                True,
+                True,
+                True,
+                None,
+                id="concurrent-already-exists-updates-color",
+            ),
+            pytest.param(
+                UnknownObjectException(404, "Not found"),
+                GithubException(
+                    422,
+                    {"message": "Validation Failed", "errors": [{"resource": "Label", "code": "invalid"}]},
+                ),
+                False,
+                True,
+                False,
+                GithubException,
+                id="422-other-error-raises",
+            ),
+            pytest.param(
+                UnknownObjectException(404, "Not found"),
+                GithubException(403, {"message": "Forbidden"}),
+                False,
+                True,
+                False,
+                GithubException,
+                id="403-raises",
+            ),
+        ],
+    )
+    async def test_ensure_repository_label(
+        self,
+        labels_handler: LabelsHandler,
+        get_side_effect: Any,
+        create_side_effect: Exception | None,
+        update_color: bool,
+        expect_create: bool,
+        expect_edit: bool,
+        expect_exc: type[Exception] | None,
+    ) -> None:
+        mock_label = Mock()
+        mock_label.name = "CherryPicked-from-v5.0"
+        if isinstance(get_side_effect, list):
+            resolved = [mock_label if item == "existing_label" else item for item in get_side_effect]
+            labels_handler.repository.get_label = Mock(side_effect=resolved)
+        elif get_side_effect:
+            labels_handler.repository.get_label = Mock(side_effect=get_side_effect)
+        else:
+            labels_handler.repository.get_label = Mock(return_value=mock_label)
+        labels_handler.repository.create_label = Mock(side_effect=create_side_effect)
+
+        if expect_exc:
+            with pytest.raises(expect_exc):
+                await labels_handler.ensure_repository_label("CherryPicked-from-v5.0", update_color=update_color)
+        else:
+            await labels_handler.ensure_repository_label("CherryPicked-from-v5.0", update_color=update_color)
+
+        expected_get_calls = len(get_side_effect) if isinstance(get_side_effect, list) else 1
+        assert labels_handler.repository.get_label.call_count == expected_get_calls
+        labels_handler.repository.get_label.assert_called_with("CherryPicked-from-v5.0")
+        assert labels_handler.repository.create_label.called is expect_create
+        if expect_create:
+            labels_handler.repository.create_label.assert_called_once_with(
+                name="CherryPicked-from-v5.0",
+                color="D4C5F9",
+            )
+        assert mock_label.edit.called is expect_edit
+        if expect_edit:
+            mock_label.edit.assert_called_once_with(name="CherryPicked-from-v5.0", color="D4C5F9")
 
     @pytest.mark.asyncio
     async def test_add_label_creates_missing_repo_label_and_propagates_errors(

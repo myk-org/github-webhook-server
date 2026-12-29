@@ -2,7 +2,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import webcolors
-from github.GithubException import UnknownObjectException
+from github.GithubException import GithubException, UnknownObjectException
 from github.PullRequest import PullRequest
 from github.Repository import Repository
 from timeout_sampler import TimeoutWatch
@@ -137,6 +137,73 @@ class LabelsHandler:
         self.logger.debug(f"{self.log_prefix} Label {label} not found and cannot be removed")
         return False
 
+    @staticmethod
+    def _is_label_already_exists_error(exc: GithubException) -> bool:
+        """Return True if exc is a GitHub HTTP 422 duplicate-label error."""
+        if exc.status != 422 or not isinstance(exc.data, dict):
+            return False
+        errors = exc.data.get("errors")
+        if not isinstance(errors, list) or not errors:
+            return False
+        return all(isinstance(err, dict) and err.get("code") == "already_exists" for err in errors)
+
+    async def ensure_repository_label(
+        self,
+        label: str,
+        *,
+        update_color: bool = False,
+        repository: Repository | None = None,
+    ) -> None:
+        """Ensure a label exists on the repository, creating it if missing.
+
+        Handles concurrent label creation races (HTTP 422 ``already_exists``) cleanly.
+
+        Args:
+            label: Repository label name.
+            update_color: When True, update the existing label's color to match configuration.
+            repository: Optional repository instance to operate on (defaults to ``self.repository``).
+        """
+        target_repo = repository or self.repository
+        color = self._get_label_color(label)
+        with_color_msg = f"repository label {label} with color {color}"
+
+        try:
+            repo_label = await github_api_call(
+                target_repo.get_label, label, logger=self.logger, log_prefix=self.log_prefix
+            )
+            if update_color:
+                await github_api_call(
+                    repo_label.edit, name=repo_label.name, color=color, logger=self.logger, log_prefix=self.log_prefix
+                )
+                self.logger.debug(f"{self.log_prefix} Edit {with_color_msg}")
+
+        except UnknownObjectException:
+            self.logger.debug(f"{self.log_prefix} Add {with_color_msg}")
+            try:
+                await github_api_call(
+                    target_repo.create_label,
+                    name=label,
+                    color=color,
+                    logger=self.logger,
+                    log_prefix=self.log_prefix,
+                )
+            except GithubException as exc:
+                if not self._is_label_already_exists_error(exc):
+                    raise
+                self.logger.debug(f"{self.log_prefix} Repository label {label} already created concurrently")
+                if update_color:
+                    repo_label = await github_api_call(
+                        target_repo.get_label, label, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    await github_api_call(
+                        repo_label.edit,
+                        name=repo_label.name,
+                        color=color,
+                        logger=self.logger,
+                        log_prefix=self.log_prefix,
+                    )
+                    self.logger.debug(f"{self.log_prefix} Edit {with_color_msg}")
+
     async def _add_label(self, pull_request: PullRequest, label: str) -> bool:
         """Add a label to a pull request.
 
@@ -157,24 +224,7 @@ class LabelsHandler:
             self.logger.debug(f"{self.log_prefix} Label {label} already assigned")
             return False
 
-        # Get the color for this label (custom or default)
-        color = self._get_label_color(label)
-        _with_color_msg = f"repository label {label} with color {color}"
-
-        try:
-            _repo_label = await github_api_call(
-                self.repository.get_label, label, logger=self.logger, log_prefix=self.log_prefix
-            )
-            await github_api_call(
-                _repo_label.edit, name=_repo_label.name, color=color, logger=self.logger, log_prefix=self.log_prefix
-            )
-            self.logger.debug(f"{self.log_prefix} Edit {_with_color_msg}")
-
-        except UnknownObjectException:
-            self.logger.debug(f"{self.log_prefix} Add {_with_color_msg}")
-            await github_api_call(
-                self.repository.create_label, name=label, color=color, logger=self.logger, log_prefix=self.log_prefix
-            )
+        await self.ensure_repository_label(label=label, update_color=True)
 
         self.logger.info(f"{self.log_prefix} Adding pull request label {label}")
         await github_api_call(pull_request.add_to_labels, label, logger=self.logger, log_prefix=self.log_prefix)
