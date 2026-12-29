@@ -147,7 +147,13 @@ class LabelsHandler:
             return False
         return all(isinstance(err, dict) and err.get("code") == "already_exists" for err in errors)
 
-    async def ensure_repository_label(self, label: str, *, update_color: bool = False) -> None:
+    async def ensure_repository_label(
+        self,
+        label: str,
+        *,
+        update_color: bool = False,
+        repository: Repository | None = None,
+    ) -> None:
         """Ensure a label exists on the repository, creating it if missing.
 
         Handles concurrent label creation races (HTTP 422 ``already_exists``) cleanly.
@@ -155,13 +161,15 @@ class LabelsHandler:
         Args:
             label: Repository label name.
             update_color: When True, update the existing label's color to match configuration.
+            repository: Optional repository instance to operate on (defaults to ``self.repository``).
         """
+        target_repo = repository or self.repository
         color = self._get_label_color(label)
         with_color_msg = f"repository label {label} with color {color}"
 
         try:
             repo_label = await github_api_call(
-                self.repository.get_label, label, logger=self.logger, log_prefix=self.log_prefix
+                target_repo.get_label, label, logger=self.logger, log_prefix=self.log_prefix
             )
             if update_color:
                 await github_api_call(
@@ -173,17 +181,28 @@ class LabelsHandler:
             self.logger.debug(f"{self.log_prefix} Add {with_color_msg}")
             try:
                 await github_api_call(
-                    self.repository.create_label,
+                    target_repo.create_label,
                     name=label,
                     color=color,
                     logger=self.logger,
                     log_prefix=self.log_prefix,
                 )
             except GithubException as exc:
-                if self._is_label_already_exists_error(exc):
-                    self.logger.debug(f"{self.log_prefix} Repository label {label} already created concurrently")
-                    return
-                raise
+                if not self._is_label_already_exists_error(exc):
+                    raise
+                self.logger.debug(f"{self.log_prefix} Repository label {label} already created concurrently")
+                if update_color:
+                    repo_label = await github_api_call(
+                        target_repo.get_label, label, logger=self.logger, log_prefix=self.log_prefix
+                    )
+                    await github_api_call(
+                        repo_label.edit,
+                        name=repo_label.name,
+                        color=color,
+                        logger=self.logger,
+                        log_prefix=self.log_prefix,
+                    )
+                    self.logger.debug(f"{self.log_prefix} Edit {with_color_msg}")
 
     async def _add_label(self, pull_request: PullRequest, label: str) -> bool:
         """Add a label to a pull request.

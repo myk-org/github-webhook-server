@@ -2748,6 +2748,14 @@ class TestRunnerHandler:
                 False,
                 id="create-error-falls-through-to-pr-create",
             ),
+            pytest.param(
+                "webhook-403-retries-with-app-token",
+                False,
+                UnknownObjectException(404, "Not found"),
+                GithubException(403, {"message": "Forbidden"}),
+                True,
+                id="webhook-403-retries-with-app-token",
+            ),
         ],
     )
     async def test_cherry_pick_ensures_repository_labels_before_pr_create(
@@ -2778,6 +2786,14 @@ class TestRunnerHandler:
 
         runner_handler.repository.create_label = Mock(side_effect=_create_label)
 
+        app_client = Mock()
+        app_repo = Mock()
+        app_repo.get_label = Mock(side_effect=UnknownObjectException(404, "Not found"))
+        app_repo.create_label = Mock(
+            side_effect=lambda *, name, color: events.append(("app_create_label", f"{name}:{color}"))
+        )
+        app_client.get_repo = Mock(return_value=app_repo)
+
         if with_conflicts:
             runner_handler.github_webhook.ai_features = {
                 "ai-provider": "claude",
@@ -2804,9 +2820,20 @@ class TestRunnerHandler:
 
         async with self.cherry_pick_setup(runner_handler, mock_pull_request) as mocks:
             mocks.run_cmd.side_effect = _run_command_side_effect
-            with patch(
-                "webhook_server.libs.handlers.runner_handler.call_ai",
-                new=AsyncMock(return_value=AIResult(success=True, text="resolved")),
+            app_token_val = "ghs_app_token_123" if scenario == "webhook-403-retries-with-app-token" else None
+            with (
+                patch(
+                    "webhook_server.libs.handlers.runner_handler.call_ai",
+                    new=AsyncMock(return_value=AIResult(success=True, text="resolved")),
+                ),
+                patch(
+                    "webhook_server.libs.handlers.runner_handler.get_repository_github_app_token",
+                    return_value=app_token_val,
+                ),
+                patch(
+                    "webhook_server.libs.handlers.runner_handler.get_github_client",
+                    return_value=app_client,
+                ) as mock_get_client,
             ):
                 await runner_handler.cherry_pick(mock_pull_request, "v4.20")
 
@@ -2825,6 +2852,13 @@ class TestRunnerHandler:
                 assert events[:gh_idx] == [
                     ("create_label", "CherryPicked-from-v5.0:0000ff"),
                     ("create_label", "ai-resolved-conflicts:FFA500"),
+                ]
+            elif scenario == "webhook-403-retries-with-app-token":
+                mock_get_client.assert_called_once_with("ghs_app_token_123")
+                app_client.close.assert_called_once()
+                assert events[:gh_idx] == [
+                    ("create_label", "CherryPicked-from-v5.0:0000ff"),
+                    ("app_create_label", "CherryPicked-from-v5.0:0000ff"),
                 ]
             else:
                 assert events[:gh_idx] == [("create_label", "CherryPicked-from-v5.0:0000ff")]
