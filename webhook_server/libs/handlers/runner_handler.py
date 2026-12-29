@@ -24,6 +24,7 @@ from github.Repository import Repository
 
 from webhook_server.libs.ai_cli import call_ai, get_ai_config
 from webhook_server.libs.handlers.check_run_handler import CheckRunHandler, CheckRunOutput
+from webhook_server.libs.handlers.labels_handler import LabelsHandler
 from webhook_server.libs.handlers.owners_files_handler import OwnersFileHandler
 from webhook_server.utils import helpers as helpers_module
 from webhook_server.utils.check_concurrency import (
@@ -230,6 +231,9 @@ class RunnerHandler:
         self.repository: Repository = self.github_webhook.repository
 
         self.check_run_handler = CheckRunHandler(
+            github_webhook=self.github_webhook, owners_file_handler=self.owners_file_handler
+        )
+        self.labels_handler = LabelsHandler(
             github_webhook=self.github_webhook, owners_file_handler=self.owners_file_handler
         )
 
@@ -3434,9 +3438,19 @@ Your team can configure additional types in the repository settings.
 
                 cherry_picked_label = f"{CHERRY_PICKED_LABEL}-from-{source_branch}"[:49]
 
-                label_flags = f" --label {shlex.quote(cherry_picked_label)}"
+                labels_to_ensure = [cherry_picked_label]
                 if cherry_pick_had_conflicts:
-                    label_flags += f" --label {shlex.quote(AI_RESOLVED_CONFLICTS_LABEL)}"
+                    labels_to_ensure.append(AI_RESOLVED_CONFLICTS_LABEL)
+
+                for label in labels_to_ensure:
+                    try:
+                        await self.labels_handler.ensure_repository_label(label=label)
+                    except Exception:
+                        self.logger.exception(
+                            f"{self.log_prefix} Failed to ensure repository label {label} before PR creation"
+                        )
+
+                label_flags = "".join(f" --label {shlex.quote(label)}" for label in labels_to_ensure)
 
                 gh_pr_command = (
                     f"gh pr create --repo {shlex.quote(repo_full_name)}"

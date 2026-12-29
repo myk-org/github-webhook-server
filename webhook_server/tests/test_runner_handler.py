@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from github import GithubException
+from github.GithubException import UnknownObjectException
 
 from webhook_server.libs.ai_cli import AIResult
 from webhook_server.libs.handlers.runner_handler import (
@@ -2696,6 +2697,137 @@ class TestRunnerHandler:
             assert "test-pr-author" in gh_cmd
             assert "--assignee" not in gh_cmd
             runner_handler.repository.get_pull.return_value.add_to_assignees.assert_called_once_with("test-pr-author")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("scenario", "with_conflicts", "get_side_effect", "create_side_effect", "pr_create_ok"),
+        [
+            pytest.param(
+                "missing-cherry-pick-label",
+                False,
+                UnknownObjectException(404, "Not found"),
+                None,
+                True,
+                id="missing-cherry-pick-label",
+            ),
+            pytest.param(
+                "missing-both-with-ai-conflicts",
+                True,
+                UnknownObjectException(404, "Not found"),
+                None,
+                True,
+                id="missing-both-with-ai-conflicts",
+            ),
+            pytest.param(
+                "concurrent-already-exists",
+                False,
+                UnknownObjectException(404, "Not found"),
+                GithubException(
+                    422,
+                    {
+                        "message": "Validation Failed",
+                        "errors": [{"resource": "Label", "code": "already_exists", "field": "name"}],
+                    },
+                ),
+                True,
+                id="concurrent-already-exists",
+            ),
+            pytest.param(
+                "existing-label-no-create",
+                False,
+                None,
+                None,
+                True,
+                id="existing-label-no-create",
+            ),
+            pytest.param(
+                "create-error-falls-through-to-pr-create",
+                False,
+                UnknownObjectException(404, "Not found"),
+                GithubException(403, {"message": "Forbidden"}),
+                False,
+                id="create-error-falls-through-to-pr-create",
+            ),
+        ],
+    )
+    async def test_cherry_pick_ensures_repository_labels_before_pr_create(
+        self,
+        runner_handler: RunnerHandler,
+        mock_pull_request: Mock,
+        scenario: str,
+        with_conflicts: bool,
+        get_side_effect: Exception | None,
+        create_side_effect: Exception | None,
+        pr_create_ok: bool,
+    ) -> None:
+        """Missing CherryPicked-from-<branch> and ai-resolved-conflicts labels are created before gh pr create."""
+        mock_pull_request.base.ref = "v5.0"
+        runner_handler.github_webhook.label_colors = {"CherryPicked-from-": "blue"}
+
+        events: list[tuple[str, str]] = []
+        existing_label = Mock()
+        existing_label.name = "CherryPicked-from-v5.0"
+        runner_handler.repository.get_label = (
+            Mock(side_effect=get_side_effect) if get_side_effect else Mock(return_value=existing_label)
+        )
+
+        def _create_label(*, name: str, color: str) -> None:
+            events.append(("create_label", f"{name}:{color}"))
+            if create_side_effect:
+                raise create_side_effect
+
+        runner_handler.repository.create_label = Mock(side_effect=_create_label)
+
+        if with_conflicts:
+            runner_handler.github_webhook.ai_features = {
+                "ai-provider": "claude",
+                "ai-model": "sonnet",
+                "resolve-cherry-pick-conflicts-with-ai": {"enabled": True, "timeout-minutes": 10},
+            }
+
+        async def _run_command_side_effect(command: str, **kwargs: Any) -> tuple[bool, str, str]:
+            if (
+                with_conflicts
+                and "cherry-pick" in command
+                and "--continue" not in command
+                and "rev-parse" not in command
+            ):
+                return (False, "", "CONFLICT (content): Merge conflict in file.py")
+            if with_conflicts and "rev-parse --verify CHERRY_PICK_HEAD" in command:
+                return (True, "abc123", "")
+            if "gh pr create" in command:
+                events.append(("gh_pr_create", command))
+                if pr_create_ok:
+                    return (True, "https://github.com/test-org/test-repo/pull/99", "")
+                return (False, "", "could not add label: 'CherryPicked-from-v5.0' not found")
+            return (True, "success", "")
+
+        async with self.cherry_pick_setup(runner_handler, mock_pull_request) as mocks:
+            mocks.run_cmd.side_effect = _run_command_side_effect
+            with patch(
+                "webhook_server.libs.handlers.runner_handler.call_ai",
+                new=AsyncMock(return_value=AIResult(success=True, text="resolved")),
+            ):
+                await runner_handler.cherry_pick(mock_pull_request, "v4.20")
+
+            if pr_create_ok:
+                mocks.set_success.assert_called_once()
+                mocks.set_failure.assert_not_called()
+            else:
+                mocks.set_failure.assert_called_once()
+                mocks.set_success.assert_not_called()
+
+            gh_idx = next(i for i, (kind, _) in enumerate(events) if kind == "gh_pr_create")
+            if scenario == "existing-label-no-create":
+                runner_handler.repository.create_label.assert_not_called()
+                existing_label.edit.assert_not_called()
+            elif scenario == "missing-both-with-ai-conflicts":
+                assert events[:gh_idx] == [
+                    ("create_label", "CherryPicked-from-v5.0:0000ff"),
+                    ("create_label", "ai-resolved-conflicts:FFA500"),
+                ]
+            else:
+                assert events[:gh_idx] == [("create_label", "CherryPicked-from-v5.0:0000ff")]
 
     @pytest.mark.asyncio
     async def test_cherry_pick_assignee_fallback_to_approver(
