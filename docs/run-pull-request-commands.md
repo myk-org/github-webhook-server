@@ -321,6 +321,8 @@ Supported names depend on the repository configuration:
 /retest all
 ```
 
+A retest always runs the check, even when `skip-checks-if-only-changed` skipped it on this pull request.
+
 `all` cannot be combined with other names — `/retest all tox` is rejected with
 *"Invalid command. `all` cannot be used with other tests"*.
 
@@ -412,7 +414,7 @@ then re-runs the cherry-pick.
 #### `/reprocess`
 
 Re-runs the complete pull request processing workflow from scratch: labels, checks, reviewers, and so on. Merged PRs
-are skipped.
+are skipped. Checks listed in `skip-checks-if-only-changed` can be skipped again; use `/retest` to force a run.
 
 ```text
 /reprocess

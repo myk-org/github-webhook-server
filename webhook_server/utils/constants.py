@@ -12,12 +12,13 @@ SUCCESS_STR: str = "success"
 FAILURE_STR: str = "failure"
 IN_PROGRESS_STR: str = "in_progress"
 QUEUED_STR: str = "queued"
+SKIPPED_STR: str = "skipped"
 # A required check is satisfied only by these conclusions; every other value — including an
 # unfamiliar one such as `stale` — blocks the merge. A missing conclusion is blocking too.
 NON_BLOCKING_CHECK_CONCLUSIONS: Final[frozenset[str]] = frozenset({
     SUCCESS_STR,
     "neutral",
-    "skipped",
+    SKIPPED_STR,
 })
 # A check command has no timeout by default; without one a hung tox/pre-commit/custom check holds
 # its check run in_progress until someone notices. Generous so a genuinely slow suite still runs.
@@ -164,6 +165,15 @@ BUILTIN_CHECK_NAMES: frozenset[str] = frozenset({
     PYTHON_MODULE_INSTALL_STR,
     CONVENTIONAL_TITLE_STR,
     CAN_BE_MERGED_STR,
+    SECURITY_SUSPICIOUS_PATHS_STR,
+    SECURITY_COMMITTER_IDENTITY_STR,
+})
+
+# Checks that guard the merge itself: `skip-checks-if-only-changed` must never switch them off.
+UNSKIPPABLE_CHECK_NAMES: frozenset[str] = frozenset({
+    CONVENTIONAL_TITLE_STR,
+    CAN_BE_MERGED_STR,
+    VERIFIED_LABEL_STR,
     SECURITY_SUSPICIOUS_PATHS_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
 })

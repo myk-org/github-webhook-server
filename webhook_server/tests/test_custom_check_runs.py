@@ -335,6 +335,7 @@ async def test_both_mandatory_and_optional_checks_are_queued(mock_github_webhook
         {"name": "optional-check", "command": "echo 2", "mandatory": False},
         {"name": "default-mandatory", "command": "echo 3"},
     ]
+    mock_github_webhook.skip_checks_if_only_changed = {}
     pull_request_handler = PullRequestHandler(mock_github_webhook, Mock())
     mock_pull_request = Mock(number=123, mergeable=True)
     mock_pull_request.base = Mock(ref="main")

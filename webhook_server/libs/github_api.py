@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import github
 import httpx
+import yaml
 from github import GithubException
 from github.Commit import Commit
 from github.GithubException import UnknownObjectException
@@ -48,6 +49,7 @@ from webhook_server.utils.constants import (
     SECURITY_SUSPICIOUS_PATHS_STR,
     SUCCESS_STR,
     TOX_STR,
+    UNSKIPPABLE_CHECK_NAMES,
 )
 from webhook_server.utils.context import WebhookContext, get_context
 from webhook_server.utils.github_repository_settings import (
@@ -166,6 +168,7 @@ class GithubWebhook:
         # Every configured token login (lowercased) — all of them are "us" when answering comments.
         self.api_users: set[str] = set()
         self.current_pull_request_supported_retest: list[str] = []
+        self.skip_checks_if_only_changed: dict[str, list[str]] = {}
         self.github_api: github.Github | None = None
         self.initial_rate_limit_remaining: int | None = None
         self.requester_wrapper: CountingRequester | None = None
@@ -217,16 +220,28 @@ class GithubWebhook:
                     self.logger.debug(f"Failed to get initial rate limit: {ex}")
             self.repository = get_github_repo_api(github_app_api=github_api, repository=self.repository_full_name)
             # Once we have a repository, we can get the config from .github-webhook-server.yaml
-            local_repository_config = self.config.repository_local_data(
-                github_api=github_api,
-                repository_full_name=self.repository_full_name,
-                # Pass the repository just resolved: this path only needs get_contents(), so
-                # re-fetching the same repo from the same client is one wasted core request on
-                # every single webhook.
-                repository=self.repository,
-            )
+            local_config_unreadable = False
+            try:
+                local_repository_config = self.config.repository_local_data(
+                    github_api=github_api,
+                    repository_full_name=self.repository_full_name,
+                    raise_on_error=True,
+                    # Pass the repository just resolved: this path only needs get_contents(), so
+                    # re-fetching the same repo from the same client is one wasted core request on
+                    # every single webhook.
+                    repository=self.repository,
+                )
+            except yaml.YAMLError:
+                raise
+            except Exception:
+                # Already logged with its traceback; the webhook goes on with the server's configuration.
+                local_repository_config = {}
+                local_config_unreadable = True
             # Call _repo_data_from_config() again to update self args from .github-webhook-server.yaml
             self._repo_data_from_config(repository_config=local_repository_config)
+            if local_config_unreadable:
+                # The file may opt out of an inherited rule, so without it no check may be skipped.
+                self.skip_checks_if_only_changed = {}
 
         else:
             self.logger.error(f"Failed to get GitHub API and token for repository {self.repository_name}.")
@@ -1178,6 +1193,9 @@ class GithubWebhook:
             value="custom-check-runs", return_on_none=[], extra_dict=repository_config
         )
         self.custom_check_runs: list[dict[str, Any]] = self._validate_custom_check_runs(raw_custom_checks)
+        self.skip_checks_if_only_changed = self._skip_checks_rules(
+            scopes=(repository_config, self.config.repository_data, self.config.root_data)
+        )
 
         _auto_users = self.config.get_value(
             value="auto-verified-and-merged-users", return_on_none=[], extra_dict=repository_config
@@ -1904,6 +1922,37 @@ class GithubWebhook:
                 self.logger.debug(f"{self.log_prefix} Cleaned up temp directory: {self.clone_repo_dir}")
             except Exception as ex:
                 self.logger.warning(f"{self.log_prefix} Failed to cleanup temp directory: {ex}")
+
+    def _skip_checks_rules(self, scopes: tuple[dict[str, Any], ...]) -> dict[str, list[str]]:
+        """Return the valid `check name -> file patterns` rules of the most specific scope that has the key.
+
+        An invalid rule is dropped as a whole, so its check runs. For the same reason an empty (null)
+        value does not fall back to the next scope, which `Config.get_value` would do.
+        """
+        setting = "skip-checks-if-only-changed"
+        raw_rules: object = {}
+        for scope in scopes:
+            if isinstance(scope, dict) and setting in scope:
+                raw_rules = scope[setting]
+                break
+        if not isinstance(raw_rules, dict):
+            self.logger.warning(f"{setting} is not a mapping (got {type(raw_rules).__name__}), ignoring it")
+            return {}
+
+        rules: dict[str, list[str]] = {}
+        for check_name, patterns in raw_rules.items():
+            if check_name in UNSKIPPABLE_CHECK_NAMES:
+                self.logger.warning(f"{setting}: '{check_name}' can never be skipped, ignoring it")
+                continue
+            if (
+                not isinstance(patterns, list)
+                or not patterns
+                or not all(isinstance(pattern, str) and pattern.strip() for pattern in patterns)
+            ):
+                self.logger.warning(f"{setting}: '{check_name}' must be a list of file patterns, ignoring it")
+                continue
+            rules[check_name] = patterns
+        return rules
 
     def _validate_custom_check_runs(self, raw_checks: object) -> list[dict[str, Any]]:
         """Validate custom check runs configuration.

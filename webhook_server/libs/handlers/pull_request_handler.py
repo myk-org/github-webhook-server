@@ -39,8 +39,10 @@ from webhook_server.utils.constants import (
     PYTHON_MODULE_INSTALL_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
     SECURITY_SUSPICIOUS_PATHS_STR,
+    SKIPPED_STR,
     SUCCESS_STR,
     TOX_STR,
+    UNSKIPPABLE_CHECK_NAMES,
     USER_LABELS_DICT,
     VERIFIED_LABEL_STR,
     WIP_STR,
@@ -247,6 +249,8 @@ class PullRequestHandler:
 
         if hook_action == "edited":
             await self.set_wip_label_based_on_title(pull_request=pull_request)
+            if "base" in self.hook_data["changes"]:
+                await self._run_checks_no_longer_skippable(pull_request=pull_request)
             if self.github_webhook.conventional_title and self.hook_data["changes"].get("title"):
                 self.logger.info(f"{self.log_prefix} PR title changed, running conventional title check")
                 await self.runner_handler.run_conventional_title_check(pull_request=pull_request)
@@ -1499,17 +1503,71 @@ For more information, please refer to the project documentation or contact the m
         if self.ctx:
             self.ctx.complete_step("pr_workflow_setup")
 
+    async def _skipped_checks_on_head(self) -> list[str]:
+        """Enabled checks whose newest result on the head commit is `skipped`.
+
+        Read from GitHub and not from the configuration, which may have changed since the skip.
+        """
+        enabled = [
+            check_name
+            for check_name in self.github_webhook.current_pull_request_supported_retest
+            if check_name not in UNSKIPPABLE_CHECK_NAMES
+        ]
+        try:
+            check_runs = await github_api_call(
+                lambda: [
+                    check_run
+                    for check_run in self.github_webhook.last_commit.get_check_runs()
+                    if check_run.name in enabled and self.check_run_handler.is_server_check_run(check_run)
+                ],
+                logger=self.logger,
+                log_prefix=self.log_prefix,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.logger.exception(f"{self.log_prefix} Could not read check results, assuming that checks were skipped")
+            return [name for name in enabled if name in self.github_webhook.skip_checks_if_only_changed]
+
+        newest = {check_run.name: check_run for check_run in sorted(check_runs, key=lambda check_run: check_run.id)}
+        return [name for name in enabled if name in newest and newest[name].conclusion == SKIPPED_STR]
+
+    async def _run_checks_no_longer_skippable(self, pull_request: PullRequest) -> None:
+        """After a base branch change, run the skipped checks that the new diff does not allow to skip."""
+        skipped = await self._skipped_checks_on_head()
+        if not skipped:
+            return
+
+        skippable, _ = await self.runner_handler.find_skippable_checks(pull_request=pull_request)
+        checks_to_run = [check_name for check_name in skipped if check_name not in skippable]
+        if not checks_to_run:
+            return
+
+        self.logger.info(f"{self.log_prefix} Base branch changed, running skipped checks: {checks_to_run}")
+        for check_name in (CAN_BE_MERGED_STR, *checks_to_run):
+            await self.check_run_handler.set_check_queued(name=check_name)
+        await self.runner_handler.run_retests(supported_retests=checks_to_run, pull_request=pull_request)
+
     async def _run_pull_request_ci_tasks(self, pull_request: PullRequest) -> None:
         # Stage 2: CI/CD execution tasks
         if self.ctx:
             self.ctx.start_step("pr_cicd_execution")
 
-        ci_tasks: list[Coroutine[Any, Any, Any]] = []
+        # Decided before any check waits for a slot, so a skipped check never queues behind running ones.
+        skippable, paths = await self.runner_handler.find_skippable_checks(pull_request=pull_request)
+        ci_tasks: list[Coroutine[Any, Any, Any]] = [
+            self.runner_handler.report_skipped_check(check_name=check_name, paths=paths)
+            for check_name in sorted(skippable)
+        ]
 
-        ci_tasks.append(self.runner_handler.run_tox(pull_request=pull_request))
-        ci_tasks.append(self.runner_handler.run_pre_commit(pull_request=pull_request))
-        ci_tasks.append(self.runner_handler.run_install_python_module(pull_request=pull_request))
-        ci_tasks.append(self.runner_handler.run_build_container(pull_request=pull_request))
+        for check_name, run_check in (
+            (TOX_STR, self.runner_handler.run_tox),
+            (PRE_COMMIT_STR, self.runner_handler.run_pre_commit),
+            (PYTHON_MODULE_INSTALL_STR, self.runner_handler.run_install_python_module),
+            (BUILD_CONTAINER_STR, self.runner_handler.run_build_container),
+        ):
+            if check_name not in skippable:
+                ci_tasks.append(run_check(pull_request=pull_request))
 
         if self.github_webhook.conventional_title:
             ci_tasks.append(self.runner_handler.run_conventional_title_check(pull_request=pull_request))
@@ -1523,6 +1581,8 @@ For more information, please refer to the project documentation or contact the m
 
         # Launch custom check runs (same as built-in checks)
         for custom_check in self.github_webhook.custom_check_runs:
+            if custom_check["name"] in skippable:
+                continue
             ci_tasks.append(
                 self.runner_handler.run_custom_check(
                     pull_request=pull_request,

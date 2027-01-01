@@ -108,6 +108,30 @@ $defs:
         items:
           type: string
     additionalProperties: false
+  skip-checks-if-only-changed:
+    type: object
+    description: |
+      Do not run a check when a pull request changes only files that match its patterns.
+      Maps a check name (tox, pre-commit, python-module-install, build-container, or a custom check)
+      to a list of case-sensitive file patterns, relative to the repository root. `**` matches any
+      number of folders: `**/*.md` matches every Markdown file, `*.md` only those in the root folder,
+      `docs/**` everything under docs/.
+      The check is reported as skipped, which satisfies required checks. `/retest <check>` always runs it.
+      Default: unset, every check runs.
+    propertyNames:
+      not:
+        enum:
+          - can-be-merged
+          - verified
+          - conventional-title
+          - security-suspicious-paths
+          - security-committer-identity
+    additionalProperties:
+      type: array
+      minItems: 1
+      items:
+        type: string
+        pattern: '\S'
   welcome-extra-info:
     type: string
     maxLength: 10240
@@ -217,6 +241,8 @@ properties:
       Maximum number of heavy checks (tox, pre-commit, python-module-install,
       custom checks, and build-container) allowed to run concurrently across all
       server workers
+  skip-checks-if-only-changed:
+    $ref: '#/$defs/skip-checks-if-only-changed'
   webhook-secret:
     type: string
     description: Secret for validating webhook
@@ -690,6 +716,8 @@ properties:
           $ref: '#/$defs/ai-features'
         security-checks:
           $ref: '#/$defs/security-checks'
+        skip-checks-if-only-changed:
+          $ref: '#/$defs/skip-checks-if-only-changed'
         custom-check-runs:
           type: array
           description: |

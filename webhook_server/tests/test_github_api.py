@@ -1211,6 +1211,66 @@ class TestGithubWebhook:
         assert "verified" in gh.enabled_labels
 
     @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            pytest.param({"tox": ["**/*.md"], "lint": ["a"]}, {"tox": ["**/*.md"], "lint": ["a"]}, id="valid"),
+            pytest.param(None, {}, id="null-does-not-inherit"),
+            pytest.param({}, {}, id="opt-out-does-not-inherit"),
+            pytest.param(["tox"], {}, id="not-a-mapping"),
+            pytest.param({"tox": "**/*.md", "lint": ["a"]}, {"lint": ["a"]}, id="string-not-list"),
+            pytest.param({"tox": ["a", 1]}, {}, id="non-string-pattern"),
+            pytest.param({"tox": ["a", " "]}, {}, id="blank-pattern"),
+            pytest.param({"tox": []}, {}, id="no-patterns"),
+            *[
+                pytest.param({name: ["**"]}, {}, id=name)
+                for name in (
+                    "can-be-merged",
+                    "verified",
+                    "conventional-title",
+                    "security-suspicious-paths",
+                    "security-committer-identity",
+                )
+            ],
+        ],
+    )
+    def test_skip_checks_if_only_changed(
+        self,
+        minimal_hook_data: dict[str, Any],
+        minimal_headers: Headers,
+        raw: object,
+        expected: dict[str, list[str]],
+    ) -> None:
+        """The most specific level wins as a whole, and an invalid rule is dropped so that its check runs."""
+        setting = "skip-checks-if-only-changed"
+        with _patched_webhook_deps(token=TEST_GITHUB_TOKEN) as deps:
+            deps.config.repository_data = {"enabled": True, setting: {"pre-commit": ["repo"]}}
+            deps.config.root_data = {setting: {"pre-commit": ["root"]}}
+            deps.config.repository_local_data.return_value = {setting: raw}
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, Mock())
+        assert gh.skip_checks_if_only_changed == expected
+
+    @pytest.mark.parametrize(
+        ("local", "expected"),
+        [
+            pytest.param({}, {"tox": ["*.md"]}, id="no-local-file-inherits"),
+            pytest.param(RuntimeError("GitHub unavailable"), {}, id="unreadable-local-file-may-opt-out"),
+        ],
+    )
+    def test_skip_checks_if_only_changed_inherited(
+        self,
+        minimal_hook_data: dict[str, Any],
+        minimal_headers: Headers,
+        local: dict[str, Any] | Exception,
+        expected: dict[str, list[str]],
+    ) -> None:
+        with _patched_webhook_deps(token=TEST_GITHUB_TOKEN) as deps:
+            deps.config.repository_data = {"enabled": True}
+            deps.config.root_data = {"skip-checks-if-only-changed": {"tox": ["*.md"]}}
+            deps.config.repository_local_data.side_effect = [local]
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, Mock())
+        assert gh.skip_checks_if_only_changed == expected
+
+    @pytest.mark.parametrize(
         ("custom_checks", "expected_names", "expected_warning_fragments"),
         [
             pytest.param(

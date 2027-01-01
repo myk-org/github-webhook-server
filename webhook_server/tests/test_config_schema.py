@@ -63,6 +63,7 @@ class TestConfigSchema:
             "default-status-checks": ["WIP", "build"],
             "auto-verified-and-merged-users": ["bot[bot]"],
             "cherry-pick-assign-to-pr-author": True,
+            "skip-checks-if-only-changed": {"tox": ["**/*.md"]},
             "allow-merge-command": True,
             "merge-command-method": "rebase",
             "welcome-extra-info": "Please review guidelines.",
@@ -120,6 +121,7 @@ class TestConfigSchema:
                     "conventional-title": "feat,fix,docs",
                     "minimum-lgtm": 2,
                     "welcome-extra-info": "Repo-specific welcome info.",
+                    "skip-checks-if-only-changed": {"build-container": ["docs/**"], "lint": ["**/*.md", "LICENSE"]},
                     "custom-check-runs": [
                         {"name": "lint", "command": "uv tool run ruff check"},
                         {"name": "security-scan", "command": "uv tool run bandit -r .", "mandatory": False},
@@ -186,6 +188,20 @@ class TestConfigSchema:
         [
             pytest.param(
                 lambda c: c.update({"log-level": "VERBOSE"}), "enum", ["log-level"], "VERBOSE", id="invalid-log-level"
+            ),
+            pytest.param(
+                lambda c: c.update({"skip-checks-if-only-changed": {"tox": "**/*.md"}}),
+                "type",
+                ["skip-checks-if-only-changed", "tox"],
+                "array",
+                id="skip-checks-not-a-list",
+            ),
+            pytest.param(
+                lambda c: c.update({"skip-checks-if-only-changed": {"can-be-merged": ["**/*.md"]}}),
+                "not",
+                ["skip-checks-if-only-changed"],
+                "can-be-merged",
+                id="skip-checks-protected-check",
             ),
             pytest.param(
                 lambda c: c.update({"max-concurrent-checks": 0}),
