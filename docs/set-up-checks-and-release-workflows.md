@@ -200,6 +200,8 @@ A check is skipped only when **every** path in the whole PR diff matches one of 
 - When the base branch of the PR changes, its skipped checks run if the new diff no longer allows skipping them.
 - `/retest <check>` and the recovery after a server restart always run the check. `/reprocess` decides again, so it can skip.
 
+> **Note:** GitHub stores check results on the commit, not on the PR. If a new PR later reuses a commit whose check was skipped, it shows that result until the server has queued the new PR's own checks.
+
 See the [configuration reference](configuration-reference.html#skip-checks-if-only-changed) for the patterns and the levels where the key can be set.
 
 ### Retesting
