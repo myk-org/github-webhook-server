@@ -1,3 +1,4 @@
+import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -323,6 +324,38 @@ class TestOwnersFileHandler:
         touched = await owners_file_handler.list_changed_files(all_touched_paths=True)
         assert sorted(touched) == ["data.md", "data.py", "gone.md", "é.md"]
         assert "data.py" not in await owners_file_handler.list_changed_files()
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_all_touched_paths_reports_ignored_submodule(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """`ignore = all` in the PR's own .gitmodules must not hide a submodule update."""
+        m0 = _init_git_repo(tmp_path)
+        (tmp_path / ".gitmodules").write_text('[submodule "lib"]\n\tpath = lib\n\turl = ./lib\n\tignore = all\n')
+        _git(tmp_path, "add", ".gitmodules")
+        _git(tmp_path, "update-index", "--add", "--cacheinfo", f"160000,{m0},lib")
+        m1 = _commit_file(tmp_path, "a.md", "base with submodule")
+        _git(tmp_path, "update-ref", "refs/webhook-base/main", "HEAD")
+        _git(tmp_path, "checkout", "-b", "pr-branch")
+        _git(tmp_path, "update-index", "--cacheinfo", f"160000,{m1},lib")
+        head_sha = _commit_file(tmp_path, "b.md", "PR change")
+
+        _set_pr_refs(owners_file_handler, tmp_path, base_sha=m1, head_sha=head_sha)
+        assert sorted(await owners_file_handler.list_changed_files(all_touched_paths=True)) == ["b.md", "lib"]
+
+    @pytest.mark.asyncio
+    async def test_list_changed_files_all_touched_paths_rejects_undecodable_name(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        m0 = _init_git_repo(tmp_path)
+        (tmp_path / os.fsdecode(b"READ\xffME.md")).write_text("x")
+        _git(tmp_path, "add", ".")
+        _git(tmp_path, "commit", "-m", "PR change")
+        _git(tmp_path, "update-ref", "refs/webhook-base/main", m0)
+
+        _set_pr_refs(owners_file_handler, tmp_path, base_sha=m0, head_sha=_git(tmp_path, "rev-parse", "HEAD"))
+        with pytest.raises(RuntimeError):
+            await owners_file_handler.list_changed_files(all_touched_paths=True)
 
     @pytest.mark.parametrize(
         ("all_touched_paths", "expected"),

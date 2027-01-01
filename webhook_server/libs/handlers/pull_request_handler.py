@@ -39,8 +39,10 @@ from webhook_server.utils.constants import (
     PYTHON_MODULE_INSTALL_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
     SECURITY_SUSPICIOUS_PATHS_STR,
+    SKIPPED_STR,
     SUCCESS_STR,
     TOX_STR,
+    UNSKIPPABLE_CHECK_NAMES,
     USER_LABELS_DICT,
     VERIFIED_LABEL_STR,
     WIP_STR,
@@ -1501,25 +1503,47 @@ For more information, please refer to the project documentation or contact the m
         if self.ctx:
             self.ctx.complete_step("pr_workflow_setup")
 
-    async def _run_checks_no_longer_skippable(self, pull_request: PullRequest) -> None:
-        """After a base branch change, run the checks that the new diff does not allow to skip.
+    async def _skipped_checks_on_head(self) -> list[str]:
+        """Enabled checks whose newest result on the head commit is `skipped`.
 
-        The diff against the old base may have skipped them on this same commit.
+        Read from GitHub and not from the configuration, which may have changed since the skip.
         """
-        configured = [
+        enabled = [
             check_name
-            for check_name in self.github_webhook.skip_checks_if_only_changed
-            if check_name in self.github_webhook.current_pull_request_supported_retest
+            for check_name in self.github_webhook.current_pull_request_supported_retest
+            if check_name not in UNSKIPPABLE_CHECK_NAMES
         ]
-        if not configured:
+        try:
+            check_runs = await github_api_call(
+                lambda: [
+                    check_run
+                    for check_run in self.github_webhook.last_commit.get_check_runs()
+                    if check_run.name in enabled and self.check_run_handler.is_server_check_run(check_run)
+                ],
+                logger=self.logger,
+                log_prefix=self.log_prefix,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.logger.exception(f"{self.log_prefix} Could not read check results, assuming that checks were skipped")
+            return [name for name in enabled if name in self.github_webhook.skip_checks_if_only_changed]
+
+        newest = {check_run.name: check_run for check_run in sorted(check_runs, key=lambda check_run: check_run.id)}
+        return [name for name in enabled if name in newest and newest[name].conclusion == SKIPPED_STR]
+
+    async def _run_checks_no_longer_skippable(self, pull_request: PullRequest) -> None:
+        """After a base branch change, run the skipped checks that the new diff does not allow to skip."""
+        skipped = await self._skipped_checks_on_head()
+        if not skipped:
             return
 
         skippable, _ = await self.runner_handler.find_skippable_checks(pull_request=pull_request)
-        checks_to_run = [check_name for check_name in configured if check_name not in skippable]
+        checks_to_run = [check_name for check_name in skipped if check_name not in skippable]
         if not checks_to_run:
             return
 
-        self.logger.info(f"{self.log_prefix} Base branch changed, running checks: {checks_to_run}")
+        self.logger.info(f"{self.log_prefix} Base branch changed, running skipped checks: {checks_to_run}")
         for check_name in (CAN_BE_MERGED_STR, *checks_to_run):
             await self.check_run_handler.set_check_queued(name=check_name)
         await self.runner_handler.run_retests(supported_retests=checks_to_run, pull_request=pull_request)

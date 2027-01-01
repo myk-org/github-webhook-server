@@ -673,11 +673,8 @@ class RunnerHandler:
                 for check_name, patterns in rules.items()
                 if all(any(PurePosixPath(path).full_match(pattern) for pattern in patterns) for path in paths)
             }
-            # Check runs belong to the commit, so a skip would also count for another PR with the same head.
-            if skippable and await self._is_head_shared_with_another_pr(pull_request=pull_request, head_sha=head_sha):
-                self.logger.info(
-                    f"{self.log_prefix} Not skipping checks: another open pull request has the same head commit"
-                )
+            if skippable and (reason := await self._reason_not_to_skip(pull_request=pull_request, head_sha=head_sha)):
+                self.logger.info(f"{self.log_prefix} Not skipping checks: {reason}")
                 return set(), []
             return skippable, paths
         except asyncio.CancelledError:
@@ -686,15 +683,25 @@ class RunnerHandler:
             self.logger.exception(f"{self.log_prefix} Could not decide which checks to skip, running all of them")
             return set(), []
 
-    async def _is_head_shared_with_another_pr(self, pull_request: PullRequest, head_sha: str) -> bool:
-        return await github_api_call(
-            lambda: any(
-                open_pr.head.sha == head_sha and open_pr.number != pull_request.number
+    async def _reason_not_to_skip(self, pull_request: PullRequest, head_sha: str) -> str:
+        """Compare the evaluated diff with the open PRs on GitHub right now; empty when a skip is safe.
+
+        Check runs belong to the commit, so a skip also counts for another PR with the same head, and
+        for this PR after its base branch changed while this delivery was processed.
+        """
+        heads_and_bases: dict[int, tuple[str, str]] = await github_api_call(
+            lambda: {
+                open_pr.number: (open_pr.head.sha, open_pr.base.ref)
                 for open_pr in self.repository.get_pulls(state="open")
-            ),
+            },
             logger=self.logger,
             log_prefix=self.log_prefix,
         )
+        if heads_and_bases.pop(pull_request.number, None) != (head_sha, self.github_webhook.pr_base_ref):
+            return "the pull request was closed, updated or moved to another base branch"
+        if any(other_head == head_sha for other_head, _ in heads_and_bases.values()):
+            return "another open pull request has the same head commit"
+        return ""
 
     async def report_skipped_check(self, check_name: str, paths: list[str]) -> None:
         """Complete a check as skipped, saying which files and patterns led to it."""

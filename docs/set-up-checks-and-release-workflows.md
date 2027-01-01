@@ -196,8 +196,8 @@ A check is skipped only when **every** path in the whole PR diff matches one of 
 
 - Every push is decided again on the whole PR, not only on the last push. One code file anywhere in the PR runs the check.
 - Both the old and the new name of a renamed file must match, and so must the name of a deleted file.
-- The check runs when the server is not sure: the list of changed files is empty or cannot be read, the PR already has a newer commit, or another open PR has the same head commit.
-- When the base branch of the PR changes, the listed checks run if the new diff no longer allows skipping them.
+- The check runs when the server is not sure: the list of changed files is empty or cannot be read, the PR got a newer commit or another base branch in the meantime, another open PR has the same head commit, or `.github-webhook-server.yaml` cannot be read.
+- When the base branch of the PR changes, its skipped checks run if the new diff no longer allows skipping them.
 - `/retest <check>` and the recovery after a server restart always run the check. `/reprocess` decides again, so it can skip.
 
 See the [configuration reference](configuration-reference.html#skip-checks-if-only-changed) for the patterns and the levels where the key can be set.

@@ -8,6 +8,7 @@ import re
 import shlex
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
@@ -358,29 +359,43 @@ class TestPullRequestHandler:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("changes", "rules", "skippable", "expected_runs"),
+        ("changes", "conclusions", "skippable", "expected_runs"),
         [
-            pytest.param({"base": {}}, {"tox": ["*"], "lint": ["*"]}, {"lint"}, ["tox"], id="tox-no-longer-skippable"),
-            pytest.param({"base": {}}, {"tox": ["*"]}, {"tox"}, [], id="still-skippable"),
-            pytest.param({"base": {}}, {"pre-commit": ["*"]}, set(), [], id="check-not-enabled"),
-            pytest.param({"base": {}}, {}, set(), [], id="no-setting"),
-            pytest.param({"body": {}}, {"tox": ["*"]}, set(), [], id="base-unchanged"),
+            pytest.param({"base": {}}, {"tox": ["skipped"]}, set(), ["tox"], id="no-longer-skippable"),
+            pytest.param({"base": {}}, {"tox": ["skipped"], "lint": ["success"]}, set(), ["tox"], id="only-skipped"),
+            pytest.param({"base": {}}, {"tox": ["skipped", "success"]}, set(), [], id="ran-after-the-skip"),
+            pytest.param({"base": {}}, {"tox": ["skipped"]}, {"tox"}, [], id="still-skippable"),
+            pytest.param({"base": {}}, {"other": ["skipped"]}, set(), [], id="check-not-enabled"),
+            pytest.param({"base": {}}, {"verified": ["skipped"]}, set(), [], id="never-skipped-by-the-setting"),
+            pytest.param({"base": {}}, None, set(), ["tox"], id="results-unreadable-runs-configured"),
+            pytest.param({"body": {}}, {"tox": ["skipped"]}, set(), [], id="base-unchanged"),
         ],
     )
-    async def test_base_branch_change_runs_checks_that_may_have_been_skipped(
+    async def test_base_branch_change_runs_skipped_checks(
         self,
         handler: PullRequestHandler,
         mock_pr: Mock,
         changes: dict[str, Any],
-        rules: dict[str, list[str]],
+        conclusions: dict[str, list[str]] | None,
         skippable: set[str],
         expected_runs: list[str],
     ) -> None:
+        """Conclusions are listed oldest first per check; GitHub's order must not matter."""
         handler.hook_data["action"] = "edited"
         handler.hook_data["changes"] = changes
-        handler.github_webhook.skip_checks_if_only_changed = rules
-        handler.github_webhook.current_pull_request_supported_retest = ["tox", "lint"]
+        handler.github_webhook.skip_checks_if_only_changed = {"tox": ["*"]}
+        handler.github_webhook.current_pull_request_supported_retest = ["tox", "lint", "verified"]
         handler.runner_handler.find_skippable_checks.return_value = (skippable, ["README.md"])
+        handler.check_run_handler.is_server_check_run = Mock(return_value=True)
+        if conclusions is None:
+            handler.github_webhook.last_commit.get_check_runs.side_effect = RuntimeError("API down")
+        else:
+            runs = [
+                SimpleNamespace(name=name, id=run_id, conclusion=conclusion)
+                for name, history in conclusions.items()
+                for run_id, conclusion in enumerate(history)
+            ]
+            handler.github_webhook.last_commit.get_check_runs.return_value = runs
 
         with patch.object(handler, "set_wip_label_based_on_title", new_callable=AsyncMock):
             await handler.process_pull_request_webhook_data(mock_pr)

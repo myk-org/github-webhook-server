@@ -158,6 +158,13 @@ class OwnersFileHandler:
         self.logger.debug(f"{self.log_prefix} Changed files (GitHub API fallback): {changed_files}")
         return changed_files
 
+    @staticmethod
+    def _unquote_git_path(path: str) -> str:
+        """Undo git's C-style quoting; raises UnicodeDecodeError for a name that is not valid UTF-8."""
+        if not path.startswith('"'):
+            return path
+        return path[1:-1].encode("ascii").decode("unicode_escape").encode("latin-1").decode("utf-8")
+
     async def list_changed_files(self, *, all_touched_paths: bool = False) -> list[str]:
         """List changed files in the PR using git diff on cloned repository.
 
@@ -171,8 +178,9 @@ class OwnersFileHandler:
         ``pull_request.get_files()``.
 
         Args:
-            all_touched_paths: Also report the old path of a renamed file, and report names exactly as
-                they are in the repository (by default git quotes non-ASCII names).
+            all_touched_paths: Report everything the PR touches, for decisions that must not miss a path:
+                also the old path of a renamed file and submodules with an `ignore` setting, with
+                git's quoting of special names undone.
 
         Returns:
             List of changed file paths relative to repository root
@@ -219,9 +227,14 @@ class OwnersFileHandler:
                 return await self._list_changed_files_from_api(all_touched_paths=all_touched_paths)
 
             diff_range = f"{diff_base}...{head_sha}"
-            diff_options = "--name-only --no-renames -z" if all_touched_paths else "--name-only"
+            # quotePath keeps the output ASCII, so a name that is not valid UTF-8 cannot lose bytes unnoticed.
+            diff_command = (
+                "-c core.quotePath=true diff --name-only --no-renames --ignore-submodules=none"
+                if all_touched_paths
+                else "diff --name-only"
+            )
             success, out, err = await run_command(
-                command=f"git -C {repo_dir_q} diff {diff_options} {shlex.quote(diff_range)}",
+                command=f"git -C {repo_dir_q} {diff_command} {shlex.quote(diff_range)}",
                 log_prefix=self.log_prefix,
                 verify_stderr=False,
                 mask_sensitive=self.github_webhook.mask_sensitive,
@@ -243,7 +256,7 @@ class OwnersFileHandler:
                 raise RuntimeError(error_msg)
 
             if all_touched_paths:
-                changed_files = [path for path in out.split("\0") if path]
+                changed_files = [self._unquote_git_path(line) for line in out.split("\n") if line]
             else:
                 changed_files = [line.strip() for line in out.splitlines() if line.strip()]
             self.logger.debug(f"{self.log_prefix} Changed files: {changed_files}")

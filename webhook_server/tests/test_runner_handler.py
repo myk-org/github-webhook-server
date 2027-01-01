@@ -4956,14 +4956,19 @@ class TestSkipChecksIfOnlyChanged:
 
     ENABLED = (TOX_STR, PRE_COMMIT_STR, PYTHON_MODULE_INSTALL_STR, BUILD_CONTAINER_STR, "lint")
 
+    @staticmethod
+    def _open_pr(number: int, *, sha: str = "head-sha", base: str = "main") -> Mock:
+        return Mock(number=number, head=Mock(sha=sha), base=Mock(ref=base))
+
     @pytest.fixture
     def handler(self, tmp_path: Path) -> RunnerHandler:
         webhook = _build_mock_github_webhook(tmp_path)
         webhook.last_commit = Mock(sha="head-sha")
         webhook.pr_head_sha = "head-sha"
+        webhook.pr_base_ref = "main"
         webhook.current_pull_request_supported_retest = list(self.ENABLED)
         webhook.skip_checks_if_only_changed = {TOX_STR: ["**/*.md", "docs/**"]}
-        webhook.repository.get_pulls = Mock(return_value=[Mock(number=1, head=Mock(sha="head-sha"))])
+        webhook.repository.get_pulls = Mock(return_value=[self._open_pr(1)])
         handler = RunnerHandler(webhook, Mock(list_changed_files=AsyncMock(return_value=["README.md"])))
         handler.check_run_handler.set_check_run_status = AsyncMock(return_value=True)
         return handler
@@ -5002,17 +5007,22 @@ class TestSkipChecksIfOnlyChanged:
         handler.owners_file_handler.list_changed_files.assert_not_awaited()
         handler.repository.get_pulls.assert_not_called()
 
-    @pytest.mark.parametrize("doubt", ["diff-error", "pulls-error", "shared-commit", "newer-commit"])
+    @pytest.mark.parametrize(
+        "doubt", ["diff-error", "pulls-error", "shared-commit", "newer-commit", "retargeted", "pushed", "closed"]
+    )
     async def test_checks_run_when_in_doubt(self, handler: RunnerHandler, doubt: str) -> None:
         if doubt == "diff-error":
             handler.owners_file_handler.list_changed_files.side_effect = RuntimeError("git diff failed")
         elif doubt == "pulls-error":
             handler.repository.get_pulls.side_effect = RuntimeError("API down")
         elif doubt == "shared-commit":
-            handler.repository.get_pulls.return_value = [
-                Mock(number=1, head=Mock(sha="head-sha")),
-                Mock(number=2, head=Mock(sha="head-sha")),
-            ]
+            handler.repository.get_pulls.return_value = [self._open_pr(1), self._open_pr(2, base="release")]
+        elif doubt == "retargeted":
+            handler.repository.get_pulls.return_value = [self._open_pr(1, base="release")]
+        elif doubt == "pushed":
+            handler.repository.get_pulls.return_value = [self._open_pr(1, sha="newer-sha")]
+        elif doubt == "closed":
+            handler.repository.get_pulls.return_value = [self._open_pr(2, sha="other-sha")]
         else:
             handler.github_webhook.last_commit.sha = "newer-sha"
         skippable, _ = await handler.find_skippable_checks(pull_request=Mock(number=1))
