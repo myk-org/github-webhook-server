@@ -4949,3 +4949,95 @@ class TestRunnerHandlerCheckConcurrency:
 
         # Build + push both executed instead of being silently dropped
         assert mock_podman.await_count == 2
+
+
+class TestSkipChecksIfOnlyChanged:
+    """Deciding on and reporting checks that do not care about any file the PR touches."""
+
+    ENABLED = (TOX_STR, PRE_COMMIT_STR, PYTHON_MODULE_INSTALL_STR, BUILD_CONTAINER_STR, "lint")
+
+    @pytest.fixture
+    def handler(self, tmp_path: Path) -> RunnerHandler:
+        webhook = _build_mock_github_webhook(tmp_path)
+        webhook.last_commit = Mock(sha="head-sha")
+        webhook.pr_head_sha = "head-sha"
+        webhook.current_pull_request_supported_retest = list(self.ENABLED)
+        webhook.skip_checks_if_only_changed = {TOX_STR: ["**/*.md", "docs/**"]}
+        webhook.repository.get_pulls = Mock(return_value=[Mock(number=1, head=Mock(sha="head-sha"))])
+        handler = RunnerHandler(webhook, Mock(list_changed_files=AsyncMock(return_value=["README.md"])))
+        handler.check_run_handler.set_check_run_status = AsyncMock(return_value=True)
+        return handler
+
+    @pytest.mark.parametrize(
+        ("paths", "expected"),
+        [
+            pytest.param(["README.md", "a/b/.c/d.md", "docs/img/x.png"], {TOX_STR}, id="all-match"),
+            pytest.param(["README.md", "src/app.py"], set(), id="one-does-not-match"),
+            pytest.param(["docs/data.md", "src/data.py"], set(), id="rename-from-code"),
+            pytest.param(["docs/é.md"], {TOX_STR}, id="non-ascii"),
+            pytest.param(["docsx/a.txt"], set(), id="similar-folder"),
+            pytest.param(["README.MD"], set(), id="case-sensitive"),
+            pytest.param([], set(), id="empty-list"),
+        ],
+    )
+    async def test_decision_by_paths(self, handler: RunnerHandler, paths: list[str], expected: set[str]) -> None:
+        handler.owners_file_handler.list_changed_files.return_value = paths
+        skippable, _ = await handler.find_skippable_checks(pull_request=Mock(number=1))
+        assert skippable == expected
+        handler.owners_file_handler.list_changed_files.assert_awaited_once_with(all_touched_paths=True)
+
+    async def test_every_heavy_check_can_be_skipped_only_when_enabled(self, handler: RunnerHandler) -> None:
+        handler.github_webhook.skip_checks_if_only_changed = {name: ["**/*.md"] for name in (*self.ENABLED, "typo")}
+        skippable, paths = await handler.find_skippable_checks(pull_request=Mock(number=1))
+        assert skippable == set(self.ENABLED)
+        assert paths == ["README.md"]
+
+        handler.github_webhook.current_pull_request_supported_retest = [PRE_COMMIT_STR]
+        skippable, _ = await handler.find_skippable_checks(pull_request=Mock(number=1))
+        assert skippable == {PRE_COMMIT_STR}
+
+    async def test_no_setting_costs_nothing(self, handler: RunnerHandler) -> None:
+        handler.github_webhook.skip_checks_if_only_changed = {}
+        assert await handler.find_skippable_checks(pull_request=Mock(number=1)) == (set(), [])
+        handler.owners_file_handler.list_changed_files.assert_not_awaited()
+        handler.repository.get_pulls.assert_not_called()
+
+    @pytest.mark.parametrize("doubt", ["diff-error", "pulls-error", "shared-commit", "newer-commit"])
+    async def test_checks_run_when_in_doubt(self, handler: RunnerHandler, doubt: str) -> None:
+        if doubt == "diff-error":
+            handler.owners_file_handler.list_changed_files.side_effect = RuntimeError("git diff failed")
+        elif doubt == "pulls-error":
+            handler.repository.get_pulls.side_effect = RuntimeError("API down")
+        elif doubt == "shared-commit":
+            handler.repository.get_pulls.return_value = [
+                Mock(number=1, head=Mock(sha="head-sha")),
+                Mock(number=2, head=Mock(sha="head-sha")),
+            ]
+        else:
+            handler.github_webhook.last_commit.sha = "newer-sha"
+        skippable, _ = await handler.find_skippable_checks(pull_request=Mock(number=1))
+        assert skippable == set()
+
+    async def test_decision_reraises_cancellation(self, handler: RunnerHandler) -> None:
+        handler.owners_file_handler.list_changed_files.side_effect = asyncio.CancelledError
+        with pytest.raises(asyncio.CancelledError):
+            await handler.find_skippable_checks(pull_request=Mock(number=1))
+
+    async def test_report_says_why_and_stays_within_github_limit(self, handler: RunnerHandler) -> None:
+        paths = [f"docs/{index}-{'é' * 300}.md" for index in range(500)]
+        await handler.report_skipped_check(check_name=TOX_STR, paths=paths)
+
+        kwargs = handler.check_run_handler.set_check_run_status.await_args.kwargs
+        assert kwargs["check_run"] == TOX_STR
+        assert kwargs["conclusion"] == "skipped"
+        assert "500" in kwargs["output"]["summary"]
+        assert "/retest tox" in kwargs["output"]["summary"]
+        assert "docs/0-" in kwargs["output"]["text"]
+        assert "**/*.md" in kwargs["output"]["text"]
+        assert len(kwargs["output"]["text"].encode()) < 65_535
+
+    async def test_retest_ignores_the_setting(self, handler: RunnerHandler) -> None:
+        """/retest and startup recovery share run_retests, which must always execute the check."""
+        with patch.object(handler, "run_check", new=AsyncMock()) as run_check:
+            await handler.run_retests(supported_retests=[PRE_COMMIT_STR], pull_request=Mock(number=1))
+        run_check.assert_awaited_once()

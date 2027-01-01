@@ -193,6 +193,13 @@ repositories:
 
     pre-commit: true # Run pre-commit check
 
+    # Do not run a check when a pull request changes only files that match its patterns (default: unset, always run).
+    # List only files the check really does not read. Can also be set at the root level for all repositories.
+    skip-checks-if-only-changed:
+      tox:
+        - "**/*.md" # Markdown files in any folder ("*.md" is only the root folder)
+        - "docs/**" # Everything under docs/
+
     protected-branches:
       dev: []
       main: # set [] in order to set all defaults run included

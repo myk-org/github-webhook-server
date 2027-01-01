@@ -226,6 +226,7 @@ class TestPullRequestHandler:
         wh.ctx = None
         wh.enabled_labels = None
         wh.custom_check_runs = []
+        wh.skip_checks_if_only_changed = {}
         wh.ai_features = None
         wh.required_conversation_resolution = False
         wh.security_suspicious_paths = []
@@ -271,6 +272,10 @@ class TestPullRequestHandler:
             run_security_committer_identity=AsyncMock(),
             run_podman_command=AsyncMock(return_value=(0, "", "")),
             cherry_pick=AsyncMock(),
+            find_skippable_checks=AsyncMock(return_value=(set(), [])),
+            report_skipped_check=AsyncMock(),
+            run_custom_check=AsyncMock(),
+            run_retests=AsyncMock(),
         )
         return pr_handler
 
@@ -330,6 +335,64 @@ class TestPullRequestHandler:
             handler.runner_handler.run_conventional_title_check.assert_awaited_once_with(pull_request=mock_pr)
         else:
             handler.runner_handler.run_conventional_title_check.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_ci_tasks_report_skippable_checks_instead_of_running_them(
+        self, handler: PullRequestHandler, mock_pr: Mock
+    ) -> None:
+        runner = handler.runner_handler
+        handler.github_webhook.custom_check_runs = [{"name": "lint", "command": "x"}, {"name": "scan", "command": "x"}]
+        skippable = {"tox", "pre-commit", "python-module-install", "build-container", "lint"}
+        runner.find_skippable_checks.return_value = (skippable, ["README.md"])
+
+        await handler._run_pull_request_ci_tasks(pull_request=mock_pr)
+
+        assert {c.kwargs["check_name"] for c in runner.report_skipped_check.await_args_list} == skippable
+        for run in (runner.run_tox, runner.run_pre_commit, runner.run_install_python_module):
+            run.assert_not_awaited()
+        runner.run_build_container.assert_not_awaited()
+        runner.run_custom_check.assert_awaited_once_with(
+            pull_request=mock_pr, check_config={"name": "scan", "command": "x"}
+        )
+        runner.run_security_committer_identity.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("changes", "rules", "skippable", "expected_runs"),
+        [
+            pytest.param({"base": {}}, {"tox": ["*"], "lint": ["*"]}, {"lint"}, ["tox"], id="tox-no-longer-skippable"),
+            pytest.param({"base": {}}, {"tox": ["*"]}, {"tox"}, [], id="still-skippable"),
+            pytest.param({"base": {}}, {"pre-commit": ["*"]}, set(), [], id="check-not-enabled"),
+            pytest.param({"base": {}}, {}, set(), [], id="no-setting"),
+            pytest.param({"body": {}}, {"tox": ["*"]}, set(), [], id="base-unchanged"),
+        ],
+    )
+    async def test_base_branch_change_runs_checks_that_may_have_been_skipped(
+        self,
+        handler: PullRequestHandler,
+        mock_pr: Mock,
+        changes: dict[str, Any],
+        rules: dict[str, list[str]],
+        skippable: set[str],
+        expected_runs: list[str],
+    ) -> None:
+        handler.hook_data["action"] = "edited"
+        handler.hook_data["changes"] = changes
+        handler.github_webhook.skip_checks_if_only_changed = rules
+        handler.github_webhook.current_pull_request_supported_retest = ["tox", "lint"]
+        handler.runner_handler.find_skippable_checks.return_value = (skippable, ["README.md"])
+
+        with patch.object(handler, "set_wip_label_based_on_title", new_callable=AsyncMock):
+            await handler.process_pull_request_webhook_data(mock_pr)
+
+        if expected_runs:
+            handler.runner_handler.run_retests.assert_awaited_once_with(
+                supported_retests=expected_runs, pull_request=mock_pr
+            )
+            queued = [c.kwargs["name"] for c in handler.check_run_handler.set_check_queued.await_args_list]
+            assert queued == [CAN_BE_MERGED_STR, *expected_runs]
+        else:
+            handler.runner_handler.run_retests.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["opened", "reopened", "ready_for_review"])

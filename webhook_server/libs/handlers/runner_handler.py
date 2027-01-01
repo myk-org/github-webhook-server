@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequ
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TextIO
 
 import shortuuid
@@ -35,6 +35,7 @@ from webhook_server.utils.check_concurrency import (
 from webhook_server.utils.constants import (
     AI_RESOLVED_CONFLICTS_LABEL,
     BUILD_CONTAINER_STR,
+    BUILTIN_CHECK_NAMES,
     CHECK_COMMAND_TIMEOUT_SECONDS,
     CHERRY_PICKED_LABEL,
     CONTAINER_COMMAND_TIMEOUT_SECONDS,
@@ -48,6 +49,7 @@ from webhook_server.utils.constants import (
     QUEUED_STR,
     SECURITY_COMMITTER_IDENTITY_STR,
     SECURITY_SUSPICIOUS_PATHS_STR,
+    SKIPPED_STR,
     TOX_STR,
 )
 from webhook_server.utils.github_repository_settings import get_repository_github_app_token
@@ -78,6 +80,11 @@ class _ActiveBuild(NamedTuple):
 
 
 _ACTIVE_CONTAINER_BUILDS: dict[tuple[str, str], _ActiveBuild] = {}
+
+
+# A skipped check lists the files that led to the decision; both limits keep that far below GitHub's output cap.
+SKIPPED_CHECK_MAX_LISTED = 50
+SKIPPED_CHECK_MAX_ENTRY_CHARS = 150
 
 
 @dataclass(frozen=True, slots=True)
@@ -628,6 +635,93 @@ class RunnerHandler:
             }
             await self.check_run_handler.set_check_failure(name=check_config.name, output=error_output)
             raise
+
+    async def find_skippable_checks(self, pull_request: PullRequest) -> tuple[set[str], list[str]]:
+        """Find enabled checks whose `skip-checks-if-only-changed` patterns cover every path the PR touches.
+
+        Any doubt (unknown files, a commit that is not the evaluated one, an API error) means that
+        nothing is skippable. Only the automatic PR pipeline asks; an explicit retest always runs.
+
+        Returns:
+            The names of the skippable checks, and the touched paths that decided it.
+        """
+        enabled_checks = self.github_webhook.current_pull_request_supported_retest
+        rules: dict[str, list[str]] = {}
+        for check_name, patterns in self.github_webhook.skip_checks_if_only_changed.items():
+            if check_name in enabled_checks:
+                rules[check_name] = patterns
+            elif check_name not in BUILTIN_CHECK_NAMES:
+                self.logger.warning(
+                    f"{self.log_prefix} skip-checks-if-only-changed: no check named '{check_name}' in this repository"
+                )
+        if not rules:
+            return set(), []
+
+        try:
+            head_sha = self.github_webhook.last_commit.sha
+            if head_sha != self.github_webhook.pr_head_sha:
+                self.logger.info(f"{self.log_prefix} Not skipping checks: the pull request has a newer commit")
+                return set(), []
+
+            paths = await self.owners_file_handler.list_changed_files(all_touched_paths=True)
+            if not paths:
+                self.logger.info(f"{self.log_prefix} Not skipping checks: no changed files found")
+                return set(), []
+
+            skippable = {
+                check_name
+                for check_name, patterns in rules.items()
+                if all(any(PurePosixPath(path).full_match(pattern) for pattern in patterns) for path in paths)
+            }
+            # Check runs belong to the commit, so a skip would also count for another PR with the same head.
+            if skippable and await self._is_head_shared_with_another_pr(pull_request=pull_request, head_sha=head_sha):
+                self.logger.info(
+                    f"{self.log_prefix} Not skipping checks: another open pull request has the same head commit"
+                )
+                return set(), []
+            return skippable, paths
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.logger.exception(f"{self.log_prefix} Could not decide which checks to skip, running all of them")
+            return set(), []
+
+    async def _is_head_shared_with_another_pr(self, pull_request: PullRequest, head_sha: str) -> bool:
+        return await github_api_call(
+            lambda: any(
+                open_pr.head.sha == head_sha and open_pr.number != pull_request.number
+                for open_pr in self.repository.get_pulls(state="open")
+            ),
+            logger=self.logger,
+            log_prefix=self.log_prefix,
+        )
+
+    async def report_skipped_check(self, check_name: str, paths: list[str]) -> None:
+        """Complete a check as skipped, saying which files and patterns led to it."""
+
+        def _block(entries: list[str]) -> str:
+            lines = [entry[:SKIPPED_CHECK_MAX_ENTRY_CHARS] for entry in entries[:SKIPPED_CHECK_MAX_LISTED]]
+            if len(entries) > SKIPPED_CHECK_MAX_LISTED:
+                lines.append(f"... and {len(entries) - SKIPPED_CHECK_MAX_LISTED} more")
+            return f"```text\n{_escape_code_fence('\n'.join(lines))}\n```"
+
+        self.logger.info(
+            f"{self.log_prefix} Skipping check {check_name}: all {len(paths)} changed path(s) match "
+            "skip-checks-if-only-changed"
+        )
+        patterns = self.github_webhook.skip_checks_if_only_changed[check_name]
+        await self.check_run_handler.set_check_run_status(
+            check_run=check_name,
+            conclusion=SKIPPED_STR,
+            output={
+                "title": f"{check_name} skipped: no relevant files changed",
+                "summary": (
+                    f"All {len(paths)} changed path(s) match `skip-checks-if-only-changed` for `{check_name}`, "
+                    f"so it did not run.\n\nComment `/retest {check_name}` to run it anyway."
+                ),
+                "text": f"**Changed paths:**\n{_block(paths)}\n\n**Patterns:**\n{_block(patterns)}",
+            },
+        )
 
     async def run_tox(self, pull_request: PullRequest) -> None:
         if not self.github_webhook.tox:

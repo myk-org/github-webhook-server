@@ -1211,6 +1211,52 @@ class TestGithubWebhook:
         assert "verified" in gh.enabled_labels
 
     @pytest.mark.parametrize(
+        ("raw", "expected", "warning"),
+        [
+            pytest.param(None, {}, None, id="unset"),
+            pytest.param({"tox": ["**/*.md"], "lint": ["a"]}, {"tox": ["**/*.md"], "lint": ["a"]}, None, id="valid"),
+            pytest.param(["tox"], {}, "not a mapping", id="not-a-mapping"),
+            pytest.param({"tox": "**/*.md", "lint": ["a"]}, {"lint": ["a"]}, "'tox'", id="string-not-list"),
+            pytest.param({"tox": ["a", 1]}, {}, "'tox'", id="non-string-pattern"),
+            pytest.param({"tox": ["a", " "]}, {}, "'tox'", id="blank-pattern"),
+            pytest.param({"tox": []}, {}, "'tox'", id="no-patterns"),
+            *[
+                pytest.param({name: ["**"]}, {}, "can never be skipped", id=name)
+                for name in (
+                    "can-be-merged",
+                    "verified",
+                    "conventional-title",
+                    "security-suspicious-paths",
+                    "security-committer-identity",
+                )
+            ],
+        ],
+    )
+    def test_skip_checks_if_only_changed(
+        self,
+        minimal_hook_data: dict[str, Any],
+        minimal_headers: Headers,
+        raw: object,
+        expected: dict[str, list[str]],
+        warning: str | None,
+    ) -> None:
+        """Invalid entries are dropped with a warning, so the check runs."""
+        mock_logger = Mock()
+
+        def _get_value(value: str, *_args: object, **kwargs: Any) -> Any:
+            if value == "skip-checks-if-only-changed" and raw is not None:
+                return raw
+            return kwargs.get("return_on_none")
+
+        with _patched_webhook_deps(token=TEST_GITHUB_TOKEN, get_value_side_effect=_get_value):
+            gh = GithubWebhook(minimal_hook_data, minimal_headers, mock_logger)
+
+        assert gh.skip_checks_if_only_changed == expected
+        warnings = [c.args[0] for c in mock_logger.warning.call_args_list if "skip-checks-if-only-changed" in c.args[0]]
+        assert all(warning in message for message in warnings) if warning else not warnings
+        assert bool(warnings) is bool(warning)
+
+    @pytest.mark.parametrize(
         ("custom_checks", "expected_names", "expected_warning_fragments"),
         [
             pytest.param(

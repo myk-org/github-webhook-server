@@ -48,6 +48,7 @@ from webhook_server.utils.constants import (
     SECURITY_SUSPICIOUS_PATHS_STR,
     SUCCESS_STR,
     TOX_STR,
+    UNSKIPPABLE_CHECK_NAMES,
 )
 from webhook_server.utils.context import WebhookContext, get_context
 from webhook_server.utils.github_repository_settings import (
@@ -1178,6 +1179,9 @@ class GithubWebhook:
             value="custom-check-runs", return_on_none=[], extra_dict=repository_config
         )
         self.custom_check_runs: list[dict[str, Any]] = self._validate_custom_check_runs(raw_custom_checks)
+        self.skip_checks_if_only_changed: dict[str, list[str]] = self._validate_skip_checks_if_only_changed(
+            self.config.get_value(value="skip-checks-if-only-changed", return_on_none={}, extra_dict=repository_config)
+        )
 
         _auto_users = self.config.get_value(
             value="auto-verified-and-merged-users", return_on_none=[], extra_dict=repository_config
@@ -1904,6 +1908,31 @@ class GithubWebhook:
                 self.logger.debug(f"{self.log_prefix} Cleaned up temp directory: {self.clone_repo_dir}")
             except Exception as ex:
                 self.logger.warning(f"{self.log_prefix} Failed to cleanup temp directory: {ex}")
+
+    def _validate_skip_checks_if_only_changed(self, raw_rules: object) -> dict[str, list[str]]:
+        """Return the valid `check name -> file patterns` rules.
+
+        An invalid rule is dropped as a whole, so its check runs.
+        """
+        setting = "skip-checks-if-only-changed"
+        if not isinstance(raw_rules, dict):
+            self.logger.warning(f"{setting} is not a mapping (got {type(raw_rules).__name__}), ignoring it")
+            return {}
+
+        rules: dict[str, list[str]] = {}
+        for check_name, patterns in raw_rules.items():
+            if check_name in UNSKIPPABLE_CHECK_NAMES:
+                self.logger.warning(f"{setting}: '{check_name}' can never be skipped, ignoring it")
+                continue
+            if (
+                not isinstance(patterns, list)
+                or not patterns
+                or not all(isinstance(pattern, str) and pattern.strip() for pattern in patterns)
+            ):
+                self.logger.warning(f"{setting}: '{check_name}' must be a list of file patterns, ignoring it")
+                continue
+            rules[check_name] = patterns
+        return rules
 
     def _validate_custom_check_runs(self, raw_checks: object) -> list[dict[str, Any]]:
         """Validate custom check runs configuration.

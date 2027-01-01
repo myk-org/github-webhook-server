@@ -99,7 +99,7 @@ class OwnersFileHandler:
         self.logger.debug(f"{self.log_prefix} ROOT allowed users: {normalized}")
         return normalized
 
-    async def _list_changed_files_from_api(self) -> list[str]:
+    async def _list_changed_files_from_api(self, *, all_touched_paths: bool) -> list[str]:
         """List changed files in the PR via GitHub API get_files()."""
         pull_request = self.github_webhook.pull_request
         if pull_request is None:
@@ -150,11 +150,15 @@ class OwnersFileHandler:
                 f"({len(files)} of {live_changed_files} changed files)"
             )
 
-        changed_files = [file.filename for file in files]
+        changed_files: list[str] = []
+        for file in files:
+            changed_files.append(file.filename)
+            if all_touched_paths and file.previous_filename:
+                changed_files.append(file.previous_filename)
         self.logger.debug(f"{self.log_prefix} Changed files (GitHub API fallback): {changed_files}")
         return changed_files
 
-    async def list_changed_files(self) -> list[str]:
+    async def list_changed_files(self, *, all_touched_paths: bool = False) -> list[str]:
         """List changed files in the PR using git diff on cloned repository.
 
         Uses local git diff against the live base branch ref
@@ -165,6 +169,10 @@ class OwnersFileHandler:
         ``pr_base_sha`` so the diff is not empty. If git cannot find a merge base
         (or required refs/SHAs are unavailable), falls back to the GitHub API
         ``pull_request.get_files()``.
+
+        Args:
+            all_touched_paths: Also report the old path of a renamed file, and report names exactly as
+                they are in the repository (by default git quotes non-ASCII names).
 
         Returns:
             List of changed file paths relative to repository root
@@ -182,7 +190,7 @@ class OwnersFileHandler:
         try:
             if not head_sha:
                 self.logger.warning(f"{self.log_prefix} Missing pr_head_sha, falling back to GitHub API get_files()")
-                return await self._list_changed_files_from_api()
+                return await self._list_changed_files_from_api(all_touched_paths=all_touched_paths)
 
             if base_ref:
                 live_base_ref = f"{LIVE_BASE_REF_PREFIX}/{base_ref}"
@@ -208,11 +216,12 @@ class OwnersFileHandler:
                 self.logger.warning(
                     f"{self.log_prefix} Missing diff base ref/SHA, falling back to GitHub API get_files()"
                 )
-                return await self._list_changed_files_from_api()
+                return await self._list_changed_files_from_api(all_touched_paths=all_touched_paths)
 
             diff_range = f"{diff_base}...{head_sha}"
+            diff_options = "--name-only --no-renames -z" if all_touched_paths else "--name-only"
             success, out, err = await run_command(
-                command=f"git -C {repo_dir_q} diff --name-only {shlex.quote(diff_range)}",
+                command=f"git -C {repo_dir_q} diff {diff_options} {shlex.quote(diff_range)}",
                 log_prefix=self.log_prefix,
                 verify_stderr=False,
                 mask_sensitive=self.github_webhook.mask_sensitive,
@@ -222,7 +231,7 @@ class OwnersFileHandler:
                 self.logger.warning(
                     f"{self.log_prefix} No merge base found for {diff_range}, falling back to GitHub API get_files()"
                 )
-                return await self._list_changed_files_from_api()
+                return await self._list_changed_files_from_api(all_touched_paths=all_touched_paths)
 
             if not success:
                 error_msg = (
@@ -233,7 +242,10 @@ class OwnersFileHandler:
                 self.logger.error(f"{self.log_prefix} {error_msg}")
                 raise RuntimeError(error_msg)
 
-            changed_files = [line.strip() for line in out.splitlines() if line.strip()]
+            if all_touched_paths:
+                changed_files = [path for path in out.split("\0") if path]
+            else:
+                changed_files = [line.strip() for line in out.splitlines() if line.strip()]
             self.logger.debug(f"{self.log_prefix} Changed files: {changed_files}")
             return changed_files
 

@@ -110,6 +110,7 @@ max-concurrent-checks: 20
 | `allow-merge-command` | `boolean` | `false` | Global opt-in for the `/merge` command. | Enables the one-time `/merge` command for repositories that do not override it. Not settable in the repository-local `.github-webhook-server.yaml`. |
 | `merge-command-method` | `string` | `squash` | Merge method used by `/merge`: `squash`, `merge`, or `rebase`. | Controls how the one-time `/merge` merges the PR. Not settable in the repository-local `.github-webhook-server.yaml`. |
 | `cherry-pick-assign-to-pr-author` | `boolean` | `true` | Global default for cherry-pick assignee behavior. | Controls whether cherry-pick PRs are assigned to the original PR author by default. |
+| `skip-checks-if-only-changed` | `object` | unset | Global default file patterns per check. See [`skip-checks-if-only-changed`](#skip-checks-if-only-changed). | Skips a check when a PR changes only files that the check does not care about. |
 | `allow-commands-on-draft-prs` | `array<string>` | unset | Global draft-PR command allowlist. Use slash-command names without `/`. | Omitted blocks draft-PR commands, `[]` allows all, and a non-empty list allows only the listed commands. |
 
 ```yaml
@@ -217,6 +218,7 @@ Where: `Repo/local`
 | `slack-webhook-url` | `string` | unset | Slack incoming webhook URL. | Sends Slack notifications for container and PyPI publish results and failures. |
 | `verified-job` | `boolean` | `true` | Enable the `verified` workflow. | Adds the `verified` check to merge logic and required-check generation. |
 | `pre-commit` | `boolean` | `false` | Enable pre-commit execution for PR checks. | Adds the `pre-commit` check run for this repository. |
+| `skip-checks-if-only-changed` | `object` | inherits global; else unset | File patterns per check. See [`skip-checks-if-only-changed`](#skip-checks-if-only-changed). | Skips a check when a PR changes only files that the check does not care about. |
 | `tox-python-version` | `string` | unset | Legacy tox Python version key. | Used only when `tox.python-version` is absent; emits a deprecation warning. |
 | `auto-verified-and-merged-users` | `array<string>` | inherits global; else `[]` | Per-repo replacement for the auto-verified user list. | Limits auto-verification to the listed users for this repository. |
 | `auto-verify-cherry-picked-prs` | `boolean` | inherits global; else `true` | Per-repo cherry-pick auto-verification setting. | Controls whether eligible cherry-picked PRs are auto-verified. |
@@ -357,6 +359,40 @@ security-checks:
     - pre-commit-ci[bot]
     - release-bot
 ```
+
+### `skip-checks-if-only-changed`
+
+Where: `Global`, `Repo/local`
+
+| Key | Type | Default | Description | Effect |
+|---|---|---|---|---|
+| `skip-checks-if-only-changed.<check>` | `array<string>` | unset | File patterns for one check: `tox`, `pre-commit`, `python-module-install`, `build-container`, or a custom check name. | When every path the PR touches matches a pattern, the check is reported as `skipped` instead of running. |
+
+```yaml
+skip-checks-if-only-changed:
+  tox:
+    - "**/*.md"
+    - "docs/**"
+  build-container:
+    - "docs/**"
+```
+
+Patterns are case-sensitive and relative to the repository root:
+
+| Pattern | Matches |
+|---|---|
+| `**/*.md` | Markdown files in any folder, the root included |
+| `*.md` | Markdown files in the root folder only |
+| `docs/**` | Everything under `docs/` |
+| `LICENSE` | Exactly this file |
+
+- The most specific level wins as a whole: `.github-webhook-server.yaml`, then the repository in `config.yaml`, then the global value. The levels are not merged. Set `{}` to turn a global default off for one repository.
+- `.github-webhook-server.yaml` is read from the default branch, so a pull request cannot skip its own checks by editing it.
+- `can-be-merged`, `verified`, `conventional-title`, and the two security checks can never be skipped. An invalid entry is ignored with a warning in the log, and its check runs.
+
+> **Warning:** List only files that the check really does not read. A test can read a document, and `README.md` is often copied into a container image or used as the long description of a Python package.
+
+See [Skipping checks that do not apply](set-up-checks-and-release-workflows.html#skipping-checks-that-do-not-apply) for when a check is skipped.
 
 ### `ai-features`
 

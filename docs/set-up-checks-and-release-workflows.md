@@ -179,6 +179,29 @@ Custom commands run through `/bin/sh -c` with the worktree as the working direct
 
 `mandatory` defaults to `true`. A mandatory custom check is added to `all_required_status_checks()` and therefore blocks `can-be-merged`; a non-mandatory one still runs and is still retestable, it just never blocks.
 
+### Skipping checks that do not apply
+
+By default every enabled check runs on every PR. Use `skip-checks-if-only-changed` to save a long `tox` run on a PR that only edits documentation:
+
+```yaml
+skip-checks-if-only-changed:
+  tox:
+    - "**/*.md"
+    - "docs/**"
+```
+
+The server decides before the check waits for a slot, so a skipped check never stays in the queue. It ends with the conclusion `skipped`, which satisfies required checks both on GitHub and in `can-be-merged`. Its output lists the changed files and the patterns.
+
+A check is skipped only when **every** path in the whole PR diff matches one of its patterns:
+
+- Every push is decided again on the whole PR, not only on the last push. One code file anywhere in the PR runs the check.
+- Both the old and the new name of a renamed file must match, and so must the name of a deleted file.
+- The check runs when the server is not sure: the list of changed files is empty or cannot be read, the PR already has a newer commit, or another open PR has the same head commit.
+- When the base branch of the PR changes, the listed checks run if the new diff no longer allows skipping them.
+- `/retest <check>` and the recovery after a server restart always run the check. `/reprocess` decides again, so it can skip.
+
+See the [configuration reference](configuration-reference.html#skip-checks-if-only-changed) for the patterns and the levels where the key can be set.
+
 ### Retesting
 
 `/retest <check>` re-runs a single check, and `/retest all` re-runs everything available. The allowed names come from `GithubWebhook._current_pull_request_supported_retest`: `tox` (if configured), `build-container` (if configured), `python-module-install` (if configured), `pre-commit` (if configured), `conventional-title` (if configured), every custom check name — mandatory or not — and both security checks when they are enabled. `can-be-merged` and `verified` are not retestable. An unknown name is logged and skipped. The welcome comment lists the supported retests for the repository.

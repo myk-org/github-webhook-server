@@ -305,6 +305,46 @@ class TestOwnersFileHandler:
         assert await owners_file_handler.list_changed_files() == ["pr_file.py"]
 
     @pytest.mark.asyncio
+    async def test_list_changed_files_all_touched_paths(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path
+    ) -> None:
+        """Both names of a rename, deletions and non-ASCII names are reported; the default list is unchanged."""
+        _init_git_repo(tmp_path)
+        (tmp_path / "data.py").write_text("\n".join(str(line) for line in range(30)))
+        _git(tmp_path, "add", "data.py")
+        m1 = _commit_file(tmp_path, "gone.md", "base files")
+        _git(tmp_path, "update-ref", "refs/webhook-base/main", "HEAD")
+        _git(tmp_path, "checkout", "-b", "pr-branch")
+        _git(tmp_path, "mv", "data.py", "data.md")
+        _git(tmp_path, "rm", "gone.md")
+        head_sha = _commit_file(tmp_path, "é.md", "PR change")
+
+        _set_pr_refs(owners_file_handler, tmp_path, base_sha=m1, head_sha=head_sha)
+        touched = await owners_file_handler.list_changed_files(all_touched_paths=True)
+        assert sorted(touched) == ["data.md", "data.py", "gone.md", "é.md"]
+        assert "data.py" not in await owners_file_handler.list_changed_files()
+
+    @pytest.mark.parametrize(
+        ("all_touched_paths", "expected"),
+        [(False, ["docs/new.md", "b.md"]), (True, ["docs/new.md", "src/old.py", "b.md"])],
+    )
+    @pytest.mark.asyncio
+    async def test_list_changed_files_api_fallback_renames(
+        self, owners_file_handler: OwnersFileHandler, tmp_path: Path, all_touched_paths: bool, expected: list[str]
+    ) -> None:
+        pull_request = _configure_pr_fallback(
+            owners_file_handler, tmp_path, head_sha="", pr_files=["docs/new.md", "b.md"]
+        )
+        assert pull_request is not None
+        renamed, edited = pull_request.get_files.return_value
+        renamed.previous_filename = "src/old.py"
+        edited.previous_filename = None
+
+        with patch("asyncio.to_thread", side_effect=_to_thread_inline):
+            result = await owners_file_handler.list_changed_files(all_touched_paths=all_touched_paths)
+        assert result == expected
+
+    @pytest.mark.asyncio
     async def test_list_changed_files_empty_base_ref_uses_base_sha(
         self, owners_file_handler: OwnersFileHandler, tmp_path: Path
     ) -> None:
